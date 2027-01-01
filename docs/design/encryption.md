@@ -315,7 +315,7 @@ Non-admins remove devices only by sponsorship, matching the server's rule: a dev
 
 Envelope kinds map to permissions: kind 1 (change) and kind 2 (snapshot) need "write draft changes"; kind 3 (publish) needs "publish".
 
-A communicator's device displays only what the space's **publish rules** allow, using the rules in effect at the envelope's log position and the signer's permission there, so a later settings change is not retroactive. The default rule is that only kind 3 (publish) envelopes reach the communicator's screen, which is how requirement 4 is checked. The data model design may define exceptions, for example letting editors add calendar items that go live without a separate publish. Any exception is a space setting in a "change space settings" entry signed by an admin, so every device applies the same rules and a server can't introduce one.
+A communicator's device displays only what the space's **publish rules** allow, using the rules in effect at the envelope's log position and the signer's permission there, so a later settings change is not retroactive. The default rule is that only kind 3 (publish) envelopes reach the communicator's screen, which is how requirement 4 is checked. The data model design defines exceptions; version 1 has one, calendar live add, which lets editors add future calendar items that go live without a separate publish. Any exception is a space setting in a "change space settings" entry signed by an admin, so every device applies the same rules and a server can't introduce one.
 
 ### Invariants
 
@@ -339,7 +339,7 @@ A joining device:
 1. Fetches the log headers from genesis to the server's head. Checks the hash chain, the space id, that the genesis hash equals the anchor, and that the entry at the anchor's head sequence has the anchor's head hash. Headers up to the anchored head are now authentic, because they are hash-chained to a value received over a trusted channel.
 2. Finds the wrap addressed to its own key id, unwraps it and checks it against the entry's `epoch_key_id`.
 3. Walks the key history chain back to epoch 0, checking every recovered key against its commitment.
-4. Replays the log from genesis: decrypts each body, verifies each signature against the keys introduced by earlier entries, and checks the permission matrix and invariants at each position, rejecting the log at any forgery and treating other failing entries as membership no-ops (see [forged and invalid entries](#forged-and-invalid-entries)). This includes checking that the entry adding this device was signed by an authorised device.
+4. Replays the log from genesis: decrypts each body, verifies each signature against the keys introduced by earlier entries, and checks the permission matrix and invariants at each position, rejecting the log at any forgery and treating other failing entries as membership no-ops (see [forged and invalid entries](#forged-and-invalid-entries)). This includes checking that the entry adding this device was signed by an authorised device. A genesis entry that fails validation (including space settings that the [wire format](encryption-wire-format.md#58-entry-types) rejects) makes the whole log invalid: the device refuses the space and raises an alert, because no other member could repair it.
 5. Verifies every entry after the anchored head before decrypting its body.
 
 For entries up to the anchored head, bodies may be decrypted before their signature is checked, because their integrity already follows from the anchored hash chain. Signatures are still verified during replay. If the device's wrap is in an entry after the anchored head, unwrapping it and walking the key chain are provisional: the device uses the keys only to decrypt log bodies, and accepts or acts on nothing until every entry up to that one has been verified in sequence.
@@ -427,11 +427,11 @@ If the server rejects an upload, the device resends the same envelope, except af
 
 Signatures are always checked before decryption.
 
-Envelopes are opaque to the server, so this works with either CRDT library (Automerge or Loro, to be chosen in the data model design). The server keeps an ordered list of envelopes per document. Clients fetch envelopes they haven't seen, check them, and merge locally.
+Envelopes are opaque to the server, so this works with either CRDT library (the data model design chooses Loro). The server keeps an ordered list of envelopes per document. Clients fetch envelopes they haven't seen, check them, and merge locally.
 
 ### Publishing and freshness
 
-Each publish envelope carries a **publish counter**: one more than the highest counter the publishing device has seen among publishes naming the same log position, or 1 if there are none. Counters above 2^53 are rejected. Publishes are ordered by `(log seq named, counter, sender key id, envelope hash)`, compared in that order. A communicator's device never moves a document's displayed version to a publish that orders lower than the one it shows. Rolling back to an earlier version is a new publish, ordered higher, whose content is the earlier version.
+Each publish envelope carries a **publish counter**: one more than the highest counter the publishing device has seen among publishes of the same document naming the same log position, or 1 if there are none. Counters and ordering are per document. Counters above 2^53 are rejected. Publishes are ordered by `(log seq named, counter, sender key id, envelope hash)`, compared in that order. A communicator's device never moves a document's displayed version to a publish that orders lower than the one it shows. Rolling back to an earlier version is a new publish, ordered higher, whose content is the earlier version.
 
 This stops a server from replaying an old, validly signed publish, because the replay names an older log position or a lower counter. It also stops one publisher from freezing publishing with a huge counter: any later log entry, such as removing that publisher, starts a fresh ordering that every later publish wins. Because devices sync the log before sealing, honest publishes name the current log position.
 
@@ -443,7 +443,7 @@ A snapshot compacts many changes into one envelope, signed by whoever made it. I
 
 - Only devices with write permission for the whole document may produce snapshots. A viewer or device-only member never does.
 - Attributions inside a snapshot are only as trustworthy as the snapshotting device. The app shows them as such.
-- The individually signed change envelopes are kept for the audit trail and version history, or the CRDT changes carry per-change signatures inside the snapshot. The data model design chooses which.
+- The individually signed change envelopes are kept for the audit trail and version history, or the CRDT changes carry per-change signatures inside the snapshot. The data model design keeps the individually signed change envelopes.
 
 ## Authorisation by log position
 
@@ -666,7 +666,7 @@ The waiting period gates writes and admin rights, never reading. A thief with th
 No key from one space is ever used in another. Three kinds of sharing follow from that:
 
 - **Copy.** A device that is a member of both spaces decrypts the source and seals the content as new documents in the target space. Media is re-encrypted with fresh keys, so the server can't link the two spaces through shared content addresses. The copy is independent from then on.
-- **Link** (a board kept in step between communicators, for example two siblings). Deferred to the data model design. Constraint: a linked board lives in its own space with its own membership log, keys and admins; membership is never derived automatically from the source spaces' logs, and personal media referenced by it is copied in.
+- **Link** (a board kept in step between communicators, for example two siblings). Defined in the data model design as a library space. Constraint: a linked board lives in its own space with its own membership log, keys and admins; membership is never derived automatically from the source spaces' logs, and personal media referenced by it is copied in.
 - **Public export.** Deliberately plaintext, always started by a person, never automatic. Personal images are swapped out or kept only with the author's explicit choice, and images with unknown or restrictive licences are flagged before export. Exports never go to the sync server as plaintext.
 
 ## Local storage

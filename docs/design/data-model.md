@@ -1,0 +1,1022 @@
+---
+title: Data model
+status: review
+updated: 2027-01-01
+summary: The CRDT choice, the documents in each space, every entity and field, drafts and publishing, conflicts, history, sharing, profiles and the OBF mapping that the Rust core implements.
+---
+
+# Data model
+
+## Goal
+
+This document defines what the Rust core stores for each communicator and how it changes: boards, calendar, media, voice and settings; drafts and publishes; conflicts and history; sharing; several profiles on one device. It is detailed enough to build the core without guessing, and it adopts every constraint the [encryption design](encryption.md) places on it. The byte-level structures shared with the envelope and log layers live in the [encryption wire format](encryption-wire-format.md); this pull request also makes the wire-format changes this design needs (see [wire-format changes made in this PR](#wire-format-changes-made-in-this-pr)).
+
+Examples use invented people: Sam (a communicator), Alex (a parent and admin), Ms Rivera (a teacher), Dr Lee (a speech-language pathologist), and the siblings Robin and Casey.
+
+This revision answers review round 1.
+
+## Constraints adopted from the encryption design
+
+| Constraint | Where this design meets it |
+| --- | --- |
+| A space is the unit of access, one per communicator | [Spaces and documents](#spaces-and-documents). Everything about a communicator lives in that communicator's space. |
+| Envelopes are change (kind 1), snapshot (kind 2) or publish (kind 3), each for one document id; the server can't learn what a document is | [Document directory](#the-document-directory) and [document types](#document-types). Document types are recorded only inside encrypted content. |
+| Authorisation by log position; acceptance is a pure function of the envelopes and the membership log | The core builds documents only from the [accepted set](#building-a-document-from-accepted-envelopes) that the envelope layer hands it. |
+| Rejected envelopes and everything that depends on them are quarantined; a document must be rebuildable from any accepted subset | [Holds and quarantine](#holds-and-quarantine). |
+| Only devices with write rights for the whole document may snapshot; attribution inside a snapshot is only as trustworthy as its maker; individually signed changes are kept for the audit trail, or changes carry their own signatures | [Snapshots](#snapshots). This design keeps every signed change envelope; snapshots are caches and never decide acceptance. |
+| Publish envelopes carry the complete published state; publish rules apply as in effect at the envelope's log position; exceptions are a "change space settings" entry signed by an admin; publish counters and ordering | [Drafts, publishing and versions](#drafts-publishing-and-versions) and [publish rules](#publish-rules-and-calendar-live-add). |
+| Device-only members read everything and write nothing in version 1 | Communicator devices render publishes and keep their own state locally; see [local-only state](#local-only-state). |
+| Copy re-encrypts into the target space; link is defined here, in its own space, with membership never derived from other spaces, and personal media copied in; public export is plaintext and user-initiated, with personal media swapped out | [Sharing](#sharing). |
+| Media are per-file encrypted, content-addressed blobs; the media key, address and padded length live inside the encrypted document that references them | [Media library](#media-library-document) and [media records in publishes](#publish-payload), both embedding the wire format's `MediaRef`. |
+
+## Decisions in brief
+
+| Topic | Decision |
+| --- | --- |
+| CRDT library | **Loro** (`loro` 1.21.4, MIT), pinned to an exact version. |
+| Documents per space | Five fixed documents: vocabulary, calendar, settings, voice, media library. Every space creates all five, each with an initial change, so spaces look alike to the server. |
+| Document directory | In the space settings inside the membership log: complete at genesis, append-only, checked by the membership log code. |
+| Draft model | One shared draft document per type, edited by every writer with per-change attribution. No per-author branches. |
+| Published state | A plain, deterministic CBOR structure per document, independent of Loro, under the wire format's CBOR profile. Pending changes are the difference between the draft and the latest publish, plus any open conflicts. |
+| Attribution | Every Loro change carries a peer id derived from the sending device's key id, verified on receipt by a scratch import, so each change is attributed to a device and, through the log, to an author. |
+| Positions | A cell's position and span are one atomic value. Any change to where an established word appears on screen, however it arises, needs confirmation when made and again from the publisher. |
+| Conflicts | Computed from a persisted index of the latest writes to every field over the whole history, plus semantic checks, and shown as "use both", "keep mine" or "keep theirs". |
+| Snapshots | Caches for joining author devices, verified against the signed change envelopes in the background. |
+| Link | A **library space**: a separate space whose pages communicator spaces adopt by copy at a chosen version, under stable derived Ids, with updates offered and never pushed. |
+| Every publish | Waits until the communicator hasn't selected anything for 30 seconds, so the screen never changes mid-message. |
+| Retention | History kept for the life of the space; deleted items restorable from "Recently deleted" for 90 days, and from history after that. Published calendars keep the last 30 days plus the future. |
+
+## CRDT choice
+
+### Options
+
+Versions checked on crates.io on 2027-01-01.
+
+| Criterion | Automerge (`automerge` 0.13.0, 2026-12-18) | Loro (`loro` 1.21.4, 2026-12-29) |
+| --- | --- | --- |
+| Licence | MIT | MIT |
+| Rust API maturity | Rust is the core of the JavaScript library, but the crate is still 0.x and minor releases can break the API | 1.x under semantic versioning, with a stable encoding format since 1.0 |
+| Moves | No move operation: the transaction API offers put, insert, delete, splice and marks. A move is a delete plus an insert, which duplicates an item when two people move it concurrently | `LoroMovableList` (moves without duplicates) and `LoroTree` (movable tree) |
+| Concurrent values | Keeps every concurrent value of a map key (`get_all`), so field conflicts are visible directly | Last writer wins on map keys (Lamport timestamp, then peer id); losing values remain only in history |
+| History | Full history; no supported truncation | Full history, time travel (`checkout`, `fork_at`), `revert_to`, and shallow snapshots that trim history |
+| Attribution per change | Actor id of arbitrary bytes, change hash, message, timestamp | 64-bit peer id, commit message, optional timestamp |
+| Mapping changes to envelopes | Each change is content-addressed with explicit dependency hashes | Changes are identified by peer and counter; `ExportMode::UpdatesInRange` exports exact spans, `decode_import_blob_meta` summarises a blob without importing it, and `ImportStatus` reports changes waiting for dependencies |
+| Snapshots and compaction | Save and load full documents; no history trimming | Full snapshots, shallow snapshots and state-only exports |
+| Size and speed | Columnar format, improved in recent releases | Columnar format; the project's benchmarks show smaller documents and faster loading. Bello confirms with its own benchmark in chunk D2 |
+| Experimental features | An "attested" mode that signs history with Ed25519 and rejects the classic sync protocol ([Automerge releases](https://github.com/automerge/automerge/releases), 0.13.0 and JS 3.6.0) | `%ELO` encrypted sync transport, not needed here |
+| UniFFI | `automerge-swift` is built with UniFFI | `loro-ffi` (1.19.1) is built with UniFFI |
+
+Neither library's types cross the UniFFI boundary in Bello. The core wraps the CRDT and exposes Bello operations and render models, so UniFFI friendliness matters only as evidence that both build cleanly for every target.
+
+### Decision: Loro
+
+1. **Moves without duplicates.** Routine steps and the authors' page list are reordered often; Automerge would duplicate items under concurrent moves.
+2. **A stable 1.x API and format.** The core pins one version and upgrades deliberately.
+3. **History tools Bello needs:** time travel for "what did this look like", `revert_to` for reverting a draft, and shallow snapshots for local compaction.
+4. **Clean envelope mapping.** A device exports exactly its own unsealed spans, and `ImportStatus` gives the holds needed for quarantine.
+5. **Speed and size** on low-end Android tablets and wall panels.
+
+What Bello gives up: Automerge's built-in view of concurrent values. Bello needs its own conflict detection anyway, because most AAC conflicts are semantic (two words in one cell, a link to a deleted page) and no CRDT detects those. The core therefore keeps its own index of concurrent writes ([conflicts](#conflicts)).
+
+**Risk and mitigation.** The draft store sits behind one internal module, and published states are Bello's own CBOR, so communicator devices, OBF export and publishing never depend on Loro's format. Leaving Loro is still costly: the server keeps every change envelope, and rebuilds, history views and conflict detection decode them, so a Loro decoder for the 1.x format must be kept for the life of every existing space, even if new spaces moved to another library.
+
+### How the core uses Loro
+
+| Rule | Reason |
+| --- | --- |
+| Pin `loro` to an exact version in `Cargo.toml`; upgrades are their own pull requests with round-trip tests on stored fixtures | Encoding and merge behaviour must not change silently, and acceptance must be identical on every device |
+| Every user action is one or more commits, each with at most 1 MiB of encoded updates. The core disables change merging (`set_change_merge_interval`; chunk D2 confirms the value that disables it, since docs.rs documents none) and exports by ID span | An envelope never splits or extends a change, and every envelope fits the size limit ([sizes](#envelope-sizes)) |
+| Each commit carries an **action record** as its commit message (`set_next_commit_message`): compact JSON such as `{"v":1,"a":"cell.hide","items":["..."],"note":"for swimming"}`. An action split over several commits carries `"part":[i,n]` | History shows what a person did, and intent notes travel with the edit. Operations are the truth; the record is a description and is never used for a decision |
+| `set_record_timestamp(true)` | Change times for display, retention and the live-add date rule. They come from device clocks, inside signed envelopes, and are never used for ordering or acceptance |
+| Labels and other short strings are plain string values, not `LoroText` | Character merging of "cat" and "dog" gives nonsense; a label is replaced whole |
+| Values that must change together are one atomic value: a cell's rectangle, an image reference, an action list | A merge can't combine half of one edit with half of another |
+| No floating-point or negative values anywhere; fractions are unsigned integers in units of 1/10,000 | Published states and the state hash use a CBOR profile without floats or negative integers |
+| Each local commit is persisted durably before it is exported | A crash can't lose a commit that was sealed |
+| Only one process writes a space's local store at a time, enforced by a file lock; app extensions, widgets and second windows read only or go through that process | Two writers can't share a peer id |
+| Peer ids are derived, never random ([peer binding](#peer-binding-and-attribution)) | Attribution and equivocation checks |
+
+## Spaces and documents
+
+### Space kinds
+
+| Kind | Holds | Who is in it |
+| --- | --- | --- |
+| **Communicator space** | Everything for one communicator: boards, calendar, settings, voice, media | The communicator's team and devices |
+| **Library space** | Pages shared between communicators by [link](#link-library-spaces) | Authors who maintain the shared pages, added by its own admins |
+
+### Document types
+
+Every space has exactly these five documents. A library space creates the calendar and voice documents too and leaves them otherwise empty.
+
+| Type code | Document | Contents | Envelope kinds used | Published? |
+| --- | --- | --- | --- | --- |
+| 1 | **Vocabulary** | Board set: pages, cells, zones, word forms, links to library spaces | 1, 2, 3 | Yes |
+| 2 | **Calendar** | One-off events, week templates, week plan, overrides, change flags, previews, calendar view settings | 1, 2, 3 | Yes, with the [live-add exception](#publish-rules-and-calendar-live-add) |
+| 3 | **Settings** | Communicator profile, access and display presets, device assignments, team display details, partner and privacy settings | 1, 2, 3 | Yes |
+| 4 | **Voice** | Voice choices, pronunciation list, index of rendered speech audio | 1, 2, 3 | Yes |
+| 5 | **Media library** | Metadata and keys for every photo, drawing, symbol, recording and rendered speech file | 1, 2 | No: each publish carries the media records its own state references |
+
+```mermaid
+flowchart LR
+    subgraph Space[Communicator space for Sam]
+        LOG[Membership log<br/>authors, devices, roles,<br/>space settings and directory]
+        V[Vocabulary]
+        C[Calendar]
+        S[Settings]
+        VO[Voice]
+        M[Media library]
+    end
+    V -->|references media items| M
+    C -->|references media items| M
+    S -->|references media items| M
+    VO -->|rendered audio items| M
+    C -->|words for activities| V
+    LOG -->|document ids, publish rules| V & C & S & VO & M
+    BLOBS[(Encrypted blobs<br/>by content address)]
+    M -->|MediaRef: key, address, length| BLOBS
+```
+
+Why this partition:
+
+- **Publish units.** Vocabulary, calendar, settings and voice are published and rolled back independently; a calendar change shouldn't republish thousands of cells.
+- **Write cadence and conflict scope.** Calendar edits are frequent and mostly independent of board edits. Separate documents keep each history and conflict list focused.
+- **One media library.** The same photo can appear on a button, in a calendar event and as the profile picture; source and licence are recorded once.
+- **Metadata.** The server sees document ids and counts. A fixed set of five, rather than one document per page or per week, reveals nothing about board size or structure beyond traffic patterns, which the encryption design already accepts. The media library is the only document that never has publishes, so the server can guess which one it is; this reveals nothing about content.
+
+### Creating a space
+
+The device that creates a space generates the five document ids, puts them in the genesis entry's space settings, and, as soon as the genesis entry is accepted, uploads one change envelope to each document that writes its `meta` map (type and schema). The server lists only documents that have envelopes, so without these five initial changes a library space would show three documents rather than five. A new space from a local copy (encryption chunk 10) follows the same steps and then copies content in ([copy](#copy)).
+
+### The document directory
+
+The directory maps each document type to its document id. It is part of the **space settings** carried in field 12 of the genesis body and of every "change space settings" entry. So:
+
+- every device agrees which document is which, without trusting the server;
+- only an admin can change space settings;
+- envelopes for document ids not in the directory are ignored and reported, so a writer can't create a second, rogue vocabulary.
+
+```
+SpaceSettings = {
+  1: 1 / 2,                         ; space kind: 1 communicator, 2 library
+  2: { + uint => document-id },     ; directory: document type code => document id
+  3: PublishRules,
+}
+
+PublishRules = {
+  1: bool,                          ; calendar live add (false at genesis)
+}
+```
+
+Validity rules, checked by the membership log code at each entry's position (encryption chunk 5):
+
+1. A genesis entry's settings have a directory with exactly the type codes 1 to 5, five distinct document ids, and live add off.
+2. A "change space settings" entry carries complete settings. Its space kind equals the current one; its directory contains every current entry unchanged, and any additional entry uses a type code this suite defines and a document id not already used.
+3. Suite 1 defines type codes 1 to 5 and the single publish rule above. Adding a type code or a publish rule is a new suite or structure version, as for any wire-format change; decoders never ignore unknown keys.
+
+A genesis entry that breaks rule 1 makes the whole log invalid: nobody else could repair it, and repair would remove the only admin. A joining device refuses the space and alerts its user; from its point of view this is a forgery, although the server can't detect it. A "change space settings" entry that breaks rule 2 is invalid by a member: a membership no-op with automatic repair, as the encryption design defines.
+
+## Identifiers and value types
+
+| Type | Definition |
+| --- | --- |
+| `Id` | 16 random bytes. In Loro documents, the map key or value is 26 characters of lowercase RFC 4648 base32 without padding. In published states, a 16-byte byte string. |
+| `AuthorId` | The author id from the author record in the membership log (16 bytes). |
+| `DeviceKeyId` | A device's content signing key id in that space (16 bytes, the wire format's `device-id`). |
+| `Lang` | BCP 47 language tag, for example `en-GB` or `es`. |
+| `LocalText` | A map from `Lang` to a string. In Loro, a nested map, so different languages can be edited concurrently. |
+| `Rect` | `[row, col, rows, cols]`, unsigned integers, zero-based from the top-left cell. One atomic value. |
+| `Area` | `[x, y, w, h]` in units of 1/10,000 of the page or image, for scene hotspots and crops. |
+| `Colour` | Unsigned 32-bit `0xRRGGBBAA`. |
+| `ImageRef` | `{media: Id, crop: Area or null, fit: "contain" or "cover", bg: Colour or null, pad: 0 to 200 (per mille of the cell), animate: bool}`. One atomic value. The original image is never altered. `animate` plays an animated image; false shows its first frame. |
+| `CivilDate` | `YYYY-MM-DD`, in the communicator's time zone. |
+| `CivilTime` | `HH:MM`, 24-hour, in the communicator's time zone. |
+| `Licence` | `{spdx: string or null, text: string or null, url: string or null, author: string or null, author_url: string or null}`. All null means unknown. |
+| `Provenance` | `{kind: "copy", "import", "starter" or "library", label: string, source_id: string or null, licence: Licence or null, obf_id: string or null}`. `source_id` is the item's id in the source, opaque; it never names the source space. |
+
+In the field tables below, **Map** means a nested Loro map container, **MList** a `LoroMovableList`, and **value** a plain Loro value replaced as a whole. The **#** column is the integer key the field gets in the published state. Fields marked "draft only" are never published.
+
+### Encoding published states and hashes
+
+Published states, change, snapshot and publish payloads, and the state hash all use the wire format's deterministic CBOR profile (section 1.2) unchanged: unsigned integer map keys only, no negative integers, no floats, no tags, optional fields omitted, lists non-empty. The data model maps its structures onto that profile as follows.
+
+| Data model structure | CBOR encoding |
+| --- | --- |
+| Entity with a field table (page, cell, event, preset group and so on) | Map with the **#** column as keys |
+| Small value structure (Rect, Area, ImageRef, Licence, Provenance, Change, WordRef, WordForm, Step, Preview, place, audio, style, suggestion) | Map keyed by each field's 1-based position in the order written in this document, as for presets and VoiceChoice. Rect and Area stay four-element arrays |
+| Enumerated string value (for example `state`, `kind`, `fit`) | Unsigned integer: the 1-based position of the value in its list in this document ("visible" = 1, "hidden" = 2, "reserved" = 3). A field that holds either an enumerated string or an Id (such as `colour_scheme`) encodes the string as an integer and the Id as a 16-byte byte string |
+| Collection keyed by Id (pages, cells, zones, events, templates, presets, pronunciations) | Array of `[Id as bstr .size 16, value]` pairs, sorted by the key bytes, no duplicate keys |
+| Collection keyed by text (LocalText by language, `forms` by language, `obf` by field name, `week_plan` by ISO week, `overrides` by occurrence key, `renders` by render key) | Array of `[tstr, value]` pairs, sorted by the UTF-8 bytes of the key, no duplicate keys |
+| Collection keyed by a 16-byte id (`devices`, `team`) | Array of `[bstr .size 16, value]` pairs, sorted by key bytes |
+| Empty collection | Field omitted |
+| Null | Always omitted; an absent field means null |
+
+**Loro deep value to CBOR**, used for the state hash: a Loro map becomes an array of `[tstr key, value]` pairs sorted by key bytes (so Ids appear as base32 text, as stored); a list or movable list becomes an array; a string becomes `tstr`; binary becomes `bstr`; a bool, a bool; null, `null`; a non-negative `I64` becomes an unsigned integer. A negative `I64`, a `Double`, or a container type Bello doesn't use (text, tree, counter) makes the document invalid. Empty Loro maps and lists encode as empty arrays here: the non-empty rule applies to schema fields in published states, not to the state hash. The **state hash** is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`.
+
+**Nesting depth.** Pair arrays add a level for every keyed collection. The deepest published path (calendar, overrides, patch, words, WordRef, image, crop) reaches about 15 of the wire format's 16 levels, so chunk D1 tests the maximum depth of every published state and of the state hash input, and keeps new structures within it.
+
+## Entities
+
+### People and devices
+
+People and devices already exist in the membership log. The data model refers to them and never copies them.
+
+| Concept | Source of truth | How the data model refers to it |
+| --- | --- | --- |
+| Author (name, role, publish flag, end date, devices) | Author record in the log | `AuthorId`, for team display details. Attribution of changes, including approvals, comes from the signing device, resolved through the log at the envelope's position. |
+| Device (author device, device-only member, label) | Log entries | `DeviceKeyId`, for device preset assignments. |
+| Communicator | The space itself | The settings document's profile. If the communicator is also an author (for example an adult who holds the admin role), `profile.communicator_author` names their `AuthorId`. |
+| Roles and permissions | The log's permission matrix | Not stored. The core asks the log. |
+
+### Vocabulary document
+
+Root containers:
+
+| Container | Type | Contents |
+| --- | --- | --- |
+| `meta` | Map | `type` = 1, `schema` = `[major, minor]` |
+| `board` | Map | `home_page` (Id), `keyboard_page` (Id or null), `colour_scheme` ("none", "fitzgerald", "goossens" or a custom scheme Id), `auto_return` ("home" or "stay"), `page_order` (MList of page Ids, the authors' page list; not shown to the communicator), `schemes` (Map of Id to value `{name: LocalText, colours: [[pos, Colour]]}`: custom colour schemes mapping a part of speech to a colour) |
+| `pages` | Map of Id to Page | |
+| `zones` | Map of Id to Zone | |
+| `links` | Map of Id to LibraryLink | See [link](#link-library-spaces) |
+| `used_by` | Map of Id to value `{label}` | Library spaces only: optional labels for the "Used by" badge. No space ids. |
+
+**Page** (a board; a folder is a page reached by a link cell):
+
+| # | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 1 | `name` | LocalText (Map) | Shown to authors and used as the OBF board name |
+| 2 | `kind` | value: "grid" or "scene" | A scene is a visual scene display: a background image with hotspots |
+| 3 | `grid` | value: `[rows, cols]` | Grid pages; each from 1 to 24 |
+| 4 | `background` | ImageRef or null | Required for scene pages |
+| 5 | `auto_return` | value: "inherit", "home" or "stay" | Overrides the board setting |
+| 6 | `colour_scheme` | value: "inherit" or a scheme | |
+| 7 | `zones` | Map of zone Id to value `[row, col]` | Where each zone sits on this page |
+| 8 | `cells` | Map of Id to Cell | |
+| 9 | `scan_groups` | Map of Id to value `{name, order}` | Author-defined scanning regions |
+| 10 | `link` | value: LibraryLink Id or null | Set on pages adopted from a library space |
+| 11 | `description` | LocalText (Map) | OBF `description_html`, stored as plain text |
+| 12 | `origin` | Provenance or null | |
+| 13 | `obf` | Map of string to string | Unknown OBF fields, preserved as JSON text |
+| - | `trashed` | value: bool | Draft only; trashed pages are not published |
+
+**Cell** (a button, or a deliberately empty or reserved position):
+
+| # | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 1 | `rect` | value: Rect or null | Grid pages. Row, column and span together. Null means **unplaced**: kept on the page but not shown, for example after a conflict |
+| 2 | `area` | value: Area or null | Scene pages: the hotspot |
+| 3 | `state` | value: "visible", "hidden" or "reserved" | Hidden keeps its position and isn't shown to the communicator. Reserved is a kept-empty position for personal words, shown as blank |
+| 4 | `explore` | value: bool | A hidden cell that is shown while explore mode is on |
+| 5 | `label` | LocalText (Map) | The accessible name of the button (decision 0014) |
+| 6 | `speak` | LocalText (Map) | What is spoken, if different from the label (OBF `vocalization`) |
+| 7 | `forms` | Map of Lang to value `[WordForm]` | Word forms per language |
+| 8 | `pos` | value: string or null | Part of speech, for colour schemes and grammar |
+| 9 | `image` | ImageRef or null | Any image (decision 0014) |
+| 10 | `audio` | value `{media: Id, mode: "instead" or "after"}` or null | A recording played instead of, or after, speech |
+| 11 | `actions` | value: `[Action]` | Ordered. Empty means the default: add the word to the message bar |
+| 12 | `style` | value `{bg, border, text}`, each a Colour or null, or null | Explicit colours override the colour scheme |
+| 13 | `scan_group` | value: Id or null | |
+| 14 | `origin` | Provenance or null | |
+| 15 | `obf` | Map of string to string | Unknown OBF fields |
+| - | `suggestion` | value `{source: "ai" or "template", model: string or null, settled: bool}` or null | Draft only. An unsettled suggestion blocks publishing the cell |
+| - | `note` | value: string | Draft only. An author note |
+| - | `trashed` | value: bool | Draft only |
+
+**WordForm**: `{tag, label, speak}`. `tag` is a string: `plural`, `past`, `ing`, `er`, `est`, `3sg` or an author-defined tag. Forms are explicit data per language. Rule-generated forms (for example from OpenAAC's inflection rules) become explicit forms only when an author accepts them, so nothing appears on the communicator's screen that a person didn't approve.
+
+**Action** (one atomic list per cell; in CBOR, an array starting with the tag):
+
+| Tag | Action | Fields | OBF equivalent |
+| --- | --- | --- | --- |
+| 1 | Word | none | default button behaviour |
+| 2 | Speak now (quick phrase): speak without adding to the message bar | none | `ext_bello_speak_now` |
+| 3 | Link | `page` (Id), `mode`: "go" or "visit" (go, then return after the next selection) | `load_board`; `ext_bello_link_mode` |
+| 4 | Home | none | `:home` |
+| 5 | Back | none | `ext_bello_action: back` |
+| 6 | Clear | none | `:clear` |
+| 7 | Backspace | none | `:backspace` |
+| 8 | Speak message | none | `:speak` |
+| 9 | Space | none | `:space` |
+| 10 | Open keyboard | none | `ext_bello_action: keyboard` |
+| 11 | Letters | `text` | `+text` |
+| 12 | Word form modifier: apply a form to the next word | `tag` | `ext_bello_action: form`; `:past`, `:ing`, `:er`, `:est` on import |
+| 13 | Unknown OBF action, preserved and ignored | `raw` (string) | as imported, for example `:suggestion` |
+
+Quick phrases are cells with the speak-now action, usually on a phrases page reached from the right-hand column. "Save this message" from the message bar adds a speak-now cell to the phrases page's next empty position, as a draft.
+
+**Zone** (a fixed region placed on pages; cells in it sit at the same place on every page that includes it):
+
+| # | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 1 | `name` | LocalText (Map) | |
+| 2 | `kind` | value: "shared" or "activity" | |
+| 3 | `size` | value: `[rows, cols]` | |
+| 4 | `cells` | Map of Id to Cell | `rect` relative to the zone. For an activity zone, these are the fallback cells |
+| 5 | `origin` | Provenance or null | |
+| - | `trashed` | value: bool | Draft only |
+
+- A **shared zone** holds cells defined once and shown identically on every page that places it, such as the right-hand columns of questions, "not", social words, quick phrases and folders that the design keeps the same on home and on folder and activity pages.
+- An **activity zone** is the fixed zone for the current and next activity. Its positions are filled in reading order from the current calendar item's `words`; positions without a word stay blank rather than shifting; when there is no current item, or the item has no words, the fallback cells show. The zone never grows, shrinks or moves on its own.
+
+The message bar, Home, Back, Keyboard, the Now/Next strip and the adult lock are app chrome, not grid cells. Display settings can hide the message bar.
+
+### Media library document
+
+Root containers: `meta` (`type` = 5) and `items`, a Map of Id to MediaItem.
+
+| # | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 1 | `kind` | value: "image", "audio" or "video" | |
+| 2 | `mime` | value: string | Any format; for example `image/heic`, `image/svg+xml`, `audio/mp4` |
+| 3 | `ref` | value: MediaRef | The wire format's `{1: media key, 2: content address, 3: padded length}`, stored as a byte string holding its exact encoding |
+| 4 | `len` | value: uint | Plaintext length |
+| 5 | `width`, `height` | value: uint or null | Pixels |
+| 6 | `duration_ms` | value: uint or null | |
+| 7 | `rendition` | value: Id or null | A display copy in PNG, JPEG or WebP (images) or MP4 with H.264 and AAC (video). Required when the original is another format, so every platform can show it |
+| 8 | `thumb` | value: Id or null | Optional small rendition |
+| 9 | `source` | value `{kind, set, set_item, url}` | `kind`: "camera", "photo_library", "file", "drawing", "symbol_set", "bello_icons", "ai", "import", "copy" or "speech". `set` and `set_item` name a symbol set and its entry |
+| 10 | `licence` | Licence or null | Null or all-null fields mean unknown |
+| 11 | `personal` | value: bool | True for the family's photos, drawings and recordings. Set by default for camera, photo library, drawing and recording sources |
+| 12 | `ai` | value `{model, approved: bool}` or null | An AI image can't be published until `approved` is true. Who approved is the author of the change that set it, from history, never a stored field |
+| 13 | `alt` | LocalText (Map) | Optional description, for previews and the profile photo |
+| 14 | `derived_from` | value: Id or null | For renditions and thumbnails |
+| - | `trashed` | value: bool | Draft only |
+
+Rules:
+
+- The device that adds an image stores the original bytes, whatever the format, and creates the rendition if one is needed. SVG originals are kept but never rendered directly; apps render the raster rendition. Animated images show their first frame unless the ImageRef sets `animate`.
+- **Metadata stripping.** On import, the core removes location and device metadata (EXIF GPS and maker notes, XMP location) from the original where the format allows this without re-encoding pixels (JPEG, HEIF, PNG, WebP), and renditions and thumbnails never carry metadata. A copy to another space strips again, so a family's location can't travel to another family. If a format can't be stripped without re-encoding, the core stores a re-encoded copy (lossless where the format allows) as the original, and tells the author.
+- **Approval from history.** An approval counts only if the change that set `approved` was signed by a device of an author who could publish at that change's log position. The publish step checks this from history; editing the field directly by another role doesn't count.
+- Size limits per original: 32 MiB for images and audio, 256 MiB for video. These protect low-end devices and the server quota and can be changed by the product.
+- Cropping, fit, padding, background and animation live in each `ImageRef`, so one photo can be shown differently on two buttons.
+
+### Calendar document
+
+Root containers:
+
+| Container | Type | Contents |
+| --- | --- | --- |
+| `meta` | Map | `type` = 2, `schema` |
+| `events` | Map of Id to Event | One-off events |
+| `templates` | Map of Id to Template | Week templates, such as "School week" and "Holiday week" |
+| `week_plan` | Map of ISO week (`2027-W05`) to value (template Id or `"none"`) | Which template applies to a week |
+| `default_template` | value: Id or null | Used for weeks not in the plan |
+| `overrides` | Map of occurrence key to Override | One-off changes to template occurrences |
+| `view` | Map | Calendar view settings (below) |
+
+**Event**:
+
+| # | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 1 | `date` | value: CivilDate | |
+| 2 | `start` | value: CivilTime | Every item has a nominal start, used for ordering; reordering a day changes starts |
+| 3 | `duration` | value: minutes | |
+| 4 | `time_fixed` | value: bool | If true, Now/Next advances by the clock; otherwise on "done" |
+| 5 | `title` | LocalText (Map) | |
+| 6 | `image` | ImageRef or null | |
+| 7 | `place` | value `{label: LocalText, image: ImageRef or null}` or null | |
+| 8 | `words` | value: `[WordRef]` | Fills the activity zone |
+| 9 | `model_words` | value: `[WordRef]` | "Words to model now" for partners |
+| 10 | `steps` | MList of value `{id, title, image}` | A routine within the item |
+| 11 | `previews` | value: `[{media: Id, caption: LocalText}]` | Literal photos or short videos shown before the event |
+| 12 | `confirmation` | value: "confirmed" or "maybe" | Maybe items are published only if the view settings show them |
+| 13 | `change` | value: Change or null | |
+| 14 | `reminders` | value: `[minutes before]` | |
+| 15 | `timer` | value: bool | Show a calm visual countdown |
+| 16 | `source` | value `{kind: "manual" or "external", uid: string or null}` | External calendar items arrive as drafts for approval |
+| - | `adult_only` | value: bool | Draft only: not shown to the communicator and never published. Still readable by every member device, including the communicator's own (see [privacy](#what-every-member-device-holds)) |
+| - | `note` | value: string | Draft only, with the same caveat |
+| - | `live` | value: bool | Draft only. Set at creation only when the author chooses "show now" with [live add](#publish-rules-and-calendar-live-add) on; the app never sets it otherwise |
+| - | `trashed` | value: bool | Draft only |
+
+**WordRef**: either `{page: Id, cell: Id}`, a reference to a vocabulary cell (so the activity zone shows the same word, picture and speech as its home location), or `{label: LocalText, image: ImageRef or null, speak: LocalText or null}` for a word that exists only in this event. A cell reference that the published vocabulary doesn't contain renders as nothing; an inline word's label always renders.
+
+**Change**: `{status, note, card, announce_days, details_by}`. `status` is "new", "changed", "cancelled" or "details_soon" (a confirmed known unknown). `card` is an ImageRef or null (the app shows the familiar change symbol when null). `announce_days` is how many days ahead the countdown starts. `details_by` is a CivilDate or null. The author sets the change flag on purpose; the app suggests it when an edit touches the time, place or activity of a published item, and doesn't suggest it for typo fixes or reminder times.
+
+**Template**: `name` (LocalText), `items` (Map of Id to TemplateItem), draft-only `trashed`. A **TemplateItem** has the Event fields 2 to 16 and, in place of `date` (key 1), `weekday` (1 to 7, Monday = 1).
+
+**Occurrence key**: `"<template item Id in base32>@<CivilDate>"`.
+
+**Override**: `cancelled` (key 1, bool), `patch` (key 2, a Map holding any of the Event fields 2 to 16 under their field names, so concurrent edits to different fields both survive; published with the Event **#** keys), `change` (key 3, Change or null). Moving one occurrence to another date is a cancel override plus a one-off event on the new date, with change flags on both.
+
+**View settings** (`view`): `default_view` ("now_next", "strip", "day" or "week"), `strip_len` (3 to 5), `look_ahead_days` (0 to 60), `locked` (the communicator can't widen the view), `show_maybe`, `done_display` ("tray" or "in_place"), `announce_days` (default for changes, 0 to 60), `near_minutes` (changes starting within this window need confirmation at publish, 0 to 1,440), `publish_at` (CivilTime or null: the default time for scheduled calendar publishes), `change_card_seconds` (how long a change card shows before the new item replaces Now, 0 to 600). Defaults are set by the product in chunk D8.
+
+**Expanding a day.** For a date D: take the template from `week_plan[iso_week(D)]`, else `default_template`, else none; take its items whose weekday matches D; for each, apply the override at its occurrence key (drop it if cancelled, otherwise apply the patch); add the one-off events dated D; drop trashed items, and maybe items if `show_maybe` is off; sort by start, then by Id. Times are civil times in the profile's time zone, so a daylight-saving change never moves "9:00 swimming".
+
+**Published window.** A calendar publish includes one-off events, overrides and week plan entries dated from 30 days before the publisher's local date onwards, plus every template. Older items stay in the draft and history. This keeps publishes bounded over years.
+
+### Settings document
+
+| Container | Type | Contents |
+| --- | --- | --- |
+| `meta` | Map | `type` = 3, `schema` |
+| `profile` | Map | `name` (string), `photo` (ImageRef or null), `languages` (value: ordered `[Lang]`, first is primary), `timezone` (IANA name), `communicator_author` (AuthorId or null) |
+| `presets` | Map of Id to Preset | |
+| `default_preset` | value: Id | |
+| `devices` | Map of DeviceKeyId (hex) to value `{preset: Id or null, label: string or null}` | Per-device choice, for example a wall display or the classroom tablet |
+| `handover_preset` | value: Id or null | Used when an author's device switches into this communicator's mode |
+| `team` | Map of AuthorId (hex) to value `{photo: ImageRef or null, relationship: string or null}` | For the communicator's own view of their team |
+| `partner` | Map | `usage_logging` (bool, default false), `remote_modeling` ("off", "ask" or "standing"; default "ask") |
+
+**Preset**: `name` (LocalText), and one nested Map per group, so edits to different settings merge cleanly. In published states each group is a map keyed by the field's 1-based position within its group in the table below. Defaults are starting values for chunk D8; the product may change defaults, not ranges.
+
+| Group | Field | Type and range | Default |
+| --- | --- | --- | --- |
+| `touch` | `activation` | "down", "up" or "first_contact" | "up" |
+| | `hold_ms` | 0 to 5,000 | 0 |
+| | `repeat_ignore_ms` | 0 to 3,000 | 0 |
+| | `ignore_multi_touch` | bool | false |
+| `scan` | `enabled` | bool | false |
+| | `style` | "auto", "step", "step_timeout" or "hold" | "auto" |
+| | `pattern` | "row_col", "col_row", "linear" or "groups" | "row_col" |
+| | `rate_ms` | 250 to 10,000 | 1,500 |
+| | `first_pause_ms` | 0 to 10,000 | 0 |
+| | `loops` | 1 to 20 | 3 |
+| | `restart` | "page_start" or "current" | "page_start" |
+| | `accept_on` | "press" or "release" | "press" |
+| | `auditory` | bool | false |
+| | `prompt_output` | "speaker" or "headphones" | "speaker" |
+| `gaze` | `dwell_ms` | 100 to 5,000 | 800 |
+| | `select_by` | "dwell", "switch" or "tap" | "dwell" |
+| | `cursor_visible` | bool | false |
+| | `rest_region` | "none", "top", "bottom", "left" or "right" | "none" |
+| `display` | `label_position` | "above", "below" or "hidden" | "below" |
+| | `show_images` | bool | true |
+| | `text_scale_pct` | 50 to 300 | 100 |
+| | `gutter_pct` | 0 to 30 | 5 |
+| | `high_contrast` | bool | false |
+| | `colour_scheme` | "inherit" or a scheme | "inherit" |
+| | `message_bar` | "shown" or "hidden" | "shown" |
+| | `symbols_in_bar` | bool | true |
+| | `word_on_select` | bool | false |
+| `speech` | `speak_on_select` | bool | true |
+| | `clear_after_speak` | bool | false |
+| | `auditory_fishing` | bool | false |
+| `navigation` | `auto_return` | "inherit", "home" or "stay" | "inherit" |
+| | `swipe_paging` | bool | false |
+| `feedback` | `click_sound` | bool | false |
+| | `highlight` | bool | true |
+
+**Resolution order** for settings that exist at several levels, such as auto-return: cell action mode, then page, then preset, then board. The preset for a device is `devices[key id].preset`, else `handover_preset` in handover mode, else `default_preset`.
+
+### Voice document
+
+| Container | Type | Contents |
+| --- | --- | --- |
+| `meta` | Map | `type` = 4, `schema` |
+| `voices` | Map of Lang to value VoiceChoice | VoiceChoice: `{engine: "bundled" or "system", voice, version, rate_pct, pitch_pct, volume_pct}`; percentages 25 to 400, default 100 |
+| `prompt_voice` | value: VoiceChoice or null | A separate voice for scanning prompts and auditory fishing |
+| `pronunciations` | Map of Id to value `{lang, written, spoken, whole_word, case_sensitive}` | `spoken` is a respelling the engine reads |
+| `renders` | Map of render key (hex) to value `{media: Id}` | Rendered speech audio, so a button sounds identical everywhere |
+
+**Render key**: `SHA-256("bello/render/v1" || 0x00 || enc([VoiceChoice, lang, speech text]))`, with VoiceChoice encoded as a map keyed 1 to 6 in the order above, and the speech text being the text after pronunciation substitutions. Changing one pronunciation therefore invalidates only the renders whose text it affects.
+
+**Who decides the audio.** A voice publish includes a render only if the change that wrote its `renders` entry was signed by a device of an author who could publish at that change's position. The publishing device renders, before sealing, every missing or untrusted render that the published vocabulary needs. So an editor without publish rights can't change what the communicator hears. Communicator devices render locally whatever is missing from the published index. Recordings on cells (`audio`) are ordinary content that the publisher sees and hears in the summary.
+
+### Local-only state
+
+Some state never syncs in version 1, because communicator devices are device-only members and can't write (encryption open question 2), or because it is private to one device:
+
+- the message bar's contents, undo after Clear, and "hold that thought";
+- calendar items marked done on that device, with their times;
+- quick settings changed on the communicator's device, kept as local overrides of the published preset. An override is cleared when a settings publish changes that same field of the preset the device uses, or when an adult clears it on the device;
+- which spaces are marked handover-ready, and the media cache;
+- in-session undo stacks.
+
+When a writable communicator kind is added, done marks and favourites become a sixth document written by communicator devices.
+
+### What every member device holds
+
+The encryption design lets every member read everything in the space, drafts included. So adult-only calendar items and author notes ("dentist on Tuesday, tell Sam on Monday") are readable by any member device's storage, including the communicator's own tablet or a shared classroom tablet. To limit exposure, communicator devices fetch the calendar's change envelopes only while live add is on, and otherwise hold only publishes. The authoring UI says "not shown to Sam", never "private" or "hidden".
+
+## Envelopes and the CRDT
+
+### Change payload
+
+The plaintext of a kind 1 envelope:
+
+```
+ChangePayload = {
+  1: 1,                 ; payload version
+  2: uint,              ; document type code, must match the directory
+  3: [+ uint],          ; sessions whose peer ids the updates use, ascending
+  4: bstr,              ; Loro updates: ExportMode::UpdatesInRange over the sender's own spans
+}
+```
+
+A device seals, at upload time, every local change of that document it hasn't yet sealed, in one or more envelopes.
+
+### Peer binding and attribution
+
+Each device writes to a document under peer ids derived from its own key:
+
+```
+peer = u64 from the first 8 bytes, big-endian, of
+       SHA-256("bello/crdt-peer/v1" || 0x00 || space id || document id || sender device id || u64(session))
+```
+
+`session` is a counter the device keeps for each document. The device reuses its current session while its local store shows a clean shutdown and moves to the next value, persisted before the first commit, after an unclean shutdown or whenever the local store can't prove continuity. Loro warns that two concurrent writers must never share a peer id; one local store per device, commits persisted before export, and a new session after any doubt guarantee that. Sessions stay few (typically one per document per device for years), which keeps version vectors small; chunk D2 measures peer count in its benchmark. If a derived value is one Loro reserves (docs.rs documents none; chunk D2 confirms), the device skips to the next session.
+
+On receipt, after the envelope layer has accepted the envelope and decrypted it, the core checks:
+
+1. The payload decodes strictly and its document type matches the directory entry for the envelope's document id.
+2. **Peers, verified by import.** The core imports the updates into a scratch copy of the current document and checks that the operation log's version vector grew by exactly spans on peers derived from the sender's device id and the listed sessions, and by nothing else. `decode_import_blob_meta` is used only as a quick pre-check, because its version vectors are partial. If the envelope's dependencies are missing, the check waits with the envelope (held). Chunk D4 benchmarks the cost of the scratch copy per envelope; if it is too high, the core imports into the working copy, checks the version-vector change there, and rebuilds the document if the check fails.
+3. **Lamport values.** Chunk D4 establishes whether Loro recomputes Lamport timestamps on import or trusts the blob. If it trusts them, the core checks that each imported change's Lamport value is one more than the highest Lamport value among its dependencies (read with `get_change`), so a writer can't win every last-writer-wins contest with a huge value or overflow later commits.
+4. **No conflicting overlap.** No ID span in the envelope overlaps a span already received in another envelope with different content. Content is compared in a canonical form (the JSON updates over the overlapping span, `export_json_updates`), because Loro silently drops duplicate ids on import. Identical overlap is a duplicate and is dropped. Different content is **equivocation**: both envelopes are quarantined and admins are alerted, as for device sequence numbers.
+5. **Hostile input.** Any Loro error, or a panic (caught with `catch_unwind`), while decoding or importing quarantines the envelope. For a pinned Loro version this is deterministic.
+
+An envelope failing checks 1 to 5 is quarantined. The checks depend only on the envelope and the accepted set, so every device reaches the same result.
+
+So every change is attributed to a device by its peer, and to an author through the log at the envelope's position, with the envelope's signature as proof. Devices show attributions from signed change envelopes as certain.
+
+### Building a document from accepted envelopes
+
+The envelope layer decides which envelopes are accepted (authorisation by log position, cuts, equivocation). The data model turns an accepted set into a document:
+
+- **Additions** are imported incrementally into the working copy with `import_batch`. The CRDT gives the same state in any order.
+- **Removals** (a newly learned cut, a new quarantine, an equivocation) trigger a rebuild of that document: an empty `LoroDoc`, then every accepted change envelope's updates, in `(sender device id, device seq)` order so logs are reproducible.
+- After either, changes still pending in `ImportStatus.pending` lack a dependency, and their envelopes are classified as below.
+
+### Holds and quarantine
+
+- An envelope with pending changes is **dependent-quarantined** if any dependency of its changes, directly or through other pending envelopes, lies inside a quarantined or dependent-quarantined envelope's span. Otherwise it is **held** until its dependencies arrive. The core reads dependency ids from each pending change's metadata; chunk D4 confirms the Loro call for pending changes, and if there is none, parses the change headers of the update blob, whose format is stable in 1.x.
+- Held and quarantined changes are never shown in the draft or included in a publish.
+- For quarantined work, the app offers each affected author "re-apply my changes": the core forks the document with the quarantined envelopes included, computes the item-level difference from the accepted state for the items those changes touched, and applies it as new changes, attributed to the author's current device.
+
+### Snapshots
+
+A snapshot is a cache that lets a newly paired author device start work without importing every change first.
+
+```
+SnapshotPayload = {
+  1: 1,                 ; payload version
+  2: uint,              ; document type code
+  3: 1 / 2,             ; mode: 1 full (ExportMode::Snapshot), 2 shallow (ExportMode::ShallowSnapshot at the covered frontiers)
+  4: bstr,              ; Loro snapshot
+  5: [+ [uint, uint]],  ; covered version vector: [peer, counter end], ascending by peer
+  6: bstr .size 32,     ; state hash
+}
+```
+
+- **Who.** Only devices with write rights for the whole document at their log position: admins and editors, never viewers or device-only members. In version 1 every writer can write every document; if per-document write restrictions are added later, only devices allowed to write the whole document may snapshot it.
+- **When.** After 1,000 change envelopes since the last snapshot of the document, at most once a day per device. Duplicates are harmless.
+- **What.** Only changes from envelopes the snapshotting device has accepted; never held changes. A full snapshot is used when it fits the [size limit](#envelope-sizes); otherwise a shallow one, since history is available from the change envelopes anyway.
+- **Using one.** A joining device imports the snapshot and shows the state at once, with every attribution marked "from a snapshot made by Alex". In the background it fetches the covered change envelopes, runs them through the envelope layer and rebuilds from the accepted set. If every covered envelope was accepted and the rebuild's version vector or state hash differs, the snapshot is false: the device discards it and alerts admins. If the device rejected some covered envelopes (for example because it knows a cut the snapshot's maker didn't), a difference is expected: it discards the snapshot quietly.
+- **Never decisive.** Acceptance is always decided from change envelopes. The server keeps every change envelope for the life of the space, so the audit trail is complete.
+- **Local compaction.** A device may keep its working copy as a shallow snapshot and drop old envelopes from local storage when space is short, fetching them again from the server for a rebuild or a history view. It must keep history back to the oldest write that is a head of an [unresolved conflict](#conflicts).
+
+### Envelope sizes
+
+The wire format limits an encoded envelope to 4 MiB. Estimates for the test fixtures (a 5,000-cell board set over 120 pages, a year of calendar, 2,000 media items), to be measured in chunk D2:
+
+| Item | Estimate | Rule that keeps it under the limit |
+| --- | --- | --- |
+| A typical change envelope | A few KiB | None needed |
+| A large action (copy in, library adoption, import) | Up to several MiB of updates | Split into commits of at most 1 MiB each (one action record in parts); each envelope carries whole commits up to 3 MiB |
+| Full snapshot of the vocabulary with history | 1 to 4 MiB | Falls back to a shallow snapshot when the full one would exceed 3.5 MiB |
+| Vocabulary publish: state (zstd) plus 2,000 media records | About 150 KiB plus 250 KiB | A publish whose padded payload would exceed 4 MiB is refused with an explanation; the fixture leaves about ten times headroom |
+
+This design therefore keeps the 4 MiB limit. If chunk D2's measurements show publishes above 1 MiB for the fixture, the limit is revisited in the wire format before encryption chunk 4 is built.
+
+## Drafts, publishing and versions
+
+### Draft and published state
+
+```mermaid
+flowchart LR
+    A[Alex edits on a phone] --> D[(Shared draft<br/>Loro document)]
+    R[Ms Rivera edits on a laptop] --> D
+    D -->|publish: validate, summarise,<br/>confirm layout changes| P[Publish envelope<br/>complete published state]
+    P --> CD[Sam's tablet]
+    P --> WD[Wall display]
+    P --> HO[Alex's phone in handover mode]
+    P -.->|roll back: a new publish<br/>with an earlier state| P
+```
+
+- **The draft** is the Loro document for a type. Every writer edits the same draft, and every member can read it, as the encryption design requires. Drafts are marked in the UI by a dashed edge and a word tag.
+- **The published state** is the state in the latest accepted publish of that document, a plain CBOR structure.
+- **Pending changes** are the item-level difference between the draft and the latest published state, attributed through the draft's history, plus every open conflict, even one whose current value equals the published one. Partial publishes, rollbacks and concurrent publishes all fall out of this state-based definition.
+
+Per-author branches were rejected. Selectively merging one author's CRDT changes into another state is not something either library supports cleanly, branches would double the places conflicts arise, and they would hide work the encryption design already lets the whole team read. The UI groups pending changes by author instead.
+
+### Publish payload
+
+The plaintext of a kind 3 envelope:
+
+```
+PublishPayload = {
+  1: 1,                    ; payload version
+  2: uint,                 ; document type code
+  3: [uint, uint],         ; schema [major, minor] of the state
+  4: [+ [uint, uint]],     ; source version vector of the draft: [peer, counter end], ascending by peer
+  5: bool,                 ; partial publish
+  ? 6: tstr,               ; version name, for example "Swimming words"
+  ? 7: tstr,               ; note to the team
+  8: time,                 ; claimed time (publisher's clock; display only)
+  ? 9: [tstr, tstr],       ; effective at: [CivilDate, CivilTime] in the profile time zone
+  ? 10: bstr .size 32,     ; base: envelope hash of the publish this was computed against
+  ? 11: bstr .size 32,     ; rollback of: envelope hash of the publish whose state this restores
+  ? 12: PublishGroup,
+  13: bstr,                ; state: deterministic CBOR of the type's published state, zstd-compressed
+  ? 14: [+ MediaRecord],   ; every media item the state references, including renditions and thumbnails
+  ? 15: [+ SummaryItem],   ; change summary against the base
+  ? 16: [+ bstr .size 16], ; ids of live-added events this publish absorbs (calendar only)
+}
+
+PublishGroup = { 1: bstr .size 16, 2: [+ document-id] }   ; group id, member document ids, ascending
+
+MediaRecord = {
+  1: bstr .size 16,        ; media Id
+  2: MediaRef,             ; wire format section 7: key, content address, padded length
+  3: tstr,                 ; mime
+  ? 4: uint, ? 5: uint,    ; width, height
+  ? 6: uint,               ; duration in milliseconds
+  ? 7: bstr .size 16,      ; rendition Id
+}
+
+SummaryItem = {
+  1: uint,                 ; item type: 1 page, 2 cell, 3 zone, 4 event, 5 template item, 6 override, 7 setting, 8 voice entry, 9 grid size
+  2: [+ (bstr .size 16 / tstr)],  ; path: Ids, or text keys for settings and voice fields, for example [page, cell] or [preset, "touch", "hold_ms"]
+  3: uint,                 ; change: 1 added, 2 changed, 3 moved, 4 hidden, 5 shown, 6 removed, 7 appearance
+  ? 4: bstr,               ; "before": the item's CBOR in the base, for calendar items with a change flag
+}
+```
+
+Each type's published state is the entity tables above, encoded as [described](#encoding-published-states-and-hashes), without draft-only fields. Trashed items, unplaced cells, unsettled suggestions, adult-only events and author notes are left out. Hidden and reserved cells are included, because the communicator's device needs their positions. Compression (zstd, pinned crate, level 3; the output needn't be deterministic, because the envelope is signed as sent) happens before the envelope layer pads and encrypts; publish payloads are written by authors only, so compression side channels do not arise.
+
+The communicator's device needs nothing from the draft or the media library to render a publish.
+
+**Counters and ordering.** Publish counters and ordering are per document id: a publishing device sets the counter to one more than the highest counter it has seen among publishes of the same document naming the same log position (encryption design; [wire format section 6.3](encryption-wire-format.md#63-envelope-hash-and-publish-ordering)).
+
+### Publishing
+
+An author who can publish chooses what to publish; the core then:
+
+1. **Validates** the resulting state against every [invariant](#validation-rules-and-invariants). Publishing is blocked while any is broken or any unresolved conflict touches a selected item.
+2. **Summarises** the difference from the base publish: added, changed, moved, hidden, shown, removed, appearance changes (picture or colour) and grid size changes.
+3. **Asks for confirmations** as the [stable core rules](#moves-and-the-stable-core) require, and for calendar changes that touch the current or next item or start within `near_minutes` (these also get a change card).
+4. **Seals** one publish envelope per document, with a publish group when several documents are published together.
+
+A **partial publish** takes selected items from the draft and everything else from the base publish. The core adds what the selection depends on and shows it before sealing: new pages that selected links point to, media the selection uses, and cells whose positions the selection vacates or fills (a cell moving into a spot another unselected cell is leaving). What remains stays pending.
+
+A **publish group** makes a multi-document publish atomic: a device applies the members together. A member counts as satisfied when the device holds it, accepted, or when that document already displays a publish ordered higher than the member. A group whose member is quarantined or never arrives is not applied, and admins are told.
+
+**Every publish waits for a pause.** A communicator device applies a newly effective publish only after 30 seconds with no selection, so the screen never changes mid-message. Publishes that arrive during the wait collapse into the highest-ordered one, so concurrent publishes don't flicker.
+
+A **scheduled publish** sets `effective_at`, and devices hold it until their clock passes that time (and then the pause above). The state is fixed when it is sealed; edits made afterwards stay pending. While a scheduled publish is waiting:
+
+- an immediate publish is computed as a partial publish over the currently effective state, so tonight's typo fix doesn't reveal tomorrow's changes;
+- the publishing device then re-seals the scheduled publish, with the immediate publish's items applied to it, with a higher counter and the same `effective_at`, so it still takes effect at its time and keeps the fix. Rendering always picks the highest-ordered effective publish.
+
+**Concurrent publishes.** If Alex and Dr Lee publish at the same time, the encryption design's ordering picks one for every device. The other publisher's app shows that their publish was superseded and which of their changes are still pending (the state-based difference), ready to publish again.
+
+### Versions and rollback
+
+- Every publish is a **version**, with an optional name and note. The version list of a document is its accepted publishes in publish order.
+- **Roll back to a version:** a new publish whose state is that version's state (with `rollback_of` set), revalidated against the current schema. Its media blobs are still stored, because blobs are kept for the life of the space in version 1. Rollback never rewrites history. A calendar rollback still includes live-added events covered by its source version vector, as every calendar publish does.
+- **Revert one publish P:** a new publish in which every item P changed takes its value from P's base publish state (field 10), and every other item keeps its current published value. Items changed again since P are listed as conflicts for the author to settle.
+- **Bring the draft back to a version:** an optional follow-up that writes, as one attributed change, the values needed to make the draft match the chosen state. Without it, the later draft edits remain pending.
+
+### Publish rules and calendar live add
+
+The default rule, from the encryption design, is that only kind 3 envelopes reach the communicator's screen. Version 1 defines one exception, **calendar live add**, a field of `PublishRules` in the space settings. It is off by default and only an admin can turn it on. Editing it is part of chunk D8.
+
+A change envelope to the calendar document is **live-eligible** if all of these hold:
+
+1. The space settings in effect at the envelope's log position have live add on. (The signer's write permission at that position is already checked by the envelope layer.)
+2. Every operation in it inserts a new key into `events` and sets fields of the events it creates, and nothing else: no edits to existing events, no overrides, no template or week plan changes, no change flags.
+3. **The author chose it.** Each created event has `live` set to true in the same envelope, `adult_only` unset or false, `trashed` unset or false, and `source.kind` "manual". So an adult-only event, an event kept as a draft for review, and an event suggested from an external calendar are never eligible, whatever the setting.
+4. Each created event's Id is absent from the document at the envelope's causal past (read with `fork_at` at its dependencies) and from every accepted calendar publish. This stops an editor overwriting an existing event through last-writer-wins while passing rule 2.
+5. Each event's `date` is after the date of the change's claimed time in the profile's time zone. Changes to today always need a deliberate publish.
+6. The event has no `previews`; `image`, `place.image` and inline word images, if present, name media items whose records are in the latest accepted vocabulary or calendar publish.
+
+Eligibility is computed from the operations (`export_json_updates` over the envelope's spans), never from the action record, so it is deterministic. The author's app seals each live add in an envelope of its own.
+
+**Display.** A communicator device shows a live-added event, read as it stood at the end of its envelope, when:
+
+- live add is on both at the envelope's position and at the device's latest verified log head, so an admin who turns it off stops live adds at once, even ones that name an older position; and
+- no later calendar publish absorbs it (lists its Id in field 16); and
+- it passes the same filters as day expansion and publishing: a maybe event shows only if the published `show_maybe` is on, and only events within the published window count.
+
+Images whose records the device doesn't hold render as the label alone, WordRefs resolve against the published vocabulary, and the calendar invariants (rule 14) are checked at display time; an event that fails them isn't shown.
+
+**Absorption.** Every calendar publish, partial publishes and rollbacks included, absorbs every live-eligible event whose envelope lies within its source version vector: it includes the event in its current draft state and lists its Id in field 16. An event trashed in the draft, or since made adult-only or a hidden maybe, is left out and gets a "removed" summary item, so the change is visible to the team and the communicator gets a cancellation rather than a silent disappearance. Because eligibility and display apply the same filters, an event that was shown live is left out by a publish only through an author's later edit.
+
+### What a communicator device renders
+
+For each document, the device renders:
+
+1. the **highest-ordered accepted publish** whose `effective_at` has passed and whose group, if any, is satisfied, applied after the pause, never moving to a lower-ordered one (encryption design);
+2. for the calendar, plus live-added events as above;
+3. combined with local-only state: message bar, done marks and local quick-setting overrides.
+
+If the latest publish has a schema version the app doesn't support, the device keeps rendering the last publish it can decode and tells adults that an update is needed. A publish whose state fails to decode or breaks a structural invariant is treated as invalid content: it is kept, not shown, and admins are alerted. A missing media blob renders the label without the picture until the blob arrives.
+
+Author devices in handover mode run exactly the same function, so a child sees the same board on a parent's phone as on their own tablet.
+
+## Concurrency and conflicts
+
+### Merge behaviour by value type
+
+| Value | Merge behaviour |
+| --- | --- |
+| Field holding a plain value (label in one language, state, rectangle, image reference, action list) | Last writer wins by Lamport timestamp, then peer id. Concurrent different writes are a field conflict, surfaced until resolved |
+| LocalText, override patches, preset groups | Each key merges separately |
+| Maps keyed by Id (pages, cells, events) | Concurrent additions never collide, because Ids are random |
+| Movable lists (routine steps, the authors' page list) | Concurrent moves of the same item: one wins, no duplicates. Concurrent inserts: both kept |
+| Trash flag against other edits | Both apply: the item is trashed and carries the edits. Surfaced as a conflict |
+
+### Conflicts
+
+Conflicts are a pure function of the draft's full history, so every device shows the same list.
+
+**Field conflicts.** For every map key (container and key), the **heads** are the writes to that key that no other write to that key causally follows, over the whole history. Two or more heads with different values form a field conflict. The core keeps a persisted **heads index**, updated from each accepted envelope's operations (`export_json_updates` over its spans) and rebuilt with the document. This catches the cases a scan since the last publish would miss: Alex's write was published, then Ms Rivera's concurrent offline write arrives; both are heads, so the conflict shows even though last-writer-wins kept Alex's value and the draft equals the published state. Partial publishes and rollbacks don't hide conflicts either, because the index doesn't depend on publishes.
+
+A conflict ends when a write to the key causally follows all its heads. So resolving always writes a new value, even "keep theirs" when theirs already won.
+
+**Semantic conflicts.** After each merge the core checks the merged draft against the invariants that concurrency can break.
+
+| Conflict | Example | Choices shown | Notes |
+| --- | --- | --- | --- |
+| Same field, different values | Alex relabels "drink" as "juice"; Ms Rivera, offline, relabels it "water" | Keep mine, keep theirs | "Use both" is offered for list fields such as an event's `words` or `previews`: the union, mine first |
+| Two cells in one position | Both add a word to the same empty cell | Use both, keep mine, keep theirs | Use both: the author picks an empty position for the newer cell, or confirms a move if both cells are established. Keep one: the other becomes unplaced, not deleted; unplacing an established cell needs publish confirmation |
+| Concurrent moves of one cell | Both move "park" to different places | Keep mine, keep theirs | The rectangle is atomic, so the result is always one person's choice |
+| Cell outside the grid | Alex shrinks a page's grid while Ms Rivera adds a word in the last column | Grow the grid back, unplace the cell | |
+| Edit against delete | Dr Lee trashes a page that Alex just added words to | Restore with the edits, keep deleted | |
+| Link to a trashed page | A folder button points to a page trashed concurrently | Restore the page, remove the link | Blocks publishing the link |
+| Cell overlaps a zone | A zone is placed over cells added concurrently | Move the zone back, unplace the cells | |
+| Possible duplicate | Two authors add "swimming" at 16:00 on the same day | Keep both, keep one | A hint, not blocking |
+
+When the person resolving is neither author, the UI shows names in place of "mine" and "theirs". Any writer can resolve a conflict; the resolution is an attributed change with the action `conflict.resolve`.
+
+### Moves and the stable core
+
+A learned word never moves except by an explicit author action. An **established** cell is one that is visible or hidden in the latest accepted publish. Its **on-screen positions** are its absolute rectangles on every page where it appears, as the [render model](#render-model) computes them: a page cell on its page, a zone cell on every page that places the zone.
+
+1. **At the write.** The only core operations that change an established cell's on-screen positions are explicit layout actions with a confirmation from the UI, which offers hide or an empty cell first: `move_cell`, moving, resizing or removing a zone on a page, editing a shared zone's cell rectangles, and changing a page's grid size (which rescales every cell on it; the confirmation names the page). Imports, AI suggestions, template updates, library adoptions, conflict resolutions and merges never call them: AI suggestions go only into empty positions, and "use both" places only the newer, unestablished cell unless the author confirms a move.
+2. **In the merge.** Rectangles and zone placements are atomic, so a merge can't create a position nobody chose. A grid can't shrink past a placed cell; a merge that produces that state is a conflict.
+3. **At publish.** The core compares on-screen positions between the base publish and the new state. Every established cell whose position on any page changed, or that no longer appears on a page where it appeared (unplaced, or its zone removed from the page), needs its own confirmation from the publisher ("Sam knows where 'more' is; move it anyway?"), however the change arose. A zone edit lists every affected page, and a grid size change gets one confirmation naming the page. Trashing an established cell is confirmed the same way. Nothing moves or disappears on the communicator's screen without a person confirming it.
+
+Moves and edits to different fields of the same cell merge: a cell moved by one author and relabelled by another ends up moved and relabelled, with no conflict.
+
+## History and undo
+
+- **Attributed history.** Each document's history is its list of changes: who (device and author), when (claimed time), what (operations) and why (the action record and its note). It can be filtered by item, and publishes appear in it as milestones.
+- **In-session undo and redo** use Loro's `UndoManager`, which undoes only this device's own changes, as new changes.
+- **Revert one change.** For each field the change wrote, the core restores the value it had just before the change (read with `fork_at` at the change's dependencies), if the field still holds the change's value; fields changed again since are listed as conflicts. Items the change created are trashed; items it trashed are restored.
+- **Revert a publish and roll back** are described under [versions and rollback](#versions-and-rollback).
+- **Recently hidden** lists cells hidden in the last 90 days, for quick re-showing. Hidden is a state, so hidden cells stay in place indefinitely.
+- **Recently deleted** lists trashed items for 90 days. After that, any writer device purges them from the draft as an attributed `purge` change; they remain restorable from history by reverting the change that trashed them. Ninety days covers a school term; a per-space setting may follow later. Ages come from claimed change times, which is acceptable because retention is a display policy, not a security property.
+- **Retention.** The server keeps every envelope and every media blob for the life of the space in version 1 ([decisions](#decisions-on-open-questions)).
+- **Partner actions** (modeling selections) are never recorded.
+
+## Sharing
+
+### Copy
+
+A copy needs one device that is a member of both spaces, such as Dr Lee's laptop, which works with Sam's family and another family.
+
+1. **Choose.** The author picks pages, zones, or calendar templates and events. The core lists pages reachable through link cells; the author includes them or lets those links become plain words. No broken link is saved.
+2. **Re-identify.** Every page, cell, zone and event gets a new Id; links and WordRefs are rewritten through the mapping.
+3. **Media.** For each personal media item, the author chooses once per copy: keep all, replace with symbols, or leave the picture blank. Kept and non-personal media are decrypted from the source, stripped of metadata, and, as the encryption design requires, re-encrypted with fresh keys in the target space under new media Ids, with `source` and `licence` carried over.
+4. **Provenance.** Each copied page, cell and zone gets `origin = {kind: "copy", label, source_id: <source Id>, licence: <carried>}`. `label` defaults to the source page name, and the author can edit it before saving, because a page name can carry personal details. No source space id is stored.
+5. **Land as a draft** in the target, as one `copy.in` action (in parts if large). Nothing is published.
+
+Copies are independent from then on. Cross-household copies where nobody is in both spaces use [public export](#public-export) and import, or a library space. A whole-space copy (every page, zone, calendar item, setting and voice entry) is the same procedure and is what encryption chunk 10 uses to start a new space from a local copy.
+
+### Link: library spaces
+
+A **link** keeps pages in step between communicators, for example a family board used by Robin and Casey. It follows the encryption design's constraint directly:
+
+- The shared pages live in a **library space** with its own membership log, keys and admins. Its membership is managed by its own admins and never derived from Robin's or Casey's spaces.
+- Each communicator space **adopts** a library publish by copying its page states into its own vocabulary draft, re-encrypting media with fresh keys.
+- **Stable local Ids.** Every adopted page, cell, zone and media item gets a local Id derived from the link and the library Id: `first 16 bytes of SHA-256("bello/link-id/v1" || 0x00 || link Id || library Id)`. The same library cell therefore keeps the same local Id across every adoption, so it stays established and its moves are caught by publish confirmation. Adoption is the one way an established cell's position can change without a layout action in the communicator's own draft, so for adopted pages the publish confirmation is the only check, and it always applies. When a library media item's blob is unchanged since the last adoption, the existing local media item is reused rather than re-encrypted again. `origin.source_id` also records the library Id.
+- **Closure.** Adoption follows the copy rules: link cells pointing to library pages outside the adopted set are either added to the set or become plain words, chosen when the link is created and offered again when an update adds such links.
+- **LibraryLink** (in the communicator's vocabulary document): `library` (value: space id, genesis hash and label), `pages` (value: library page Ids), `adopted` (value: the adopted publish's envelope hash, log position and counter).
+- **Updates are offered, never pushed.** When the library has a higher-ordered publish than the adopted one, authors of each communicator see "update available". Adopting writes the new page states into the draft as one `link.adopt` action, keeping the local visibility choices; the communicator's next publish asks for confirmation of any changed on-screen positions as usual.
+- **Local edits** to linked pages are limited to `state` and `explore` of cells, so each communicator can reveal words at their own pace. Anything else needs either an edit in the library or **unlinking**, which clears `link` and makes the pages ordinary copies.
+- **Communicator devices never join library spaces.** What they render is always in their own space's publishes.
+- Authors who adopt updates must be members of the library space; the app offers to invite them when a link is created.
+- **"Used by" labels are optional.** An adopting author may write a label such as "Robin" into the library's `used_by` map. The app warns first that every member of the library space, possibly including other families, will see it.
+
+### Public export
+
+Public export is plaintext by design: OBF or OBZ files written locally, always started by a person, never automatic, and never sent to the sync server. Before export the core lists every personal media item, with the same keep, replace or blank choice (replace is preselected), strips image metadata, and flags media whose licence is unknown or restrictive (non-commercial or no-derivatives). The [OBF mapping](#obf-mapping) defines the file contents.
+
+## Several profiles on one device, and handover mode
+
+- **Profiles are spaces.** A device holds one local store per space it is a member of: accepted envelopes, draft working copies, published states, media cache and local-only state, each encrypted under the local storage key. A device can be a member of many spaces: Alex's phone is an author device in Robin's and Casey's spaces; the classroom tablet is a device-only member in three communicators' spaces.
+- **The profile list** is local: each space's id plus the name and photo from its latest published settings. On shared tablets the picker shows photos, for communicators who don't read. Switching profiles needs no network and doesn't unload the previous profile's render model, so switching back is instant.
+- **Handover mode.** Alex's phone switches into Casey's communicator mode. It renders Casey's published state with the same function a communicator device uses, with the preset from `handover_preset` (or Alex's device entry in `devices`). Author tools are hidden behind the app-level lock described in the encryption design.
+- **Handover-ready.** An author marks a space handover-ready on a device. The device then prefetches every media blob and rendered speech file referenced by the latest publishes, and shows whether it is ready. This is what lets a parent's phone stand in, offline, when a child's tablet is lost or flat.
+
+## Render model
+
+The core computes every button's position, so a word sits in the same place on every device. For a page, it returns the grid size, each zone's cells at absolute positions, each page cell's rectangle, state and content, the resolved settings and the colours. Rectangles are in grid units; the app scales the grid to the screen with the preset's gutters and never reflows it on rotation or resize. The core also computes the path from the home page to any word through link cells (for partner tools), the current activity zone contents, and the day's expanded schedule. The same on-screen positions feed the [stable core](#moves-and-the-stable-core) checks.
+
+## Schema evolution
+
+- Each document has `meta.schema = [major, minor]`. A minor version adds optional fields; a major version changes meaning and needs a migration written as ordinary changes.
+- Loro keeps fields an older app doesn't know, and the core edits field by field, so an older app editing a newer draft doesn't remove them. An older app doesn't write to a document whose major version is newer than it supports.
+- Published states are decoded strictly. A publisher writes the lowest minor version that can express the state, so older communicator apps keep working until a publish uses a new feature; then they keep showing the last publish they can decode.
+
+## OBF mapping
+
+Decision 0009: the board model is a superset of Open Board Format, with a written mapping and import and export later. Bello's extension prefix is `ext_bello_`.
+
+| Bello | OBF | Notes |
+| --- | --- | --- |
+| Page | Board (`.obf`) | Board `id` from `origin.obf_id` when present, otherwise the page Id in base32 |
+| Vocabulary document | Board set (`.obz`) with `manifest.json`; `root` is `board.home_page` | |
+| `page.name` | `name` | Primary language; other languages through `strings` |
+| `page.description` | `description_html` | Escaped plain text |
+| `page.grid` | `grid.rows`, `grid.columns` | |
+| Cell `rect` | `grid.order` | The cell's Id at its top-left position. Spans: `ext_bello_rect`, with other covered positions null. Apps that ignore the extension see a plain one-cell button |
+| Cell `area` (scene) | Button `top`, `left`, `width`, `height` | OBF free positioning, as fractions of the board |
+| `page.background` | `ext_bello_background` | Image entry in `images` |
+| Cell Id | Button `id` | Numeric ids on import become strings; original ids are kept in `origin.obf_id` and reused on export |
+| `label` | `label` | Primary language |
+| `speak` | `vocalization` | |
+| Other languages | Board `strings`: locale to map of original string to translation | Built on export from LocalText; read into LocalText on import |
+| `image` | `image_id` referring to `images[]` (`id`, `content_type`, `width`, `height`, `path` in OBZ or `data`, `license`, `symbol`) | The cropped, padded rendering is exported as the image; the ImageRef goes in `ext_bello_image` |
+| MediaItem `source.set`, `source.set_item` | Image `symbol` (set and name) | |
+| `audio` | `sound_id` referring to `sounds[]` | |
+| MediaItem `licence` | `license` (`type`, `copyright_notice_url`, `source_url`, `author_name`, `author_url`) | Unknown licences are flagged before export |
+| `style.bg`, `style.border` | `background_color`, `border_color` as `rgb(...)` or `rgba(...)` | |
+| `state`: hidden | `hidden: true` | |
+| `state`: reserved | `hidden: true` plus `ext_bello_state: "reserved"` | |
+| `explore` | `ext_bello_explore` | |
+| Actions | `load_board` for links (`id`, `path` in OBZ); `action` or `actions` with `:space`, `:home`, `:speak`, `:clear`, `:backspace`, `+letters` | Others as `ext_bello_action`. On import, `:past`, `:ing`, `:er` and `:est` become word form modifiers (tag 12); `:suggestion` and other unknown actions are kept as tag 13 and exported unchanged |
+| Link `mode`: visit | `ext_bello_link_mode: "visit"` | |
+| `forms` | `ext_bello_word_forms` | |
+| `pos` | `ext_bello_part_of_speech` | On import, `ext_coughdrop_part_of_speech` is also read |
+| Zones | Flattened into each page's grid on export, with `ext_bello_zone` on each button | Rebuilt as zones on import when the extension is present; otherwise ordinary cells |
+| Activity zone | Fallback cells, with `ext_bello_zone_kind: "activity"` | |
+| `scan_groups`, `scan_group` | `ext_bello_scan_groups`, `ext_bello_scan_group` | |
+| `origin.licence` of the page | Board `license` | |
+| `obf` maps | Written back as they were | Round trip preserves fields Bello doesn't know |
+| Calendar, settings, voice | Not in OBF | Kept outside board files, as the OBF research recommends |
+
+Nothing in the model blocks OBF: every OBF board, button, image, sound, link, action, translation, licence and hidden flag has a home, unknown fields are preserved, and Bello's additions degrade to plain talking buttons in other apps.
+
+## Validation rules and invariants
+
+**When** says where each rule is enforced: **W** when a local change is made (the core refuses the operation), **M** after a merge (surfaced as a conflict, blocks publishing the affected items), **P** when publishing (blocks the publish), **R** when receiving (invalid content: not shown or not applied, admins alerted).
+
+| # | Rule | When |
+| --- | --- | --- |
+| 1 | Every document's `meta.type` matches its directory type; envelopes for ids outside the directory are ignored; space settings follow the [directory validity rules](#the-document-directory) (checked by the membership log) | R |
+| 2 | Ids are unique within their map; every reference (link page, WordRef to a cell in the same draft, zone placement, media Id, scan group, template Id) resolves to a non-trashed item | W, M, P, R |
+| 3 | Grid pages have a `grid` within 1 to 24 each way; scene pages have a `background` | W, P, R |
+| 4 | A placed cell lies inside its page grid (or zone size); spans are at least 1 | W, M, P, R |
+| 5 | No two placed, non-trashed cells overlap, and no cell overlaps a zone placed on its page | W, M, P, R |
+| 6 | A grid can't shrink to exclude a placed cell | W, M |
+| 7 | Only explicit, confirmed layout actions change an established cell's on-screen positions; the publisher confirms every changed or removed on-screen position of an established cell | W, P |
+| 8 | AI suggestions are placed only in empty positions; unsettled suggestions and AI images without a valid approval from history are never published (checked by the publisher and, on receipt, by author devices; communicator devices hold no draft history and trust the publisher) | W, P |
+| 9 | A link action names a page in the same vocabulary, and `board.home_page` exists. (A page not reachable from home or the keyboard page is only a warning in the publish summary.) | W, M, P |
+| 10 | Every cell has a label in the primary language, or an image, or is reserved | P |
+| 11 | Every image media item in a format outside PNG, JPEG and WebP has a rendition; stored originals and renditions carry no location metadata | W, P |
+| 12 | Every media item referenced by a publish has a MediaRecord in it | P, R |
+| 13 | Linked pages differ from the adopted library state, after mapping library Ids to derived local Ids (pages, cells, zones and media), only in cell `state` and `explore` | W, P |
+| 14 | Calendar: dates and times parse; durations are from 1 to 1,440 minutes; weekdays are 1 to 7; override keys name an existing template item | W, P, R |
+| 15 | Settings and voice: each field is within the range in its table | W, P, R |
+| 16 | No floating-point or negative values anywhere | W, R |
+| 17 | Change payloads pass the [peer binding checks](#peer-binding-and-attribution) | R (change) |
+| 18 | Snapshots never change acceptance; a snapshot that doesn't match the rebuild from its covered envelopes is discarded | R (snapshot) |
+| 19 | A publish's state decodes strictly at a supported schema version and satisfies rules 2 to 5, 12 and 14 to 16 | R |
+| 20 | No unresolved conflict touches a published item | P |
+| 21 | Live-added events are shown only if they pass the live-eligibility rules (including the author's `live` choice) and the display filters | R |
+| 22 | Renders in a voice publish come from devices of authors who could publish | P, and R on author devices |
+
+### UI open questions: what the model settles and what it leaves
+
+From the open questions in the first design pass.
+
+| Open question | Status |
+| --- | --- |
+| Word forms per language and plurals | **Settled:** explicit forms per cell per language, plus a modifier action |
+| Auto-return default and level | **Level settled:** cell, page, preset, board, in that order. Default left to the product |
+| Now/Next word count and source | **Source settled:** the current item's `words`, in a fixed activity zone. Count left to the product (zone size) |
+| Predictions on symbol pages | Left to the product; predictions never take grid cells |
+| Starter grid versus revealing | Both supported (hidden and explore states, any grid size); choice left to the product |
+| Quick settings on the communicator's device | **Partly settled:** they are local overrides until an author publishes, because communicator devices can't write |
+| Scanning scope and restart, dwell defaults, keyboard options, speak-on-select default, long messages, undo after Clear | Fields, ranges and starting defaults exist; final defaults and behaviour left to the product. Undo after Clear is local-only |
+| Retention of history and deleted words | **Settled:** history for the life of the space; Recently deleted for 90 days |
+| Whether "Can publish" is separate for every team | **Settled** by the encryption design: a flag per author per space |
+| Edits made while a publish is scheduled | **Settled:** the scheduled state is fixed; later edits stay pending; an immediate publish doesn't reveal the scheduled changes |
+| Holding a scheduled publish while the communicator is mid-message | **Settled:** every publish waits for 30 seconds without a selection; the threshold can be tuned |
+| Who resolves clashes between authors | **Settled:** any writer, with both versions and names shown. Restricting it is left to the product |
+| Publishing from the communicator's device | **Settled:** not possible; communicator devices are device-only members. An author's device can publish once out of handover mode |
+| Whether "Accept all" is offered for AI | Left to the product; the model requires each suggestion to be settled before publishing |
+| Whether picture or colour changes need a warning | The summary flags them as appearance changes; whether to warn is left to the product |
+| Bulk edits across communicators | **Settled:** no cross-space edits; copy or a library link instead |
+| Nudging teams to model new words | Left to the product; the summary lists added words and notes |
+| AI suggestions per page | Left to the product |
+| Maybe items | **Settled:** `confirmation` plus the `show_maybe` view setting per communicator |
+| Per-person publish times | **Settled:** `publish_at` per communicator, used for scheduled calendar publishes |
+| Who may mark done | **Partly settled:** in version 1 done is local to each device; syncing it needs a communicator-writable kind |
+| Expiry of "details soon" | Field exists (`details_by`); the default is left to the product |
+| Change cards without media | **Settled:** allowed; the app shows the familiar change symbol |
+| Delay before a change replaces Now | Field exists (`change_card_seconds`); the default is left to the product |
+| Starting calendar view, how far ahead changes appear, done in place or in a tray, "sleeps" wording, schedule-driven modeling, path highlighting | Fields or computations exist; choices left to the product |
+| Separate publish permission versus a contributor role; recovery kit power; expiry of professional access; scheduled key rotation | **Settled** by the encryption design |
+| Cross-family copies and who controls linking | **Settled:** copy needs a device in both spaces; linking uses a library space controlled by its own admins |
+| Profile picking on shared tablets for non-readers | **Partly settled:** the picker uses the published profile photo; interaction left to the product |
+| Consent for young children and admin handover at adulthood | The model supports an adult communicator as admin (`communicator_author`); the process is left to the product |
+| The communicator's symbol view of their own settings and team | Data exists (`team` photos, settings); design left to the product |
+| Plain wording for keys and safety codes; when to flag quiet devices | Left to the product |
+
+## Testing
+
+- **Fixtures.** A generated board set of 5,000 cells over 120 pages, a year of calendar with three templates, and a media library of 2,000 items. Benchmarks for load, merge, publish, render, envelope sizes and peer count run in CI and on one low-end Android device before release.
+- **Deterministic acceptance and rebuild.** Property tests: any interleaving of the same accepted envelopes gives the same document and state hash; removing any accepted envelope quarantines exactly its dependents, including envelopes that also wait for unseen changes; snapshots verify, or are discarded with or without an alert as specified.
+- **Hostile input.** Fuzzing of every payload decoder and of Loro import through the core's wrapper; envelopes with peers from another device, undeclared sessions, snapshot blobs in change envelopes, inflated Lamport values, or overlapping spans with different content are all quarantined without a crash.
+- **Conflicts.** Scripted concurrent edits for every row of the conflict table, including the published-then-concurrent case and conflicts across partial publishes, give the same conflict list on every device, and each choice resolves it.
+- **Stable core.** Property tests: no operation other than a confirmed layout action changes an established cell's on-screen positions; no merge produces a rectangle that neither side wrote; a publish that changes an established cell's on-screen position (through a cell, a zone or a grid size change) without confirmation is refused.
+- **Publishing.** Full, partial, grouped, scheduled (with an immediate publish in between), concurrent and rollback publishes, the pause before applying, live add on and off at different log positions (including a live add naming an older position after it was turned off), live adds that must not show (adult-only, not marked live, external source, trashed, a maybe with `show_maybe` off, outside the published window), and unsupported schema versions, in the multi-device harness from the encryption design.
+- **Round trips.** Draft to published state to draft for every entity; OBF mapping tests are added with the later import and export work, using the official examples.
+
+## Implementation chunks
+
+Each chunk is one pull request, in the `bello-model` crate unless stated. Chunks D1 to D3 need nothing from the encryption work. Chunk D4 defines the boundary that encryption chunk 4 (envelopes) plugs into: encryption chunks 4 and 5 provide the accepted set, and until they land, D4 tests use an in-memory acceptance stub with the same interface.
+
+1. **D1: Types and encoding.** Ids, value types, LocalText, Rect, Area, ImageRef, Licence, Provenance; the [published-state encoding](#encoding-published-states-and-hashes) and the Loro deep value mapping; strict decoders; the state hash; the invariant framework. Adds `docs/design/data-model-wire-format.md` with the CDDL for every published state and test vectors.
+2. **D2: Vocabulary draft on Loro.** Pinned `loro`; pages, cells, zones, actions, word forms; the action API (add, edit, hide, show, reserve, trash, restore, the confirmed layout actions, grid resize rules); action records and commit splitting; peer derivation and sessions; invariants 2 to 10 at write time. Benchmarks on the 5,000-cell fixture (including envelope sizes and peer count), and confirmation of the change-merging and reserved-peer details.
+3. **D3: Media library.** Media items embedding MediaRef, renditions and thumbnails rule, metadata stripping, source, licence, personal flag, AI approval from history, ImageRef parameters; the calls to the encryption STREAM code from encryption chunk 1 behind a trait.
+4. **D4: Change payloads, rebuild and space creation.** ChangePayload, peer binding checks (scratch import, Lamport, overlap, hostile input), incremental import and rebuild on removal, holds and dependent quarantine, re-apply my changes, Loro import fuzzing, and a benchmark of the per-envelope scratch-copy cost; space creation (five document ids, the genesis directory, the five initial changes). Depends on encryption chunk 4 for real envelopes and chunk 5 for the settings validity rules.
+5. **D5: Publishing core.** PublishPayload, published vocabulary state, summaries, on-screen position comparison and confirmations, per-document counters, the pause before applying, and communicator render selection. Depends on D2 to D4 and on encryption chunk 5 for ordering inputs. Until D7 lands, conflict checks in validation and in pending work are stubbed (treated as none); D5 and D7 can proceed in parallel, and publishing isn't enabled for users before D7.
+6. **D6: Publishing extras.** Partial publishes with dependency closure, publish groups, scheduled publishes with re-sealing, rollback, revert one publish, bring the draft back to a version.
+7. **D7: Conflicts, history and undo.** The persisted heads index, field and semantic conflict detection, resolution actions, attributed history, revert one change, UndoManager integration, recently hidden and deleted, purge, compaction limits.
+8. **D8: Calendar.** Events, templates, week plan, overrides with patch maps, day expansion, change flags with "before" capture at publish, view settings and defaults, the published window, calendar publishes with near-window confirmations, live-add eligibility, display and absorption, and the admin UI core for editing publish rules.
+9. **D9: Settings, voice and render model.** Profile, presets with the ranges and defaults above, device assignments, resolution order, team and partner settings; voices, pronunciations, render keys and render trust; the render model (page layout, zones, activity zone, paths, expanded day) exposed through `bello-ffi` with Swift and Kotlin smoke tests. Depends on D8 for the activity zone and expanded day.
+10. **D10: Snapshots.** Production rules, full and shallow modes, background verification with the alert rule, local shallow compaction. Can follow D4 at any time.
+11. **D11: Copy and library links.** Copy with closure and link repair, personal media choices, re-encryption through the encryption layer, provenance with editable labels, whole-space copy; library spaces, derived Ids, adoption, update available, local visibility overrides, optional "used by" labels, unlink. Depends on D6 and on encryption chunks 6, 8 and 9 for real spaces. Encryption chunk 10 (a new space from a local copy) depends on D11's whole-space copy.
+12. **D12: Profiles and handover.** Per-space local stores (with encryption chunk 11), the profile list, handover-ready prefetch, and handover rendering parity tests.
+
+Later, outside these chunks: OBF import and export (decision 0009), tested by round trips on the official examples.
+
+```mermaid
+flowchart TD
+    D1 --> D2 --> D3
+    D2 --> D4
+    E4[Encryption 4: envelopes] --> D4
+    E5[Encryption 5: membership log] --> D4
+    D3 --> D5
+    D4 --> D5
+    E5 --> D5
+    D5 --> D6
+    D5 --> D7
+    D5 --> D8
+    D8 --> D9
+    D4 --> D10
+    D6 --> D11
+    D3 --> D11
+    E6[Encryption 6: epochs] --> D11
+    E8[Encryption 8: pairing] --> D11
+    E9[Encryption 9: invitations] --> D11
+    D11 --> E10[Encryption 10: recovery and new space from a local copy]
+    D9 --> D12
+    E11[Encryption 11: local storage] --> D12
+```
+
+## Wire-format changes made in this PR
+
+This pull request also edits the [encryption wire format](encryption-wire-format.md) and, for consistency, [encryption.md](encryption.md):
+
+1. **SpaceSettings** (wire format section 5.7) is now the structure in [the document directory](#the-document-directory), with `PublishRules`.
+2. **Space settings validity** (section 5.8): the genesis directory holds exactly types 1 to 5 with distinct ids and live add off; a "change space settings" entry keeps the space kind and every directory entry; new type codes or publish rules need a new suite or structure version. A breach makes the entry invalid by a member, not a forgery.
+3. **Publish counters and ordering** (section 6.3, and encryption.md's publishing section) are per document id.
+4. **MediaRef** (section 7) is embedded in `MediaRecord` field 2 and in `MediaItem.ref`.
+5. **Hash labels** (section 4.4): `bello/crdt-peer/v1`, `bello/render/v1`, `bello/link-id/v1` and `bello/state/v1`.
+6. **Envelope size** (sections 1.6 and 15): the 4 MiB limit stays and points to [envelope sizes](#envelope-sizes).
+7. **Envelope plaintext** (section 6.2) names `ChangePayload`, `SnapshotPayload` and `PublishPayload`.
+
+encryption.md also now records that the data model chooses Loro, keeps the signed change envelopes, defines link as a library space and defines calendar live add as the one publish-rule exception.
+
+## Decisions on open questions
+
+Defaults adopted after review round 1.
+
+1. **Communicator-written data.** Local to each device in version 1 (done marks, favourites, quick-setting overrides).
+2. **Media garbage collection.** Keep every blob in version 1. Later, an admin-signed "release blobs" request; meanwhile the server warns as a space nears its quota.
+3. **Per-document write restrictions.** Not in version 1: publishing already gates what the communicator sees, and voice renders are trusted only from publishers.
+4. **Live add on the same day.** Deterministic: eligible only if the event's date is after the date of the change's claimed time, in the profile time zone.
+5. **Compression.** zstd, pinned crate, level 3; the output need not be deterministic.
+6. **Local edits of linked pages.** Visibility only in version 1.
+7. **Retention.** 90 days by default for Recently deleted and recently hidden; configurable per space later.
+8. **Conflict detection cost.** The incremental, persisted heads index is built in chunk D7 from the start.
+
+## Open questions
+
+1. **Claimed times in live add.** Rule 4 of live-add eligibility relies on the change's claimed time, which a malicious editor could set back a day to make a same-day event eligible. Admins can see who did it in history; whether that is enough needs product judgement.
+2. **Loro details for chunk D4.** Whether Loro trusts Lamport values from blobs, and how to read dependency ids of pending changes, decide which of the fallbacks above the core implements.
+3. **Publish size ceiling.** Whether a very large board set (beyond 20,000 cells) needs publishes split across envelopes; not expected for version 1.
+
+## References
+
+- [Encryption and key management](encryption.md), accepted.
+- [Encryption wire format](encryption-wire-format.md).
+- Loro: [crates.io](https://crates.io/crates/loro), [documentation for 1.21.4](https://docs.rs/loro/1.21.4/loro/).
+- Automerge: [crates.io](https://crates.io/crates/automerge), [documentation for 0.13.0](https://docs.rs/automerge/0.13.0/automerge/), [releases](https://github.com/automerge/automerge/releases).
+- [Open Board Format specification](https://www.openboardformat.org/docs) and [examples](https://www.openboardformat.org/examples).
+- RFC 8949 (CBOR, section 4.2.1 deterministic encoding), RFC 8610 (CDDL), RFC 4648 (base32), BCP 47 (language tags), ISO 8601 (dates and ISO weeks).

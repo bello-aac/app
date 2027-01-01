@@ -93,7 +93,7 @@ Decoders and servers MUST reject anything larger. Limits marked "new" are introd
 | Keys on a space's access list | 199 with flags admin, member or device, plus at most 1 recovery key | new; enforced by the server at `add` (section 11.5), so a new-epoch entry that wraps to every device and the recovery key always fits in 200 wraps |
 | Access operations in one entry | 64, and inner operations in one `propose` 16 | new |
 | Devices in one `AuthorRecord` | 64 | new |
-| Encoded `Envelope` | 4 194 304 bytes (4 MiB) | new; the data model design may revise it before chunk 4 |
+| Encoded `Envelope` | 4 194 304 bytes (4 MiB) | new; the data model design keeps payloads within it (see [envelope sizes](data-model.md#envelope-sizes)) |
 | Publish counter | 2^53 | encryption.md |
 | Display name, device label | 128 bytes of UTF-8 | new |
 | Server origin | 255 bytes | new |
@@ -249,6 +249,10 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/envelope-hash/v1` | `H(label \|\| 0x00 \|\| envelope_bytes)` | 6.3; new, see [D6](#14-discrepancies-with-encryptionmd) |
 | `bello/kit-words/v1` | `H(label \|\| 0x00 \|\| seed)[0]` | 10.2; new |
 | `bello/kit-space/v1` | `H(label \|\| 0x00 \|\| space id \|\| genesis hash[0..16])[0..2]` | 10.3; new |
+| `bello/crdt-peer/v1` | `H(label \|\| 0x00 \|\| space id \|\| document id \|\| device id \|\| u64(session))[0..8]`, read as a big-endian u64 CRDT peer id | new; [data model](data-model.md#peer-binding-and-attribution) |
+| `bello/render/v1` | `H(label \|\| 0x00 \|\| enc([VoiceChoice, lang, speech text]))`, the render key of rendered speech | new; [data model](data-model.md#voice-document) |
+| `bello/link-id/v1` | `H(label \|\| 0x00 \|\| link id \|\| library id)[0..16]`, the local id of an item adopted from a library space | new; [data model](data-model.md#link-library-spaces) |
+| `bello/state/v1` | `H(label \|\| 0x00 \|\| enc(document deep value))`, the document state hash | new; [data model](data-model.md#encoding-published-states-and-hashes) |
 
 ### 4.5 AEAD associated data
 
@@ -441,8 +445,14 @@ RecoveryRecord = {
   2: TypedKey,               ; X-Wing recovery key, alg 2
 }
 
-SpaceSettings = {
-  ? 1: [+ PublishRule],      ; defined by the data model design; MUST be absent until then
+SpaceSettings = {            ; defined by the data model design
+  1: 1 / 2,                  ; space kind: 1 communicator, 2 library
+  2: { + uint => document-id },  ; document directory: document type code (1 to 5) => document id
+  3: PublishRules,
+}
+
+PublishRules = {
+  1: bool,                   ; calendar live add; false at genesis
 }
 ```
 
@@ -472,6 +482,14 @@ R = required, O = optional, blank = absent. "Epoch" is header field 8. Access op
 | 14 | Cancel delayed action | 14 R; when cancelling a recovery also 3 R, 9 R, 10 R, 11 R | true when cancelling a recovery, else false | As type 6 when cancelling a recovery, else none | `cancel(ref)`, then `remove(d)` for each in 9 |
 | 15 | Execute delayed action | 14 R, 15 R (the action, now with 10 and 11 where it requires them); 3 O, 9 O, 10 O only as below | As the action | As the action | `execute(ref)`, then `remove(d)` for each top-level 9 |
 | 16 | Delete space | None | false | None | `delete-space`, inside the `propose` of a type 13 entry |
+
+**Space settings validity.** Field 12 is checked at each entry's own position, by the same code that applies the permission matrix:
+
+1. In a genesis entry, the directory holds exactly the document type codes 1 to 5 with five distinct document ids, and live add is `false`.
+2. In a type 9 entry, the space kind equals the current kind, and the directory holds every current entry unchanged. Any additional entry uses a type code defined for the suite (suite 1 defines only 1 to 5, so none can be added in suite 1) and a document id not already in the directory.
+3. Adding a document type code or a publish rule requires a new suite or structure version (section 12).
+
+A genesis entry that breaks rule 1 makes the whole log invalid: there is no other member to repair it, and repair would remove the only admin device. A joining device refuses the space and raises a forgery alert, although the server cannot detect this case because it cannot read bodies. A type 9 entry that breaks rule 2 is invalid by a member: a membership no-op with automatic repair (section 5.9).
 
 Delayed actions and where their fields go:
 
@@ -529,7 +547,7 @@ ciphertext  = XChaCha20-Poly1305-Encrypt(content_key, nonce = field 11, aad = he
 signature   = Ed25519-Sign(content signing key, "bello/envelope/v1" || 0x00 || H(header_bytes) || H(ciphertext))
 ```
 
-The plaintext is defined by the data model design (CRDT change, snapshot, or complete published state) and is opaque here. Opening follows the check order in encryption.md, [opening](encryption.md#content-envelopes).
+The plaintext is defined by the data model design: `ChangePayload` for kind 1, `SnapshotPayload` for kind 2 and `PublishPayload` for kind 3 (see [envelopes and the CRDT](data-model.md#envelopes-and-the-crdt) and [publish payload](data-model.md#publish-payload)). It is opaque here. Opening follows the check order in encryption.md, [opening](encryption.md#content-envelopes).
 
 ### 6.3 Envelope hash and publish ordering
 
@@ -538,12 +556,12 @@ envelope_bytes = enc(Envelope)          ; the 3-element array as stored and fetc
 envelope_hash  = H("bello/envelope-hash/v1" || 0x00 || envelope_bytes)
 ```
 
-Publishes are ordered by the tuple `(field 9 as uint, field 12 as uint, field 7 bytewise, envelope_hash bytewise)`, compared left to right, lower first. The envelope hash is also what receivers compare to detect duplicates.
+Publish counters and ordering are per document id. A publishing device sets field 12 to one more than the highest counter it has seen among publishes of the same document naming the same log position, or 1 if there are none. Publishes of one document are ordered by the tuple `(field 9 as uint, field 12 as uint, field 7 bytewise, envelope_hash bytewise)`, compared left to right, lower first; publishes of different documents are never compared. The envelope hash is also what receivers compare to detect duplicates.
 
 ## 7. Media
 
 ```cddl
-MediaRef = {                 ; embedded by the data model in the referencing document
+MediaRef = {                 ; embedded by the data model: MediaRecord field 2 in publishes, MediaItem `ref` in the media library
   1: bstr .size 32,          ; media key, random per file
   2: hash32,                 ; content address
   3: uint,                   ; padded plaintext length
@@ -1082,7 +1100,7 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Invitation encodings:** `H(M1)` and `H(M2)` are over plaintext encodings; messages use mailbox slots 1 to 3; the invitation mailbox is served at the origin formed from the link's scheme, host and port, so the invite host is a sync server (or a front end for its mailbox endpoint). The in-person confirmation QR (section 9.6) carries the full transcript hash.
 - **Kit text fallback checksums** with the new labels `bello/kit-words/v1` and `bello/kit-space/v1`, and the 55-character base32 space line.
 - **Time** as unsigned seconds since the Unix epoch, used for end dates, expiry and kit creation.
-- **Size limits** marked "new" in section 1.6, in particular the 4 MiB envelope limit, which the data model design may revise.
+- **Size limits** marked "new" in section 1.6, in particular the 4 MiB envelope limit, which the data model design keeps (its [envelope sizes](data-model.md#envelope-sizes) section explains how payloads stay within it and when the limit would be revisited).
 - **Recovery cancellation:** the cancel entry itself carries the removal and new epoch (type 14 with fields 3, 9, 10 and 11).
 - **Server-side document listing** (`ListDocuments`) and space-wide envelope cursors, needed by a new device and not described in the design.
 
