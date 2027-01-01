@@ -266,6 +266,15 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | Invitation message n | XChaCha20-Poly1305 | `"bello/invite/msg/v1" \|\| 0x00 \|\| mailbox id \|\| u8(n)` (37 bytes) |
 | Media segment | ChaCha20-Poly1305 | Empty |
 
+### 4.6 Device-local labels
+
+These never leave the device and never reach the server. They are listed so no other use picks the same label.
+
+| Label | Use | Exact bytes |
+| --- | --- | --- |
+| `bello/keyblob/v1` | Plaintext the core hands to the platform `KeyWrapper` for one device key | `label \|\| 0x00 \|\| u8(purpose) \|\| space id (16) \|\| secret (32)` (66 bytes). Purpose 1 is the content signing key (device class), 2 the KEM key (device class), 3 the log signing key (admin class). The core checks the whole header after unwrapping. |
+| `bello/test-key-wrapper/v1` | Associated data of the insecure software wrappers used only in tests and tooling (`bello_core::keys::insecure`) | `label \|\| 0x00 \|\| u8(class) \|\| key id (16) \|\| record id (16) \|\| key name`. These wrappers derive their sealing keys with `bello/local/v1` and table id `0xFFFF`, which local storage must never use. |
+
 ## 5. Membership log
 
 ### 5.1 Log entry

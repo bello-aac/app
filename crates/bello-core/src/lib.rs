@@ -7,6 +7,8 @@
 //! The data model, publishing, sync and encryption are designed in
 //! `docs/design` before they are built here.
 
+pub mod keys;
+
 /// The version of the core library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
