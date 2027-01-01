@@ -1,0 +1,30 @@
+[package]
+name = "bello-crypto"
+description = "Cryptographic primitives for Bello AAC: HPKE with X-Wing, XChaCha20-Poly1305, STREAM, Ed25519 with contexts, HKDF labels and Padmé padding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Versions are pinned exactly: changing any of these changes the cryptography,
+# so upgrades are deliberate and re-run the known-answer tests.
+[dependencies]
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+getrandom = { version = "=0.4.4", default-features = false }
+hkdf = { version = "=0.13.0", default-features = false }
+hpke-rs = { version = "=0.8.3", default-features = false, features = ["libcrux", "std"] }
+hpke-rs-crypto = { version = "=0.8.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
+subtle = { version = "=2.6.1", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc", "derive"] }
+
+[dev-dependencies]
+hex = "=0.4.3"
+proptest = "=1.12.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
