@@ -1,6 +1,6 @@
 ---
 title: Encryption and key management
-status: review
+status: accepted
 updated: 2027-01-01
 summary: How Bello keeps every communicator's content end-to-end encrypted across many authors and devices, so the sync server and its operator can never read it.
 ---
@@ -591,7 +591,7 @@ A lost device is removed the same way from any other admin device, or from anoth
 Two protections make taking over a space from a stolen admin phone harder and visible:
 
 - **Local user verification.** Every log entry is signed with the admin-class log signing key, which the operating system releases only after Face ID, a fingerprint or the passcode.
-- **72-hour delay** for removing or demoting another admin, and for replacing or removing the recovery key. The admin proposes the action; every admin device shows it prominently with a countdown; any admin other than the proposer can cancel it; after 72 hours any admin device can execute it. The execute entry is re-validated at its own position, so a proposal lapses if its proposer has been removed. For a kit recovery the proposer is the recovery key, so executing a kit replacement while a recovery is pending ends that recovery, visibly, just as a cancel would.
+- **72-hour delay** for removing or demoting another admin, and for replacing or removing the recovery key. The admin proposes the action; every admin device shows it prominently with a countdown; any admin other than the proposer can cancel it; after 72 hours any admin device can execute it. The execute entry is re-validated at its own position, so a proposal lapses if its proposer has been removed. For a kit recovery the proposer is the recovery key, so executing a kit replacement while a recovery is pending ends that recovery, visibly, just as a cancel would. The execute entry's body then removes the pending author and its device, and its access operations remove that device's key from the server's list, as invariant 8 requires; otherwise the recovered key would stay on the server's list as an ordinary member key.
 
 Bello has no trusted clock. The honest server enforces the 72 hours with its own receive times. Each admin client also records when it first saw a proposal and alerts if an execute appears sooner than 72 hours by its own clock. A hostile server colluding with a thief can shorten the delay for devices that never saw the proposal.
 
@@ -708,7 +708,7 @@ Out of scope: a fully compromised operating system on an authorised device, coer
 ## Testing and assurance
 
 - Test vectors for every structure, label and protocol message, checked in and run in CI: envelopes, log entries, wraps, commitments, pairing and invitation transcripts, safety codes, the kit. Plus RFC 9180 HPKE vectors and the X-Wing draft -11 vectors.
-- Property tests for the membership log: any valid sequence of entries gives the same membership and epoch keys on every device; entries that break the permission matrix or an invariant are rejected.
+- Property tests for the membership log: any valid sequence of entries gives the same membership and epoch keys on every device; entries that break the permission matrix or an invariant are no-ops (or forgeries, rejected with an alert).
 - **Deterministic acceptance:** when the same content envelopes and log entries arrive interleaved in different orders, with holds, cuts arriving late and quarantines, every device ends with the same set of accepted changes.
 - The **multi-device harness** (N authors, M communicators, O devices over an in-memory transport) with an **adversarial server** mode that forges keys and wraps, substitutes keys in pairing and invitations, replays old publishes, reorders, withholds removal entries, forks logs and equivocates, inserts entries naming an honest member's key id with a bad signature (which must be rejected as forgery without removing anyone), and accepts entries from removed keys; plus members who append invalid entries that the server accepts, including both attempts to freeze the log: a signed header with a body or wraps that don't match it, and a no-op entry that adds a key to the server's list which then signs the next entry. Every attack must be rejected or detected, or match a stated limitation in the threat model. The harness starts with the membership log chunk and grows with each chunk.
 - Fuzzing of every decoder (envelopes, log entries, wraps, pairing and invitation messages, kits).
