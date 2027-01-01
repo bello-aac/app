@@ -92,6 +92,7 @@ What Bello gives up: Automerge's built-in view of concurrent values. Bello needs
 | Values that must change together are one atomic value: a cell's rectangle, an image reference, an action list | A merge can't combine half of one edit with half of another |
 | No floating-point or negative values anywhere; fractions are unsigned integers in units of 1/10,000 | Published states and the state hash use a CBOR profile without floats or negative integers |
 | Each local commit is persisted durably before it is exported | A crash can't lose a commit that was sealed |
+| Only one process writes a space's local store at a time, enforced by a file lock; app extensions, widgets and second windows read only or go through that process | Two writers can't share a peer id |
 | Peer ids are derived, never random ([peer binding](#peer-binding-and-attribution)) | Attribution and equivocation checks |
 
 ## Spaces and documents
@@ -166,11 +167,13 @@ PublishRules = {
 }
 ```
 
-Validity rules, checked by the membership log code at each entry's position (encryption chunk 5). An entry that breaks one is invalid by a member, a membership no-op, with the consequences the encryption design defines:
+Validity rules, checked by the membership log code at each entry's position (encryption chunk 5):
 
 1. A genesis entry's settings have a directory with exactly the type codes 1 to 5, five distinct document ids, and live add off.
 2. A "change space settings" entry carries complete settings. Its space kind equals the current one; its directory contains every current entry unchanged, and any additional entry uses a type code this suite defines and a document id not already used.
 3. Suite 1 defines type codes 1 to 5 and the single publish rule above. Adding a type code or a publish rule is a new suite or structure version, as for any wire-format change; decoders never ignore unknown keys.
+
+A genesis entry that breaks rule 1 makes the whole log invalid: nobody else could repair it, and repair would remove the only admin. A joining device refuses the space and alerts its user; from its point of view this is a forgery, although the server can't detect it. A "change space settings" entry that breaks rule 2 is invalid by a member: a membership no-op with automatic repair, as the encryption design defines.
 
 ## Identifiers and value types
 
@@ -199,14 +202,17 @@ Published states, change, snapshot and publish payloads, and the state hash all 
 | Data model structure | CBOR encoding |
 | --- | --- |
 | Entity with a field table (page, cell, event, preset group and so on) | Map with the **#** column as keys |
+| Small value structure (Rect, Area, ImageRef, Licence, Provenance, Change, WordRef, WordForm, Step, Preview, place, audio, style, suggestion) | Map keyed by each field's 1-based position in the order written in this document, as for presets and VoiceChoice. Rect and Area stay four-element arrays |
 | Enumerated string value (for example `state`, `kind`, `fit`) | Unsigned integer: the 1-based position of the value in its list in this document ("visible" = 1, "hidden" = 2, "reserved" = 3). A field that holds either an enumerated string or an Id (such as `colour_scheme`) encodes the string as an integer and the Id as a 16-byte byte string |
 | Collection keyed by Id (pages, cells, zones, events, templates, presets, pronunciations) | Array of `[Id as bstr .size 16, value]` pairs, sorted by the key bytes, no duplicate keys |
 | Collection keyed by text (LocalText by language, `forms` by language, `obf` by field name, `week_plan` by ISO week, `overrides` by occurrence key, `renders` by render key) | Array of `[tstr, value]` pairs, sorted by the UTF-8 bytes of the key, no duplicate keys |
 | Collection keyed by a 16-byte id (`devices`, `team`) | Array of `[bstr .size 16, value]` pairs, sorted by key bytes |
 | Empty collection | Field omitted |
-| Null | Field omitted, unless a table writes "or null" for a value that is meaningful when null (then CBOR `null`) |
+| Null | Always omitted; an absent field means null |
 
-**Loro deep value to CBOR**, used for the state hash: a Loro map becomes an array of `[tstr key, value]` pairs sorted by key bytes (so Ids appear as base32 text, as stored); a list or movable list becomes an array; a string becomes `tstr`; binary becomes `bstr`; a bool, a bool; null, `null`; a non-negative `I64` becomes an unsigned integer. A negative `I64`, a `Double`, or a container type Bello doesn't use (text, tree, counter) makes the document invalid. The **state hash** is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`.
+**Loro deep value to CBOR**, used for the state hash: a Loro map becomes an array of `[tstr key, value]` pairs sorted by key bytes (so Ids appear as base32 text, as stored); a list or movable list becomes an array; a string becomes `tstr`; binary becomes `bstr`; a bool, a bool; null, `null`; a non-negative `I64` becomes an unsigned integer. A negative `I64`, a `Double`, or a container type Bello doesn't use (text, tree, counter) makes the document invalid. Empty Loro maps and lists encode as empty arrays here: the non-empty rule applies to schema fields in published states, not to the state hash. The **state hash** is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`.
+
+**Nesting depth.** Pair arrays add a level for every keyed collection. The deepest published path (calendar, overrides, patch, words, WordRef, image, crop) reaches about 15 of the wire format's 16 levels, so chunk D1 tests the maximum depth of every published state and of the state hash input, and keeps new structures within it.
 
 ## Entities
 
@@ -339,7 +345,7 @@ Root containers: `meta` (`type` = 5) and `items`, a Map of Id to MediaItem.
 Rules:
 
 - The device that adds an image stores the original bytes, whatever the format, and creates the rendition if one is needed. SVG originals are kept but never rendered directly; apps render the raster rendition. Animated images show their first frame unless the ImageRef sets `animate`.
-- **Metadata stripping.** On import, the core removes location and device metadata (EXIF GPS and maker notes, XMP location) from the original where the format allows this without re-encoding pixels (JPEG, HEIF, PNG, WebP), and renditions and thumbnails never carry metadata. A copy to another space strips again, so a family's location can't travel to another family.
+- **Metadata stripping.** On import, the core removes location and device metadata (EXIF GPS and maker notes, XMP location) from the original where the format allows this without re-encoding pixels (JPEG, HEIF, PNG, WebP), and renditions and thumbnails never carry metadata. A copy to another space strips again, so a family's location can't travel to another family. If a format can't be stripped without re-encoding, the core stores a re-encoded copy (lossless where the format allows) as the original, and tells the author.
 - **Approval from history.** An approval counts only if the change that set `approved` was signed by a device of an author who could publish at that change's log position. The publish step checks this from history; editing the field directly by another role doesn't count.
 - Size limits per original: 32 MiB for images and audio, 256 MiB for video. These protect low-end devices and the server quota and can be changed by the product.
 - Cropping, fit, padding, background and animation live in each `ImageRef`, so one photo can be shown differently on two buttons.
@@ -380,6 +386,7 @@ Root containers:
 | 16 | `source` | value `{kind: "manual" or "external", uid: string or null}` | External calendar items arrive as drafts for approval |
 | - | `adult_only` | value: bool | Draft only: not shown to the communicator and never published. Still readable by every member device, including the communicator's own (see [privacy](#what-every-member-device-holds)) |
 | - | `note` | value: string | Draft only, with the same caveat |
+| - | `live` | value: bool | Draft only. Set at creation only when the author chooses "show now" with [live add](#publish-rules-and-calendar-live-add) on; the app never sets it otherwise |
 | - | `trashed` | value: bool | Draft only |
 
 **WordRef**: either `{page: Id, cell: Id}`, a reference to a vocabulary cell (so the activity zone shows the same word, picture and speech as its home location), or `{label: LocalText, image: ImageRef or null, speak: LocalText or null}` for a word that exists only in this event. A cell reference that the published vocabulary doesn't contain renders as nothing; an inline word's label always renders.
@@ -513,7 +520,7 @@ peer = u64 from the first 8 bytes, big-endian, of
 On receipt, after the envelope layer has accepted the envelope and decrypted it, the core checks:
 
 1. The payload decodes strictly and its document type matches the directory entry for the envelope's document id.
-2. **Peers, verified by import.** The core imports the updates into a scratch copy of the current document and checks that the operation log's version vector grew by exactly spans on peers derived from the sender's device id and the listed sessions, and by nothing else. `decode_import_blob_meta` is used only as a quick pre-check, because its version vectors are partial. If the envelope's dependencies are missing, the check waits with the envelope (held).
+2. **Peers, verified by import.** The core imports the updates into a scratch copy of the current document and checks that the operation log's version vector grew by exactly spans on peers derived from the sender's device id and the listed sessions, and by nothing else. `decode_import_blob_meta` is used only as a quick pre-check, because its version vectors are partial. If the envelope's dependencies are missing, the check waits with the envelope (held). Chunk D4 benchmarks the cost of the scratch copy per envelope; if it is too high, the core imports into the working copy, checks the version-vector change there, and rebuilds the document if the check fails.
 3. **Lamport values.** Chunk D4 establishes whether Loro recomputes Lamport timestamps on import or trusts the blob. If it trusts them, the core checks that each imported change's Lamport value is one more than the highest Lamport value among its dependencies (read with `get_change`), so a writer can't win every last-writer-wins contest with a huge value or overflow later commits.
 4. **No conflicting overlap.** No ID span in the envelope overlaps a span already received in another envelope with different content. Content is compared in a canonical form (the JSON updates over the overlapping span, `export_json_updates`), because Loro silently drops duplicate ids on import. Identical overlap is a duplicate and is dropped. Different content is **equivocation**: both envelopes are quarantined and admins are alerted, as for device sequence numbers.
 5. **Hostile input.** Any Loro error, or a panic (caught with `catch_unwind`), while decoding or importing quarantines the envelope. For a pinned Loro version this is deterministic.
@@ -678,20 +685,22 @@ A change envelope to the calendar document is **live-eligible** if all of these 
 
 1. The space settings in effect at the envelope's log position have live add on. (The signer's write permission at that position is already checked by the envelope layer.)
 2. Every operation in it inserts a new key into `events` and sets fields of the events it creates, and nothing else: no edits to existing events, no overrides, no template or week plan changes, no change flags.
-3. Each created event's Id is absent from the document at the envelope's causal past (read with `fork_at` at its dependencies) and from every accepted calendar publish. This stops an editor overwriting an existing event through last-writer-wins while passing rule 2.
-4. Each event's `date` is after the date of the change's claimed time in the profile's time zone. Changes to today always need a deliberate publish.
-5. The event has no `previews`; `image`, `place.image` and inline word images, if present, name media items whose records are in the latest accepted vocabulary or calendar publish.
+3. **The author chose it.** Each created event has `live` set to true in the same envelope, `adult_only` unset or false, `trashed` unset or false, and `source.kind` "manual". So an adult-only event, an event kept as a draft for review, and an event suggested from an external calendar are never eligible, whatever the setting.
+4. Each created event's Id is absent from the document at the envelope's causal past (read with `fork_at` at its dependencies) and from every accepted calendar publish. This stops an editor overwriting an existing event through last-writer-wins while passing rule 2.
+5. Each event's `date` is after the date of the change's claimed time in the profile's time zone. Changes to today always need a deliberate publish.
+6. The event has no `previews`; `image`, `place.image` and inline word images, if present, name media items whose records are in the latest accepted vocabulary or calendar publish.
 
 Eligibility is computed from the operations (`export_json_updates` over the envelope's spans), never from the action record, so it is deterministic. The author's app seals each live add in an envelope of its own.
 
 **Display.** A communicator device shows a live-added event, read as it stood at the end of its envelope, when:
 
 - live add is on both at the envelope's position and at the device's latest verified log head, so an admin who turns it off stops live adds at once, even ones that name an older position; and
-- no later calendar publish absorbs it (lists its Id in field 16).
+- no later calendar publish absorbs it (lists its Id in field 16); and
+- it passes the same filters as day expansion and publishing: a maybe event shows only if the published `show_maybe` is on, and only events within the published window count.
 
 Images whose records the device doesn't hold render as the label alone, WordRefs resolve against the published vocabulary, and the calendar invariants (rule 14) are checked at display time; an event that fails them isn't shown.
 
-**Absorption.** Every calendar publish, partial publishes and rollbacks included, absorbs every live-eligible event whose envelope lies within its source version vector: it includes the event in its current draft state and lists its Id in field 16. An event trashed in the draft is left out and gets a "removed" summary item, so the change is visible to the team and the communicator gets a cancellation rather than a silent disappearance.
+**Absorption.** Every calendar publish, partial publishes and rollbacks included, absorbs every live-eligible event whose envelope lies within its source version vector: it includes the event in its current draft state and lists its Id in field 16. An event trashed in the draft, or since made adult-only or a hidden maybe, is left out and gets a "removed" summary item, so the change is visible to the team and the communicator gets a cancellation rather than a silent disappearance. Because eligibility and display apply the same filters, an event that was shown live is left out by a publish only through an author's later edit.
 
 ### What a communicator device renders
 
@@ -781,7 +790,7 @@ A **link** keeps pages in step between communicators, for example a family board
 
 - The shared pages live in a **library space** with its own membership log, keys and admins. Its membership is managed by its own admins and never derived from Robin's or Casey's spaces.
 - Each communicator space **adopts** a library publish by copying its page states into its own vocabulary draft, re-encrypting media with fresh keys.
-- **Stable local Ids.** Every adopted page, cell, zone and media item gets a local Id derived from the link and the library Id: `first 16 bytes of SHA-256("bello/link-id/v1" || 0x00 || link Id || library Id)`. The same library cell therefore keeps the same local Id across every adoption, so it stays established and its moves are caught by publish confirmation. `origin.source_id` also records the library Id.
+- **Stable local Ids.** Every adopted page, cell, zone and media item gets a local Id derived from the link and the library Id: `first 16 bytes of SHA-256("bello/link-id/v1" || 0x00 || link Id || library Id)`. The same library cell therefore keeps the same local Id across every adoption, so it stays established and its moves are caught by publish confirmation. Adoption is the one way an established cell's position can change without a layout action in the communicator's own draft, so for adopted pages the publish confirmation is the only check, and it always applies. When a library media item's blob is unchanged since the last adoption, the existing local media item is reused rather than re-encrypted again. `origin.source_id` also records the library Id.
 - **Closure.** Adoption follows the copy rules: link cells pointing to library pages outside the adopted set are either added to the set or become plain words, chosen when the link is created and offered again when an update adds such links.
 - **LibraryLink** (in the communicator's vocabulary document): `library` (value: space id, genesis hash and label), `pages` (value: library page Ids), `adopted` (value: the adopted publish's envelope hash, log position and counter).
 - **Updates are offered, never pushed.** When the library has a higher-ordered publish than the adopted one, authors of each communicator see "update available". Adopting writes the new page states into the draft as one `link.adopt` action, keeping the local visibility choices; the communicator's next publish asks for confirmation of any changed on-screen positions as usual.
@@ -863,7 +872,7 @@ Nothing in the model blocks OBF: every OBF board, button, image, sound, link, ac
 | 5 | No two placed, non-trashed cells overlap, and no cell overlaps a zone placed on its page | W, M, P, R |
 | 6 | A grid can't shrink to exclude a placed cell | W, M |
 | 7 | Only explicit, confirmed layout actions change an established cell's on-screen positions; the publisher confirms every changed or removed on-screen position of an established cell | W, P |
-| 8 | AI suggestions are placed only in empty positions; unsettled suggestions and AI images without a valid approval from history are never published | W, P |
+| 8 | AI suggestions are placed only in empty positions; unsettled suggestions and AI images without a valid approval from history are never published (checked by the publisher and, on receipt, by author devices; communicator devices hold no draft history and trust the publisher) | W, P |
 | 9 | A link action names a page in the same vocabulary, and `board.home_page` exists. (A page not reachable from home or the keyboard page is only a warning in the publish summary.) | W, M, P |
 | 10 | Every cell has a label in the primary language, or an image, or is reserved | P |
 | 11 | Every image media item in a format outside PNG, JPEG and WebP has a rendition; stored originals and renditions carry no location metadata | W, P |
@@ -876,8 +885,8 @@ Nothing in the model blocks OBF: every OBF board, button, image, sound, link, ac
 | 18 | Snapshots never change acceptance; a snapshot that doesn't match the rebuild from its covered envelopes is discarded | R (snapshot) |
 | 19 | A publish's state decodes strictly at a supported schema version and satisfies rules 2 to 5, 12 and 14 to 16 | R |
 | 20 | No unresolved conflict touches a published item | P |
-| 21 | Live-added events are shown only if they pass the live-eligibility rules and the display rules | R |
-| 22 | Renders in a voice publish come from devices of authors who could publish | P, R |
+| 21 | Live-added events are shown only if they pass the live-eligibility rules (including the author's `live` choice) and the display filters | R |
+| 22 | Renders in a voice publish come from devices of authors who could publish | P, and R on author devices |
 
 ### UI open questions: what the model settles and what it leaves
 
@@ -924,7 +933,7 @@ From the open questions in the first design pass.
 - **Hostile input.** Fuzzing of every payload decoder and of Loro import through the core's wrapper; envelopes with peers from another device, undeclared sessions, snapshot blobs in change envelopes, inflated Lamport values, or overlapping spans with different content are all quarantined without a crash.
 - **Conflicts.** Scripted concurrent edits for every row of the conflict table, including the published-then-concurrent case and conflicts across partial publishes, give the same conflict list on every device, and each choice resolves it.
 - **Stable core.** Property tests: no operation other than a confirmed layout action changes an established cell's on-screen positions; no merge produces a rectangle that neither side wrote; a publish that changes an established cell's on-screen position (through a cell, a zone or a grid size change) without confirmation is refused.
-- **Publishing.** Full, partial, grouped, scheduled (with an immediate publish in between), concurrent and rollback publishes, the pause before applying, live add on and off at different log positions (including a live add naming an older position after it was turned off), and unsupported schema versions, in the multi-device harness from the encryption design.
+- **Publishing.** Full, partial, grouped, scheduled (with an immediate publish in between), concurrent and rollback publishes, the pause before applying, live add on and off at different log positions (including a live add naming an older position after it was turned off), live adds that must not show (adult-only, not marked live, external source, trashed, a maybe with `show_maybe` off, outside the published window), and unsupported schema versions, in the multi-device harness from the encryption design.
 - **Round trips.** Draft to published state to draft for every entity; OBF mapping tests are added with the later import and export work, using the official examples.
 
 ## Implementation chunks
@@ -934,8 +943,8 @@ Each chunk is one pull request, in the `bello-model` crate unless stated. Chunks
 1. **D1: Types and encoding.** Ids, value types, LocalText, Rect, Area, ImageRef, Licence, Provenance; the [published-state encoding](#encoding-published-states-and-hashes) and the Loro deep value mapping; strict decoders; the state hash; the invariant framework. Adds `docs/design/data-model-wire-format.md` with the CDDL for every published state and test vectors.
 2. **D2: Vocabulary draft on Loro.** Pinned `loro`; pages, cells, zones, actions, word forms; the action API (add, edit, hide, show, reserve, trash, restore, the confirmed layout actions, grid resize rules); action records and commit splitting; peer derivation and sessions; invariants 2 to 10 at write time. Benchmarks on the 5,000-cell fixture (including envelope sizes and peer count), and confirmation of the change-merging and reserved-peer details.
 3. **D3: Media library.** Media items embedding MediaRef, renditions and thumbnails rule, metadata stripping, source, licence, personal flag, AI approval from history, ImageRef parameters; the calls to the encryption STREAM code from encryption chunk 1 behind a trait.
-4. **D4: Change payloads, rebuild and space creation.** ChangePayload, peer binding checks (scratch import, Lamport, overlap, hostile input), incremental import and rebuild on removal, holds and dependent quarantine, re-apply my changes, Loro import fuzzing; space creation (five document ids, the genesis directory, the five initial changes). Depends on encryption chunk 4 for real envelopes and chunk 5 for the settings validity rules.
-5. **D5: Publishing core.** PublishPayload, published vocabulary state, summaries, on-screen position comparison and confirmations, per-document counters, the pause before applying, and communicator render selection. Depends on D2 to D4 and on encryption chunk 5 for ordering inputs.
+4. **D4: Change payloads, rebuild and space creation.** ChangePayload, peer binding checks (scratch import, Lamport, overlap, hostile input), incremental import and rebuild on removal, holds and dependent quarantine, re-apply my changes, Loro import fuzzing, and a benchmark of the per-envelope scratch-copy cost; space creation (five document ids, the genesis directory, the five initial changes). Depends on encryption chunk 4 for real envelopes and chunk 5 for the settings validity rules.
+5. **D5: Publishing core.** PublishPayload, published vocabulary state, summaries, on-screen position comparison and confirmations, per-document counters, the pause before applying, and communicator render selection. Depends on D2 to D4 and on encryption chunk 5 for ordering inputs. Until D7 lands, conflict checks in validation and in pending work are stubbed (treated as none); D5 and D7 can proceed in parallel, and publishing isn't enabled for users before D7.
 6. **D6: Publishing extras.** Partial publishes with dependency closure, publish groups, scheduled publishes with re-sealing, rollback, revert one publish, bring the draft back to a version.
 7. **D7: Conflicts, history and undo.** The persisted heads index, field and semantic conflict detection, resolution actions, attributed history, revert one change, UndoManager integration, recently hidden and deleted, purge, compaction limits.
 8. **D8: Calendar.** Events, templates, week plan, overrides with patch maps, day expansion, change flags with "before" capture at publish, view settings and defaults, the published window, calendar publishes with near-window confirmations, live-add eligibility, display and absorption, and the admin UI core for editing publish rules.

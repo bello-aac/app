@@ -483,11 +483,13 @@ R = required, O = optional, blank = absent. "Epoch" is header field 8. Access op
 | 15 | Execute delayed action | 14 R, 15 R (the action, now with 10 and 11 where it requires them); 3 O, 9 O, 10 O only as below | As the action | As the action | `execute(ref)`, then `remove(d)` for each top-level 9 |
 | 16 | Delete space | None | false | None | `delete-space`, inside the `propose` of a type 13 entry |
 
-**Space settings validity.** Field 12 is checked at each entry's own position, by the same code that applies the permission matrix. An entry that breaks one of these rules is invalid by a member (a no-op with automatic repair), not a forgery, because the server cannot read bodies:
+**Space settings validity.** Field 12 is checked at each entry's own position, by the same code that applies the permission matrix:
 
 1. In a genesis entry, the directory holds exactly the document type codes 1 to 5 with five distinct document ids, and live add is `false`.
 2. In a type 9 entry, the space kind equals the current kind, and the directory holds every current entry unchanged. Any additional entry uses a type code defined for the suite (suite 1 defines only 1 to 5, so none can be added in suite 1) and a document id not already in the directory.
 3. Adding a document type code or a publish rule requires a new suite or structure version (section 12).
+
+A genesis entry that breaks rule 1 makes the whole log invalid: there is no other member to repair it, and repair would remove the only admin device. A joining device refuses the space and raises a forgery alert, although the server cannot detect this case because it cannot read bodies. A type 9 entry that breaks rule 2 is invalid by a member: a membership no-op with automatic repair (section 5.9).
 
 Delayed actions and where their fields go:
 
