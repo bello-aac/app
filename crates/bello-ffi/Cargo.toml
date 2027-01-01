@@ -1,0 +1,20 @@
+[package]
+name = "bello-ffi"
+description = "UniFFI bindings that expose the Bello AAC core to Swift and Kotlin."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+name = "bello_ffi"
+
+[dependencies]
+bello-core = { path = "../bello-core" }
+thiserror = "2"
+uniffi = "0.33"

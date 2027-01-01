@@ -15,6 +15,7 @@ Public repo for Bello AAC, a free, open-source AAC app. Shared Rust core with Un
 
 - Design before code: core features start as a design doc in `docs/design/`, reviewed before implementation.
 - Test-first. Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` before committing.
+- Anything exposed through `crates/bello-ffi` must also be covered by the Swift and Kotlin smoke tests (`scripts/test-swift-bindings.sh`, `scripts/test-kotlin-bindings.sh`).
 - No `unsafe` code in the core.
 - Every commit is signed off (`git commit -s`).
 - Every source file starts with the MPL-2.0 header.
@@ -28,4 +29,13 @@ Public repo for Bello AAC, a free, open-source AAC app. Shared Rust core with Un
 
 - Never commit real names, photos, boards, calendars, vocabulary files (such as `.ce` or real `.obz` exports), keys or secrets. Use invented examples in tests and docs.
 - Never commit material from the private planning repo without a privacy check.
-- Ask before pushing or publishing anything.
+
+## How work flows
+
+The project runs like a software factory. No confirmation is needed for any step here:
+
+1. Settle the intent, then write a spec or design doc (`docs/design/`).
+2. Break the spec into reasonable chunks, each small enough for one pull request.
+3. Implement chunks on branches, in parallel with sub-agents where chunks are independent.
+4. Sign off every commit (`git commit -s`), open a pull request, and run a code review.
+5. When review findings are resolved and CI is green, squash-merge to `main` and delete the branch.

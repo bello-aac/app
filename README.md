@@ -30,7 +30,11 @@ The core comes first: the data model, publishing, sync and end-to-end encryption
 
 ```sh
 cargo test --workspace
+./scripts/test-swift-bindings.sh    # macOS, needs Xcode
+./scripts/test-kotlin-bindings.sh   # needs JDK 17 or later
 ```
+
+The binding tests call the Rust core from Swift and Kotlin through [UniFFI](https://mozilla.github.io/uniffi-rs/), the same path the apps will use.
 
 ## Contributing
 
