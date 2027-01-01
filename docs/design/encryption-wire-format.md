@@ -55,7 +55,7 @@ Every structure that is hashed, signed, encrypted or sent is encoded as CBOR (RF
 | Optional fields | An absent optional field is omitted from the map. It is never encoded as `null` unless the schema writes `/ null`. |
 | Lists | `[+ T]` is non-empty. An optional list field that would be empty is omitted, never encoded as an empty array. |
 | Booleans | Encoded as `0xf4` or `0xf5`, never as integers. |
-| Nesting | At most 16 levels of arrays and maps, counting the outermost. |
+| Nesting | At most 16 levels of arrays and maps, counting the outermost. The count restarts inside an embedded encoding carried as a byte string (such as `header_bytes`), which is decoded as its own top-level item. |
 | Trailing data | A top-level item MUST occupy exactly the bytes given to the decoder. |
 
 ### 1.3 Decoder requirements
@@ -66,7 +66,11 @@ A decoder MUST reject, with no partial result:
 2. unknown map keys, missing required keys, and fields present in a context where this document says they are absent;
 3. enum values not defined in this document (entry types, access operation codes, flags, roles, kinds, algorithms, message types);
 4. byte strings of the wrong fixed size, and any value above the limits in section 1.6;
-5. text strings that are not valid UTF-8.
+5. text strings that are not valid UTF-8;
+6. fixed-shape arrays (`TypedKey`, every access operation, `Cut`, `KeyHistoryLink`, `ProposalRef`, `Transcript`, `LogEntry`, `Envelope`, `InviteMessage`, `QrPayload`, frames and the other arrays written with named elements below) with the wrong number of elements or an element of the wrong type;
+7. lists that this document says are sorted (wraps, device id lists, cuts, kit spaces) when they are out of order or contain duplicates.
+
+All of these are decode errors: the structure is rejected as a whole, exactly as for malformed CBOR.
 
 Signed or hashed structures are carried as byte strings holding their exact encoding (`header_bytes`, `wraps_bytes`, `kit_bytes` and so on). Verifiers hash and verify those bytes as received and never re-encode before checking a signature or hash. They still decode the inner bytes strictly under section 1.3.
 
@@ -86,6 +90,7 @@ Decoders and servers MUST reject anything larger. Limits marked "new" are introd
 | --- | --- | --- |
 | Encoded `LogEntry` | 262 144 bytes (256 KiB) | encryption.md |
 | Wraps in one entry | 200 | new (fits in 256 KiB with headroom) |
+| Keys on a space's access list | 199 with flags admin, member or device, plus at most 1 recovery key | new; enforced by the server at `add` (section 11.5), so a new-epoch entry that wraps to every device and the recovery key always fits in 200 wraps |
 | Access operations in one entry | 64, and inner operations in one `propose` 16 | new |
 | Devices in one `AuthorRecord` | 64 | new |
 | Encoded `Envelope` | 4 194 304 bytes (4 MiB) | new; the data model design may revise it before chunk 4 |
@@ -155,11 +160,13 @@ Recovery kits carry a reduced anchor with no head (section 10).
 
 A server is identified by its origin, serialised as ASCII `https://` followed by the host and, only if it is not 443, `:` and the port in decimal without leading zeros. The host is lowercase; internationalised names use their A-label form (punycode); IPv6 literals are in brackets as in RFC 3986. No path, query, fragment, userinfo or trailing slash. Example: `https://sync.example.org`. The WebSocket endpoints are derived from it (section 11.1). Decoders reject an origin that does not match this form.
 
+The mailbox origin of an invitation link (section 9.1) is formed from the link's scheme, host and port under these rules; a link whose scheme is not `https` is rejected.
+
 ## 3. Primitives as used
 
 | Primitive | Parameters in suite 1 |
 | --- | --- |
-| Ed25519 | RFC 8032 pure Ed25519 (no prehash, no context string at the RFC level). Signatures are 64 bytes `R || S`. Verification uses the `verify_strict` semantics of `ed25519-dalek` 3.x: reject non-canonical `S`, and small-order public keys and `R` values. The edge cases are pinned by test vectors. Private keys are 32-byte RFC 8032 seeds. |
+| Ed25519 | RFC 8032 pure Ed25519 (no prehash, no context string at the RFC level). Signatures are 64 bytes `R \|\| S`. Verification uses the `verify_strict` semantics of `ed25519-dalek` 3.x: reject non-canonical `S`, and small-order public keys and `R` values. The edge cases are pinned by test vectors. Private keys are 32-byte RFC 8032 seeds. |
 | HPKE | RFC 9180, `kem_id` `0x647a` (X-Wing draft -11), `kdf_id` `0x0001` (HKDF-SHA256), `aead_id` `0x0003` (ChaCha20-Poly1305). Single-shot APIs. Base mode for wraps, PSK mode for pairing. `enc` is 1120 bytes. |
 | X-Wing keys | Private keys are 32-byte seeds expanded as in draft -11. Deterministic derivation from a seed (recovery, section 10.4) uses the draft's seed expansion directly. |
 | XChaCha20-Poly1305 | draft-irtf-cfrg-xchacha, 32-byte key, 24-byte random nonce, 16-byte tag appended to the ciphertext. |
@@ -185,7 +192,7 @@ Unpadding strips trailing `0x00` bytes, then requires the last remaining byte to
 
 ## 4. Label registry
 
-Every label is ASCII, starts with `bello/` and ends with a version `/v1`. No label string appears twice in this registry except `bello/pairing/v1`, which the design uses both as a signature context and as an HPKE `info` label (see [discrepancy D2](#14-discrepancies-with-encryptionmd)).
+Every label is ASCII, starts with `bello/` and ends with a version `/v1`. No label string is used for two purposes.
 
 ### 4.1 Signature contexts
 
@@ -196,8 +203,8 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/envelope/v1` | `H(header_bytes) \|\| H(ciphertext)` (64) | Sender's content signing key | 6.2 |
 | `bello/log/v1` | `H(header_bytes)` (32) | Signer's log signing key, or the recovery key | 5.5 |
 | `bello/conn/v1` | `H(origin) \|\| space id \|\| challenge \|\| exporter` (32 + 16 + 32 + 32 = 112) | Content signing key or recovery key | 11.3 |
-| `bello/pairing/v1` | Pairing transcript hash (32) | Each new per-space signing key | 8.6 |
-| `bello/invite/v1` | `H(M1) \|\| H(enc(DeviceRecord))` (64) | Each new per-space signing key of the invitee | 9.5; differs from the design's registry, see [D3](#14-discrepancies-with-encryptionmd) |
+| `bello/pairing/v1` | Pairing transcript hash \|\| space id (32 + 16 = 48) | Each new per-space signing key | 8.6 |
+| `bello/invite/v1` | `H(M1) \|\| H(M2 field 1)` (64) | Each new per-space signing key of the invitee | 9.5; see [D3](#14-discrepancies-with-encryptionmd) |
 
 ### 4.2 HKDF labels
 
@@ -222,7 +229,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | Label | Use | Exact bytes |
 | --- | --- | --- |
 | `bello/wrap/v1` | Base mode `info` for an epoch-key wrap | `label \|\| 0x00 \|\| space id \|\| u64(seq) \|\| prev hash (32) \|\| u64(body epoch) \|\| epoch_key_id (32) \|\| recipient key id (16)` (126 bytes). `aad` is empty. |
-| `bello/pairing/v1` | PSK mode `info` | `label \|\| 0x00 \|\| rendezvous id (16)` (33 bytes) |
+| `bello/pairing/hpke/v1` | PSK mode `info` | `label \|\| 0x00 \|\| rendezvous id (16)` (38 bytes) |
 | `bello/pairing/psk/v1` | PSK mode `psk_id` | Label only, no separator (20 bytes) |
 | `bello/pairing/s2d/v1` | Exporter context, L = 32 | Label only, no separator. Channel key, scanning device to displaying device. |
 | `bello/pairing/reply/v1` | Exporter context, L = 32 | Label only, no separator. Channel key, displaying device to scanning device. |
@@ -237,6 +244,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/sas-commit/v1` | `H(label \|\| 0x00 \|\| nonce (32))` | 9.4 |
 | `bello/invite/transcript/v1` | `H(label \|\| 0x00 \|\| H(M1) \|\| H(M2) \|\| nonce (32))` | 9.5 |
 | `bello/pairing/transcript/v1` | `H(label \|\| 0x00 \|\| rendezvous id \|\| H(pairing public key) \|\| enc (1120) \|\| H(P1 ciphertext))` | 8.6 |
+| `bello/pairing/space/v1` | `H(label \|\| 0x00 \|\| pairing transcript hash \|\| space id)`, stored in the log per space | 8.6; new |
 | `bello/kit/v1` | `H(label \|\| 0x00 \|\| kit_bytes)[0..4]` | 10.1 |
 | `bello/envelope-hash/v1` | `H(label \|\| 0x00 \|\| envelope_bytes)` | 6.3; new, see [D6](#14-discrepancies-with-encryptionmd) |
 | `bello/kit-words/v1` | `H(label \|\| 0x00 \|\| seed)[0]` | 10.2; new |
@@ -291,6 +299,7 @@ LogHeader = {
 Rules:
 
 - Field 8 is `true` for genesis (body epoch 0) and otherwise exactly when body epoch equals the current epoch plus one. When `false`, body epoch equals the current epoch. The current epoch counts every entry with field 8 `true`, valid or not (encryption.md, [forged and invalid entries](encryption.md#forged-and-invalid-entries)).
+- When field 8 is `false`, field 7 equals field 7 of the entry that started the current epoch. When field 8 is `true`, field 7 is the commitment of the new key. The honest server tracks field 7 of the entry that started the current epoch and refuses a mismatch (section 11.5), so a mismatch is a forgery.
 - Field 10 is an unlabelled SHA-256 so the server can check it without any key; see [D1](#14-discrepancies-with-encryptionmd).
 
 ### 5.3 Wraps
@@ -326,17 +335,45 @@ ProposalRef = [seq: uint, entry_hash: hash32]   ; the entry holding the proposal
 
 | Op | Fields | Constraints |
 | --- | --- | --- |
-| `add` | Content signing key (alg 1); log signing key (alg 1) or `null`; flag | Log key required for flags 1 and 2; `null` for flags 3 and 4 (the recovery key's Ed25519 key is its content key and serves as its log key). The device id is computed from the content key; the sponsor is the signer's device; the server records its receive time. |
+| `add` | Content signing key (alg 1); log signing key (alg 1) or `null`; flag | Log key required for flags 1 and 2; `null` for flags 3 and 4 (the recovery key's Ed25519 key is its content key and serves as its log key). The content key and log key MUST differ, and neither key id may equal any key id currently on the list. The device id is computed from the content key; the sponsor is the signer's device; the server records its receive time. |
 | `remove` | Device id | The device must be on the list after the preceding ops. |
 | `set-flag` | Device id, new flag | Flags 1 and 2 only, applied to an admin or member device. |
-| `propose` | Inner ops | At most one `propose` per entry. The proposal is identified by the containing entry's `[seq, entry hash]`. Inner ops are validated by the server at `execute`, not at `propose`. |
+| `propose` | Inner ops | At most one `propose` per entry. The proposal is identified by the containing entry's `[seq, entry hash]`; its **proposer** is the signer's device. Inner ops are checked when executed, not when proposed. |
 | `cancel` | Proposal ref | The proposal must be pending. |
-| `execute` | Proposal ref | The proposal must be pending and at least 72 hours old by server receive time. The server applies the proposal's inner ops at this point. |
-| `delete-space` | None | Only inside `propose`. On `execute` the server schedules deletion after the 30-day grace period. |
+| `execute` | Proposal ref | The proposal must be pending and executable (section 5.4.1). The server applies the proposal's inner ops at this point. |
+| `delete-space` | None | Only inside `propose`. |
 
-The server applies the ops of an entry in array order, atomically with the entry. It judges each op's permission by the signer's flag as it was before the entry, and each op's target against the list as it stands after the preceding ops. Signer permissions are those of the [access list rules](encryption.md#access-list), made concrete in [D7](#14-discrepancies-with-encryptionmd) for the recovery key.
+"Currently on the list" in the `add` rule means the list as it stands, not every key ever added: a repair entry (section 5.8, type 6 field 16) re-adds keys that only a no-op entry removed.
 
-**Recovery proposals.** A recovery add device entry carries `[add(member device), propose([set-flag(that device id, 1)])]`; its proposal ref is its own `[seq, entry hash]`. The pending admin later signs `[execute(that ref)]`.
+**Recovery proposals.** A recovery add device entry carries `[add(content, log, 2), propose([set-flag(that device id, 1)])]`; its proposal ref is its own `[seq, entry hash]` and its proposer is the recovery key. The pending admin, or any admin, later signs `[execute(that ref)]`.
+
+#### 5.4.1 Server rules
+
+The server applies the ops of an entry in array order, atomically with the entry: if any op fails, the whole entry is refused. It judges each op's permission by the signer's flag as it was before the entry, and each op's target against the list as it stands after the preceding ops. The rules below replace, for the wire, the coarser table in encryption.md's [access list](encryption.md#access-list) section.
+
+| Signer's flag | May |
+| --- | --- |
+| Admin (1) | `add` with flag 1, 2 or 3; `add` with flag 4 only when no recovery key is on the list; `remove` a device with flag 1, 2 or 3; `set-flag(d, 1)` on a member device; `propose` with any inner ops; `cancel` a pending proposal whose proposer is a different device from the signer; `execute` any pending, executable proposal, including a recovery activation. |
+| Member (2) | `add` with flag 2 (the signer becomes the sponsor); `remove` a device it sponsored, or itself; `execute` the recovery proposal of the type 12 entry that added the signer's own device. Nothing else: no `propose`, no `cancel`. |
+| Recovery (4) | Only an entry whose ops are exactly `[add(content, log, 2), propose([set-flag(that device id, 1)])]`, and only while no proposal whose proposer is the recovery key is pending. |
+| Device (3) | Nothing. Device keys connect and download only. |
+| Any | The list never loses its last admin key. After an entry whose ops remove its own signer's device, the next entry must start a new epoch and be signed by a different device. The list holds at most 199 keys with flags 1 to 3 and at most one with flag 4. |
+
+The server only sees devices, so "a different device from the proposer" is all it checks for `cancel`. The author-level rule, that an admin cannot cancel a proposal made by any device of their own author, is checked by clients under the permission matrix.
+
+**Executing a proposal.** When an `execute` op is applied:
+
+1. The proposal is pending: not cancelled, not executed and not lapsed.
+2. Delay: the server receive time of the executing entry is at least the server receive time of the proposing entry plus 259 200 seconds (72 hours).
+3. The proposer is still on the list with the flag it had when it proposed.
+4. The inner ops are authorised by the **proposer's** flag, not the executor's. An admin proposer may use any inner op, including those allowed only as `execute`: `set-flag(d, 2)` on an admin device, `remove` or `add` of a recovery key (replacing or removing it), and `delete-space`. A recovery proposer may use only `set-flag(d, 1)` on the device its type 12 entry added, which must still be on the list with flag 2.
+5. The inner ops' targets are judged against the list at execute time, in order, followed by the rest of the executing entry's ops. If any inner op fails, the whole entry is refused.
+
+**Lapsed proposals.** A pending proposal lapses, and can no longer be executed or cancelled, when its proposer is removed from the list or its flag changes, and, for a recovery proposal, when the device it would promote is removed. `ProposalState` shows it as lapsed (state 4).
+
+**Space deletion.** Executing `delete-space` makes the space read-only at once: the server refuses every append and upload, still serves fetches so members can copy their data out, and deletes everything 30 days later. Deletion cannot be undone after execution; the 72-hour proposal window is the time to cancel it. An undo operation would give a thief holding an admin device the same power, so none exists.
+
+**Clients and timing.** Clients cannot check server receive times, so they leave rule 2 out of the [forgery test](#59-forgery-test) and instead alert when an `execute` appears sooner than 72 hours after they first saw the proposal.
 
 ### 5.5 Body encryption and signature
 
@@ -425,7 +462,7 @@ R = required, O = optional, blank = absent. "Epoch" is header field 8. Access op
 | 4 | Add device | 3 R, 7 R (with log key), 8 R | false | New device | `add(device, author's flag)` |
 | 5 | Add device-only member | 7 R (no log key, label), 8 R (kind 1) | false | New device | `add(device, 3)` |
 | 6 | Remove device or author | 9 R, 10 R, 11 R, 3 O (set when a whole author is removed), 16 O (repair) | true | Every remaining device and the recovery key | `remove(d)` for each in 9, then `add(...)` for each in 16 with its keys and flag from the valid log |
-| 7 | Self-removal | 9 R, 10 R, 3 O (set when the author leaves) | false | None | `remove(d)` for each in 9 |
+| 7 | Self-removal | 9 R (the signer's own device, plus any devices it sponsored), 10 R, 3 O (set when the author leaves) | false | None | `remove(d)` for each in 9 |
 | 8 | Rotate | 11 R | true | Every device and the recovery key | None |
 | 9 | Change space settings | 12 R | false | None | None |
 | 10 | Add recovery key | 13 R | false | Recovery key | `add(recovery Ed25519 key, null, 4)` |
@@ -441,12 +478,21 @@ Delayed actions and where their fields go:
 | Action (field 15) | Valid only as an action | Proposal carries | Execute adds |
 | --- | --- | --- | --- |
 | Type 3, demoting an admin | Yes | 3, 4, 5 | 10 |
-| Type 3, recovery activation (role admin, can publish true) | Yes; its proposal is the type 12 entry, not a type 13 entry | (the type 12 entry) | 10 (cut for the pending device) |
+| Type 3, recovery activation | Yes; its proposal is the type 12 entry, not a type 13 entry | (the type 12 entry) | 10 (cut for the pending device) |
 | Type 6, removing an admin author | Yes | 3, 9 | 10, 11 |
 | Type 11, replace or remove recovery key | Yes | 13 O | 11 |
 | Type 16, delete space | Yes | none | none |
 
-Execute MUST carry an action equal to the proposal's action in every field except 10 and 11. Top-level fields 3, 9 and 10 in an execute entry are allowed only when the action is type 11 and a recovery is pending: they remove the pending author and device, as encryption.md requires for [kit replacement during a recovery](encryption.md#delayed-actions).
+Execute MUST carry an action equal to the proposal's action in every field except 10 and 11. For a recovery activation, whose proposal is a type 12 entry with no field 15, the implied action is `{1: 3, 3: pending author id, 4: 1, 5: true}`, and the execute entry's field 15 is that map plus field 10. Top-level fields 3, 9 and 10 in an execute entry are allowed only when the action is type 11 and a recovery is pending: they remove the pending author and device, as encryption.md requires for [kit replacement during a recovery](encryption.md#delayed-actions).
+
+**Removal by non-admins.** An admin may remove any device (subject to the delay for admin authors). A non-admin signer may remove only devices that its own device sponsored (type 6, starting a new epoch), or itself together with devices it sponsored (type 7). Any other device, including another device of the same author that someone else sponsored, is removed by an admin. This matches the server rule in section 5.4.1; see [D13](#14-discrepancies-with-encryptionmd).
+
+### 5.9 Forgery test
+
+A client classifies each entry in the served chain against its server view (the access list rebuilt from every header's ops, including no-op entries):
+
+- The entry is a **forgery** exactly when an honest server running the checks of section 11.5 (steps 1 to 8) would have refused it, leaving out only the 72-hour timing rule of section 5.4.1 (rule 2), which clients cannot check.
+- Every other failure (a non-member signer in the valid log, a breach of the permission matrix or an invariant, a body that matches its hash but does not decrypt or decode, header ops that do not match the body) makes the entry a **no-op**, with the consequences in encryption.md's [forged and invalid entries](encryption.md#forged-and-invalid-entries).
 
 ## 6. Content envelopes
 
@@ -538,7 +584,7 @@ PairingQrBody = {
 }
 ```
 
-Either device can display. The new device does not yet know any server, so the QR names the mailbox server (see [D10](#14-discrepancies-with-encryptionmd)).
+Either device can display. The new device does not yet know any server, so the QR names the mailbox server (see [D10](#14-discrepancies-with-encryptionmd)). When the new device displays, it uses its configured default mailbox origin: the hosted service unless the user has chosen another server. That server then learns that a pairing was started from the new device's IP address, the same metadata any mailbox use reveals.
 
 ### 8.2 Mailbox slots, QR path
 
@@ -563,7 +609,7 @@ The scanner checks `H(key) == PairingQrBody field 6` before using the key.
 ### 8.3 First message
 
 ```
-(enc, ctx) = SetupPSKS(pkR = ephemeral key, info = "bello/pairing/v1" || 0x00 || rendezvous id,
+(enc, ctx) = SetupPSKS(pkR = ephemeral key, info = "bello/pairing/hpke/v1" || 0x00 || rendezvous id,
                        psk = pairing secret, psk_id = "bello/pairing/psk/v1")
 ct         = ctx.Seal(aad = empty, pt = enc(Hello))
 k_s2d      = ctx.Export("bello/pairing/s2d/v1", 32)
@@ -619,7 +665,7 @@ SpaceResult = [space-id, seq: uint, entry_hash: hash32]   ; head after the add e
 3. Displaying device: reads slot 1, opens it, checks `Hello` field 1.
 4. Trusted device: shows the other device's name and type (when it displayed the QR) and asks its user to confirm, then writes `Offer`.
 5. New device: generates per-space keys, computes the transcript hash and writes `Keys`.
-6. Trusted device: verifies every signature, appends type 4 or type 5 entries (body field 8 = `[1, transcript hash]`), writes `Result`, and closes the mailbox.
+6. Trusted device: verifies every signature, appends type 4 or type 5 entries (body field 8 = `[1, space transcript hash]`, section 8.6), writes `Result`, and closes the mailbox.
 
 ### 8.6 Transcript and signatures
 
@@ -628,7 +674,11 @@ pairing_transcript = H("bello/pairing/transcript/v1" || 0x00 || rendezvous id ||
                        || enc (1120) || H(PairingFirst field 2))
 ```
 
-`H(public key)` is over the 1216 raw bytes; the last hash is over the HPKE ciphertext bytes of slot 1. Each signature in `SpaceKeys` is `Ed25519-Sign(key, "bello/pairing/v1" || 0x00 || pairing_transcript)`. The KEM key cannot sign; it is bound by the authenticated channel (see [D4](#14-discrepancies-with-encryptionmd)).
+```
+space_transcript   = H("bello/pairing/space/v1" || 0x00 || pairing_transcript || space id)
+```
+
+`H(public key)` is over the 1216 raw bytes; the last hash is over the HPKE ciphertext bytes of slot 1. Each signature in `SpaceKeys` is `Ed25519-Sign(key, "bello/pairing/v1" || 0x00 || pairing_transcript || space id)`, 48 bytes of payload. The log entry for each space stores `space_transcript`, not `pairing_transcript`, so the same value never appears in two spaces' logs and a device paired into several spaces at once is not linkable through them. The KEM key cannot sign; it is bound by the authenticated channel (see [D4](#14-discrepancies-with-encryptionmd)).
 
 ### 8.7 Pairing by code
 
@@ -654,7 +704,7 @@ CodeOffer = {
 }
 ```
 
-4. The PAKE password is the six ASCII digits. The PAKE transcript hash MUST cover both PAKE messages, the mailbox id and the nameplate number; its exact formula is defined with the PAKE in chunk 8.
+4. The PAKE password is the six ASCII digits. The PAKE transcript hash MUST cover both PAKE messages, the mailbox id, the nameplate number and the X-Wing public key in slot 0; its exact formula is defined with the PAKE in chunk 8. The device that typed the code plays the scanning device's role throughout: it writes `PairingFirst`, and its channel messages use `k_s2d`.
 5. `psk = HKDF(PAKE session key, empty, "bello/pairing/pake/v1" || 0x00 || PAKE transcript hash, 32)`. The protocol continues as in 8.3 with this PSK, with `H(public key)` taken over the key in slot 0. A failed decryption of slot 2 ends the run and the displaying device closes the mailbox. If the chosen PAKE needs explicit key confirmation messages, chunk 8 inserts slots after slot 1 and renumbers.
 
 ## 9. Invitations
@@ -665,7 +715,9 @@ CodeOffer = {
 https://<invite host>/i#1.<base64url(k)>
 ```
 
-`1` is the link format version. `k` is 32 random bytes encoded as base64url without padding (RFC 4648 section 5), exactly 43 characters. Parsers reject any other version, length or alphabet. The mailbox server for the invitation is the origin `https://<invite host>` (see [details](#15-details-this-specification-fixes)).
+`1` is the link format version. `k` is 32 random bytes encoded as base64url without padding (RFC 4648 section 5), exactly 43 characters. Parsers reject any other version, length or alphabet. The mailbox server for the invitation is the origin formed from the link's scheme, host and port under section 2.4 (see [details](#15-details-this-specification-fixes)).
+
+The invitation secret is in the URL fragment, which browsers do not send to web servers. A web page served at the invite host (for example one telling people without the app how to install it) MUST NOT run any script that reads `location.hash` or the full URL, because the operator of that page could then read `k`.
 
 ### 9.2 Derived values
 
@@ -718,16 +770,16 @@ M3 = {
 
 ### 9.5 Signatures, transcript and safety code
 
-`H(M1)` and `H(M2)` are SHA-256 of the plaintext encodings `enc(M1)` and `enc(M2)` as decrypted.
+`H(M1)` and `H(M2)` are SHA-256 of the plaintext encodings `enc(M1)` and `enc(M2)` as decrypted. `H(M2 field 1)` is SHA-256 of the exact bytes of the `DeviceRecord` sub-item inside `enc(M2)`. Because decoding is strict (section 1.3), those bytes equal `enc(DeviceRecord)` and the invitee can compute the hash before building M2.
 
 ```
-invite_sig_payload = H(M1) || H(enc(M2 field 1))
+invite_sig_payload = H(M1) || H(M2 field 1)
 signature          = Ed25519-Sign(key, "bello/invite/v1" || 0x00 || invite_sig_payload)
 invite_transcript  = H("bello/invite/transcript/v1" || 0x00 || H(M1) || H(M2) || nonce)
 safety_code        = u64(HKDF(invite_transcript, empty, "bello/sas/v1" || 0x00, 8)) mod 1000000
 ```
 
-The safety code is shown as six digits with leading zeros. The resulting log entry is type 2 (kind 1) or type 4 (kind 2) with body field 8 = `[2, invite_transcript]`. On receiving M3, the invitee's device checks that `H("bello/sas-commit/v1" || 0x00 || nonce)` equals M1 field 5 and aborts on mismatch.
+The safety code is shown as six digits with leading zeros. The resulting log entry is type 2 (kind 1) or type 4 (kind 2) with body field 8 = `[2, invite_transcript]`. On receiving M3, the invitee's device checks that `H("bello/sas-commit/v1" || 0x00 || nonce)` equals M1 field 5 and aborts on mismatch. If posting M2 returns status 9 (slot already taken), the invitee's device aborts and warns its user that the link may have been intercepted and used by someone else.
 
 ### 9.6 In-person confirmation
 
@@ -809,6 +861,8 @@ All traffic uses WebSocket (RFC 6455) over TLS 1.3, binary messages, one CBOR it
 
 Clients MUST NOT reuse TLS sessions, session tickets or cookies across space connections. The message layer below is independent of this binding; chunk 7 may add another binding without changing it.
 
+**Channel binding needs TLS in the core.** The RFC 9266 exporter value (section 11.3) must come from the TLS connection that carries the frames. Platform HTTP stacks such as `URLSession` and OkHttp do not expose exporters, so clients run TLS inside the Rust core (for example with rustls, through `export_keying_material`). On the server, TLS MUST terminate at the component that verifies `Auth`; a TLS-terminating proxy in front of it would produce a different exporter value and break authentication, which is intended.
+
 ### 11.2 Frames
 
 ```cddl
@@ -855,16 +909,16 @@ sig      = Ed25519-Sign(key, "bello/conn/v1" || 0x00 || payload)
 | 1 `Auth` | `{1: version, 2: space-id, 3: device-id, 4: sig}` | `{1: head seq, 2: head entry hash, 3: current epoch}` | Device id on the access list; `verify_strict` against its content key (or recovery key) |
 | 2 `CreateSpace` | `{1: version, 2: space-id, 3: LogEntry, 4: sig, ? 5: bstr}` (5: creation token) | As `Auth` | Space id unused; genesis rules (below); `sig` verifies against the content key in the genesis `add`; rate limits and token |
 
-Genesis rules the server checks: seq 0, prev hash zero, field 8 `true`, body epoch 0, access ops exactly `[add(content, log, 1)]`, header field 5 equal to the key id of that log key, the `bello/log/v1` signature valid against it, field 10 and field 11 hashes correct, and wraps present.
+Genesis rules the server checks: the header's space id equals request field 2, seq 0, prev hash zero, field 8 `true`, body epoch 0, access ops exactly `[add(content, log, 1)]`, header field 5 equal to the key id of that log key, the `bello/log/v1` signature valid against it, field 10 and field 11 hashes correct, the content and log keys distinct, and wraps present.
 
 ### 11.4 Space requests
 
 | Type | Request | Body | OK body | Checks and errors |
 | --- | --- | --- | --- | --- |
 | 3 | `AppendEntry` | `{1: LogEntry}` | `{1: seq, 2: entry hash}` | Section 11.5. Status 1 with body `{1: head seq, 2: head entry hash}` on a lost compare-and-swap. |
-| 4 | `FetchLog` | `{1: from seq (inclusive), ? 2: limit, 3: parts}` | `{1: [* FetchedEntry], 2: head seq, 3: head entry hash}` | `parts` bit 0: include bodies; bit 1: include wraps. |
+| 4 | `FetchLog` | `{1: from seq (inclusive), ? 2: limit, 3: parts}` | `{1: [* FetchedEntry], 2: head seq, 3: head entry hash}` | `parts` bit 0: include bodies; bit 1: include wraps. The server returns entries in seq order and stops before the response would exceed the frame limit; the client pages by asking again from the last seq received plus one until it reaches field 2. |
 | 5 | `UploadEnvelope` | `{1: Envelope}` | `{1: cursor}` | Space and sender match the connection; sender flag is admin or member; epoch is current (else status 2 with `{1: current epoch, 2: head seq}`); device seq higher than any accepted from the device; log seq at most the head; size. |
-| 6 | `FetchEnvelopes` | `{1: document-id, 2: after cursor, ? 3: limit}` | `{1: [* FetchedEnvelope], 2: bool}` (more) | Cursor 0 means from the start. |
+| 6 | `FetchEnvelopes` | `{1: document-id, 2: after cursor, ? 3: limit}` | `{1: [* FetchedEnvelope], 2: bool}` (more) | Cursor 0 means from the start. The server stops before the frame limit and sets field 2. |
 | 7 | `ListDocuments` | `{1: after cursor}` | `{1: [* [document-id, cursor]], 2: cursor}` | Documents with envelopes after the cursor, each with its latest cursor; field 2 is the space's latest cursor. |
 | 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Parts in order; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; quota. |
 | 9 | `GetMedia` | `{1: content address, 2: offset, 3: length}` | `{1: bstr, 2: total length}` | Length at most 1 MiB. |
@@ -893,7 +947,7 @@ AccessListEntry = {
 ProposalState = {
   1: ProposalRef,
   2: time,                          ; server receive time of the proposal
-  3: 1 / 2 / 3,                     ; pending, cancelled, executed
+  3: 1 / 2 / 3 / 4,                 ; pending, cancelled, executed, lapsed (section 5.4.1)
 }
 ```
 
@@ -903,13 +957,16 @@ Envelope cursors are assigned by the server, space-wide, strictly increasing fro
 
 The server accepts an entry only if all hold, and then applies it and its ops atomically:
 
-1. Decodes strictly; size at most 256 KiB; suite 1; space id matches the connection.
+1. Decodes strictly (section 1.3); size at most 256 KiB; suite 1; space id matches the connection; the space is not deleted.
 2. `seq` is head seq + 1 and `prev hash` is the head's entry hash (else status 1).
-3. Header field 5 is the log signing key id of a device on the list, or a recovery device id; the signature verifies with `verify_strict`.
-4. `H(body)` equals field 10; field 11 is present iff `wraps_bytes` is not null, and then equals the wraps hash; wraps decode, are sorted and unique.
-5. Body epoch is the current epoch, or current plus one with field 8 `true`.
-6. Access ops are allowed for the signer's flag (encryption.md, [access list](encryption.md#access-list), with [D7](#14-discrepancies-with-encryptionmd)), including the 72-hour rule for `execute` and never leaving the space without an admin key.
-7. If the previous entry's ops removed its own signer's device, this entry has field 8 `true` and a different signer.
+3. Header field 5 is the log signing key id of a device on the list, or the device id of the recovery key on the list; the signature verifies with `verify_strict`.
+4. `H(body)` equals field 10; field 11 is present iff `wraps_bytes` is not null, and then equals the wraps hash; wraps decode, are sorted and unique, and number at most 200.
+5. Body epoch is the current epoch with field 8 `false`, or the current epoch plus one with field 8 `true`.
+6. When field 8 is `false`, field 7 equals field 7 of the entry that started the current epoch.
+7. Every access op is allowed under section 5.4.1, including the `add` key rules (distinct content and log keys, no key id currently on the list), the list size caps, the rules for `propose`, `cancel` and `execute` (with the 72-hour delay), and never leaving the space without an admin key.
+8. If the previous entry's ops removed its own signer's device, this entry has field 8 `true` and a different signer.
+
+Clients apply the same checks, except the 72-hour delay, to classify forgeries (section 5.9).
 
 ### 11.6 Mailbox requests
 
@@ -994,32 +1051,35 @@ Concrete vector files are generated in encryption chunk 4 (envelopes), once enco
 
 ## 14. Discrepancies with encryption.md
 
-These are places where encryption.md is internally inconsistent or cannot be implemented as written. Each entry states what this document does. The design should be amended to match once this document is accepted.
+These are places where encryption.md was internally inconsistent or could not be implemented as written. Each entry states the resolution. encryption.md has been amended in the same change as this document, so the two agree.
 
 | # | Discrepancy | What this document does |
 | --- | --- | --- |
-| D1 | The suite table says SHA-256 is used "always with a domain label", but several formulas in the design hash without a label: header field 10 (body hash), the signature payloads `H(header_bytes)` and `H(ciphertext)`, media content addresses, the pairing public key hash, and `H(M1)`, `H(M2)` and the first-message hash inside the transcripts. | Follows the formulas exactly. Each unlabelled hash is either checked by the server without keys (fields 10, content address) or used only as input to a labelled hash or signature context, so domain separation holds. The design's sentence should say "every hash that is signed, committed or used as an identifier is labelled or sits inside a labelled context". |
-| D2 | `bello/pairing/v1` is both a signature context and the HPKE PSK-mode `info` label, while the design says "No label is reused for two purposes" and that HPKE labels share the HKDF namespace. | Keeps the design's bytes. There is no cryptographic confusion (Ed25519 messages versus HPKE key schedule inputs), but the rule is broken. Recommendation: rename the HPKE `info` label to `bello/pairing/hpke/v1` before chunk 8. |
-| D3 | The signature registry says `bello/invite/v1` signs the invitation transcript hash, but the transcript covers `H(M2)` and the nonce from M3, while the signatures are inside M2 and are made before the nonce is revealed. That is circular. The invitation flow (step 3) instead says the signature is "over the hash of M1 and the keys". | Follows the flow: payload `H(M1) \|\| H(enc(DeviceRecord))`, 64 bytes (section 9.5). The registry entry in the design should change. |
+| D1 | The suite table says SHA-256 is used "always with a domain label", but several formulas in the design hash without a label: header field 10 (body hash), the signature payloads `H(header_bytes)` and `H(ciphertext)`, media content addresses, the pairing public key hash, and `H(M1)`, `H(M2)` and the first-message hash inside the transcripts. | Follows the formulas exactly. Each unlabelled hash is either checked by the server without keys (field 10, content address) or used only as input to a labelled hash or signature context, so domain separation holds. encryption.md now says that every hash that is signed, committed to or used as an identifier is labelled or sits inside a labelled context. |
+| D2 | `bello/pairing/v1` is both a signature context and the HPKE PSK-mode `info` label, while the design says "No label is reused for two purposes" and that HPKE labels share the HKDF namespace. | The HPKE `info` label is renamed `bello/pairing/hpke/v1` here and in encryption.md. `bello/pairing/v1` remains the signature context. |
+| D3 | The signature registry says `bello/invite/v1` signs the invitation transcript hash, but the transcript covers `H(M2)` and the nonce from M3, while the signatures are inside M2 and are made before the nonce is revealed. That is circular. The invitation flow (step 3) instead says the signature is "over the hash of M1 and the keys". | Follows the flow: payload `H(M1) \|\| H(M2 field 1)`, 64 bytes (section 9.5). encryption.md's registry is amended. |
 | D4 | The registries say "each new per-space key" signs for proof of possession, but KEM keys cannot sign. | Only the Ed25519 keys sign. The KEM key is bound by the pairing channel (PSK-authenticated HPKE) and, for invitations, by being inside the signed `DeviceRecord`. A KEM proof of possession is not provided; a device that gives a KEM key it cannot use only denies itself access. |
-| D5 | The access list entry has one "key id", but the server needs to look up two different keys: connections and envelope senders use the content signing key id, log headers use the log signing key id. | Access list entries are identified by the device id (content signing key id). The server also indexes each entry's log signing key id, and the recovery key's single id serves both roles. |
+| D5 | The access list entry has one "key id", but the server needs to look up two different keys: connections and envelope senders use the content signing key id, log headers use the log signing key id. | Access list entries are identified by the device id (content signing key id). The server also indexes each entry's log signing key id, and the recovery key's single id serves both roles. encryption.md is amended. |
 | D6 | Publish ordering uses an "envelope hash" that is never defined. | Defines `envelope_hash = H("bello/envelope-hash/v1" \|\| 0x00 \|\| enc(Envelope))`, a new label (section 6.3). |
 | D7 | The server rule for the recovery flag allows only "one `add` of a member key per kit use", but the recovery add device entry "also counts as the proposal" for activation, and the server cannot observe "kit uses". | The recovery entry carries an explicit `propose([set-flag(device, admin)])`. Server rule for the recovery flag: it may sign only entries whose ops are exactly `[add(content, log, 2), propose([set-flag(that device id, 1)])]`, and only while none of its proposals is pending. |
 | D8 | Cancelling a recovery "proposes replacing the kit", and activation "in the same step proposes replacing the kit". A kit replacement proposal must carry new recovery public keys, generated when a new kit is printed, and at activation the signer still has the member flag, which cannot propose. | These are separate type 13 entries appended once the new kit has been printed; the app guides the user through them as one flow. |
 | D9 | Deleting a space is "a delayed action", but no log entry type or access operation exists for it. | Adds entry type 16 (valid only as an action) and the `delete-space` inner op. |
 | D10 | Trust anchors in pairing and invitations carry no server address, and the pairing QR names no mailbox server, yet a new device knows no server. The kit alone carries a "sync server URL". | Adds the server origin to `TrustAnchor` and to `PairingQrBody`, and uses an origin (section 2.4) instead of a URL in the kit. |
 | D11 | Header field 8 is described as "body epoch = previous epoch + 1", which is undefined for genesis. | Genesis has field 8 `true` and body epoch 0. |
-| D12 | HKDF labels with no fields use `label \|\| 0x00` under the stated rule, while the HPKE `psk_id` is "label only"; exporter contexts are not specified. | HKDF `info` with no fields is `label \|\| 0x00`; HPKE `psk_id` and exporter contexts are the label only. Reviewers should confirm this asymmetry is intended. |
+| D12 | HKDF labels with no fields use `label \|\| 0x00` under the stated rule, while the HPKE `psk_id` is "label only"; exporter contexts are not specified. | HKDF `info` with no fields is `label \|\| 0x00`; HPKE `psk_id` and exporter contexts are the label only, with no separator. encryption.md now says so. |
+| D13 | The server rule lets a member remove only "keys it sponsored, and itself", but the permission matrix lets every author remove all of their own devices. Example: an admin invites a teacher, whose first device T1 the admin's device sponsors; T1 pairs T2. The server would refuse T2 removing a lost T1, and a teacher leaving from T2 could not remove T1. | The matrix is narrowed to match the server: a non-admin can remove only devices it sponsored, plus itself; any other device, including the author's own devices sponsored by someone else, is removed by an admin. A lost first device of a non-admin author is therefore removed by an admin. Author groups are not added to the access list, because that would show the server which keys belong to one person. encryption.md's matrix and flows are amended. |
 
 ## 15. Details this specification fixes
 
 The design is silent on these. They are choices made here, for review; none changes a security property in the design.
 
 - **Transport binding:** WebSocket over TLS 1.3 with the endpoints in section 11.1, and the frame, status and request numbering of section 11.
-- **Access operation encodings** (section 5.4), their in-order application, one `propose` per entry, and proposals identified by the containing entry's seq and hash.
+- **Access operation encodings and server rules** (section 5.4): in-order, all-or-nothing application, one `propose` per entry, proposals identified by the containing entry's seq and hash, inner ops authorised by the proposer's flag at execute time, the exact 259 200-second delay, lapsed proposals, and `cancel` checked at device level by the server.
+- **Space deletion:** read-only at once on execute, deleted after 30 days, no undo after execution.
+- **Key caps:** at most 199 admin, member and device keys plus one recovery key per space, so a new epoch always fits in one entry.
 - **Body field numbering, record structures and entry type numbers** (sections 5.6 to 5.8), including the key history link carrying the previous valid epoch number with the key.
-- **Pairing message layout:** the `Hello`, `Offer`, `Keys`, `Result` and `Abort` messages, slot numbers, channel nonces (`0x00000000 || u64 counter`) and associated data (rendezvous id). "SHA-256 of the first message" in the pairing transcript is taken over the HPKE ciphertext of slot 1.
-- **Invitation encodings:** `H(M1)` and `H(M2)` are over plaintext encodings; messages use mailbox slots 1 to 3; the invitation mailbox is served at the invite host's origin, so the invite host is a sync server (or a front end for its mailbox endpoint). The in-person confirmation QR (section 9.6) carries the full transcript hash.
+- **Pairing message layout:** the `Hello`, `Offer`, `Keys`, `Result` and `Abort` messages, slot numbers, channel nonces (`0x00000000 || u64 counter`) and associated data (rendezvous id). "SHA-256 of the first message" in the pairing transcript is taken over the HPKE ciphertext of slot 1. Signatures cover the transcript and the space id, and the log stores a per-space hash of the two (`bello/pairing/space/v1`), so one pairing run does not link spaces in their logs. A new device that shows the QR uses its default mailbox origin.
+- **Invitation encodings:** `H(M1)` and `H(M2)` are over plaintext encodings; messages use mailbox slots 1 to 3; the invitation mailbox is served at the origin formed from the link's scheme, host and port, so the invite host is a sync server (or a front end for its mailbox endpoint). The in-person confirmation QR (section 9.6) carries the full transcript hash.
 - **Kit text fallback checksums** with the new labels `bello/kit-words/v1` and `bello/kit-space/v1`, and the 55-character base32 space line.
 - **Time** as unsigned seconds since the Unix epoch, used for end dates, expiry and kit creation.
 - **Size limits** marked "new" in section 1.6, in particular the 4 MiB envelope limit, which the data model design may revise.
