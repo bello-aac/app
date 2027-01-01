@@ -148,9 +148,11 @@ Two protection classes:
 | --- | --- | --- | --- | --- |
 | iOS, iPadOS, macOS with Secure Enclave | Secure Enclave P-256 key, used with ECIES (`eciesEncryptionCofactorVariableIVX963SHA256AESGCM`) | `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` | `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` with `SecAccessControl` `.userPresence` | `ThisDeviceOnly` items never sync to iCloud Keychain or restore to another device; key blob files are marked `isExcludedFromBackup` |
 | Macs without a Secure Enclave | Keychain item (software) | As above | As above | As above |
-| Android and ChromeOS (Android app) | Android Keystore AES-256-GCM key, StrongBox when available, otherwise TEE | No user authentication; stored in credential-encrypted storage (usable after first unlock) | `setUserAuthenticationRequired(true)` and `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG \| AUTH_DEVICE_CREDENTIAL)`: user verification on every use, biometric or device credential. Needs API level 30 (Android 11), so the Android app's minimum SDK is 30 | Key blob directory excluded from cloud backup and device transfer in `dataExtractionRules` and `fullBackupContent` |
+| Android and ChromeOS (Android app) | Android Keystore AES-256-GCM key, StrongBox when available, otherwise TEE | No user authentication; stored in credential-encrypted storage (usable after first unlock) | `setUserAuthenticationRequired(true)` and `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG \| AUTH_DEVICE_CREDENTIAL)`: user verification on every use, biometric or device credential. Needs API level 30 (Android 11). On older devices Bello runs only as a device-only member or a non-admin author (see below) | Key blob directory excluded from cloud backup and device transfer in `dataExtractionRules` and `fullBackupContent` |
 | Windows | TPM-backed, non-exportable CNG key (Microsoft Platform Crypto Provider) when a TPM is available; otherwise DPAPI in user scope | Usable while the user is signed in | Windows Hello user verification where available; otherwise an app passcode | Key blobs stored in local (non-roaming) app data |
 | Linux | Secret Service (libsecret) when available; otherwise a key file readable only by the app's user | Usable while the user session runs | App passcode | Key blobs outside synced folders |
+
+The device class needs only Keystore AES keys (API level 23), so older Android wall panels and school Chromebooks can still be device-only members or non-admin authors. The admin class needs API level 30. A weaker alternative for older devices, per-use biometric-only authentication through a `CryptoObject` with no passcode fallback, is possible but not planned. The Android app's minimum SDK is a product decision, not set by this design.
 
 Honest limits:
 
@@ -188,7 +190,7 @@ flowchart TD
 
 ### Epoch keys and commitments
 
-Each space has a current **epoch**, numbered from 0, with a random 256-bit **epoch key**. A new epoch starts at every entry that removes a member (except a self-removal, which is followed by a rotate from a device that remains), replaces the recovery key, or rotates explicitly. Each new epoch's signed log header carries its commitment `epoch_key_id = HKDF(epoch key, salt = space id, info = "bello/epoch-commit/v1" || 0x00 || epoch)`. Every device that unwraps an epoch key recomputes the commitment and rejects the key if it doesn't match. So a server, a forked log or a malicious admin cannot give different devices different keys for the same epoch without detection.
+Each space has a current **epoch**, numbered from 0, with a random 256-bit **epoch key**. A new epoch starts at every entry that removes a member (except a self-removal, after which the next entry must start a new epoch), replaces the recovery key, or rotates explicitly. Each new epoch's signed log header carries its commitment `epoch_key_id = HKDF(epoch key, salt = space id, info = "bello/epoch-commit/v1" || 0x00 || epoch)`. Every device that unwraps an epoch key recomputes the commitment and rejects the key if it doesn't match. So a server, a forked log or a malicious admin cannot give different devices different keys for the same epoch without detection.
 
 ### Wraps
 
@@ -275,7 +277,7 @@ The plaintext header lets the server do compare-and-swap ordering and check sign
 | Cancel delayed action | Proposal seq and hash | No | None |
 | Execute delayed action | Proposal seq and hash, the action's fields | If the action removes someone or changes the recovery key | As for that action |
 
-When the signer remains in the space, removal and the new epoch are one entry, so there is never a window in which a removal is logged but no new key exists. A **self-removal** can't work that way: a leaving device that generated the next epoch key would know the key meant to lock it out. So a self-removal records only the removal and cuts, and the next entry must be a rotate signed by a device that remains. Any remaining author device, of any role, appends that rotate automatically when it next syncs; if several try at once, the compare-and-swap lets one win and the others drop theirs as moot. No device seals content while a self-removal is waiting for its rotate; a device that needs to upload appends the rotate first. Until the rotate lands, the leaving device can still read new content sealed under the old epoch, in practice only content from devices that haven't yet seen the self-removal. Actions that the permission matrix marks as delayed are carried by a propose entry and, after 72 hours, an execute entry; the execute entry has the body fields, new epoch and wraps of the action it carries out.
+When the signer remains in the space, removal and the new epoch are one entry, so there is never a window in which a removal is logged but no new key exists. A **self-removal** can't work that way: a leaving device that generated the next epoch key would know the key meant to lock it out. So a self-removal records only the removal and cuts, and the next entry must start a new epoch, signed by a remaining device. That is usually a rotate, though a concurrent admin removal that starts an epoch also satisfies it. Any remaining author device, of any role, appends the rotate automatically when it next syncs; if several try at once, the compare-and-swap lets one win and the others drop theirs as moot. No device seals content while a self-removal is waiting for its rotate; a device that needs to upload appends the rotate first. Until the rotate lands, the leaving device can still read new content sealed under the old epoch, in practice only content from devices that haven't yet seen the self-removal. Actions that the permission matrix marks as delayed are carried by a propose entry and, after 72 hours, an execute entry; the execute entry has the body fields, new epoch and wraps of the action it carries out.
 
 ### Permission matrix
 
@@ -302,22 +304,22 @@ Roles: **admin**; **editor**, with a **can publish** flag; **viewer**. There is 
 | Replace or remove recovery key | Yes (delayed) | No | No | No | No | No | No |
 | Recovery add device | No | No | No | No | No | Yes | No |
 | Propose a delayed action | Yes | No | No | No | No | No | No |
-| Cancel a delayed action | Yes, if not the proposer | No | No | No | No | No | No |
+| Cancel a delayed action | Yes, if not the proposer (kit recoveries: see [delayed actions](#delayed-actions)) | No | No | No | No | No | No |
 | Execute a delayed action | Yes | No | No | No | No | No | Own activation only |
 
 Envelope kinds map to permissions: kind 1 (change) and kind 2 (snapshot) need "write draft changes"; kind 3 (publish) needs "publish".
 
-A communicator's device displays only what the space's **publish rules** allow, judged against the signer's permission at the envelope's log position. The default rule is that only kind 3 (publish) envelopes reach the communicator's screen, which is how requirement 4 is checked. The data model design may define exceptions, for example letting editors add calendar items that go live without a separate publish. Any exception is a space setting in a "change space settings" entry signed by an admin, so every device applies the same rules and a server can't introduce one.
+A communicator's device displays only what the space's **publish rules** allow, using the rules in effect at the envelope's log position and the signer's permission there, so a later settings change is not retroactive. The default rule is that only kind 3 (publish) envelopes reach the communicator's screen, which is how requirement 4 is checked. The data model design may define exceptions, for example letting editors add calendar items that go live without a separate publish. Any exception is a space setting in a "change space settings" entry signed by an admin, so every device applies the same rules and a server can't introduce one.
 
 ### Invariants
 
-Clients reject any entry that breaks one of these:
+Clients treat any entry that breaks one of these as invalid, with the consequences in [invalid entries](#invalid-entries):
 
 1. Only admins grant roles or permissions, so no one grants more than they have.
 2. At every log position the space has at least one admin (pending admins don't count). Entries that would remove or demote the last admin are invalid.
 3. A device is added to an author only by one of that author's devices (pairing) or by an admin through the invitation protocol; a device-only member only by an admin device through the pairing protocol; and a recovered device only by a recovery add device entry signed by the recovery key, whose kit is the authenticated channel. Pairing and invitation entries carry the transcript hash of that protocol run.
 4. Every device belongs to exactly one author record, is a device-only member, or is the recovery key. Key ids are unique within a space, and a removed key is never added again.
-5. Every removal is followed, in the same entry or the next one, by a new epoch generated by a device that remains; no content is sealed in between. Epoch numbers increase by exactly one.
+5. Every removal is followed, in the same entry or the next one, by a new epoch generated by a device that remains; no content is sealed in between. Epoch numbers increase by exactly one at each entry flagged as starting a new epoch (see [invalid entries](#invalid-entries)).
 6. An entry is valid only if its signer is authorised for it at the entry's own position (the log state just before it).
 7. When two admins remove each other concurrently, the server accepts one entry first. The other device rebuilds on the new head, finds its signer is no longer authorised, and drops its entry.
 8. The access operations in an entry's header exactly match what its body implies (the keys added, removed or re-flagged). An entry whose header and body disagree is invalid.
@@ -331,12 +333,21 @@ A joining device:
 1. Fetches the log headers from genesis to the server's head. Checks the hash chain, the space id, that the genesis hash equals the anchor, and that the entry at the anchor's head sequence has the anchor's head hash. Headers up to the anchored head are now authentic, because they are hash-chained to a value received over a trusted channel.
 2. Finds the wrap addressed to its own key id, unwraps it and checks it against the entry's `epoch_key_id`.
 3. Walks the key history chain back to epoch 0, checking every recovered key against its commitment.
-4. Replays the log from genesis: decrypts each body, verifies each signature against the keys introduced by earlier entries, and checks the permission matrix and invariants at each position. This includes checking that the entry adding this device was signed by an authorised device.
+4. Replays the log from genesis: decrypts each body, verifies each signature against the keys introduced by earlier entries, and checks the permission matrix and invariants at each position, treating invalid entries as membership no-ops. This includes checking that the entry adding this device was signed by an authorised device.
 5. Verifies every entry after the anchored head before decrypting its body.
 
 For entries up to the anchored head, bodies may be decrypted before their signature is checked, because their integrity already follows from the anchored hash chain. Signatures are still verified during replay. If the device's wrap is in an entry after the anchored head, unwrapping it and walking the key chain are provisional: the device uses the keys only to decrypt log bodies, and accepts or acts on nothing until every entry up to that one has been verified in sequence.
 
 Every device remembers the latest head it has verified. It rejects a served log that doesn't extend that head, and raises a fork alert.
+
+### Invalid entries
+
+The server can't see roles, so it can order entries that clients reject: a viewer's "add author", an entry after a self-removal that doesn't start an epoch, or an entry whose header and body disagree. Later honest entries chain on its hash. Clients neither stop at such an entry (which would let any member freeze the log) nor cut it out of the chain:
+
+- **Membership no-op.** An invalid entry stays in the hash chain, but its body and wraps are ignored. It changes no membership, roles, cuts or settings.
+- **Epoch counting.** Epoch numbers count every entry in the chain flagged as starting a new epoch, valid or not, so clients and the server always agree on the current epoch number. An epoch started by an invalid entry has no trusted key: no device seals under it, and envelopes claiming it are rejected, until an authorised device appends a valid rotate.
+- **Automatic repair.** Any admin device that sees an invalid entry automatically appends a rotate that also removes the offending device. An admin can always rotate, not only after a self-removal. If the invalid entry's access operations changed the server's access list (for example removing a key the signer sponsored), the repair entry's access operations restore the list to what the valid log implies; a key removed only by an invalid entry was never removed, so invariant 4 doesn't stop it being restored.
+- **Server rule.** The server enforces the one part it can see: after an entry whose access operations remove its own signer's key (a self-removal), the next entry must start a new epoch and be signed by a different key.
 
 ### Appending and concurrent epochs
 
@@ -459,9 +470,9 @@ Access list changes happen only as **access operations inside a log entry's sign
 | Member | Add member keys, which it sponsors; remove keys it sponsored, and itself. |
 | Recovery | One `add` of a member key per kit use. That key may later `set-flag` itself to admin by `execute` of the matching proposal after 72 hours, if no admin cancelled it. |
 | Device | Nothing. Device keys connect and download only; the server refuses their uploads. |
+| Any | Never leave the space without an admin key. After an entry that removes its own signer's key, the next entry must start a new epoch and be signed by a different key. |
 
 The server also refuses envelope uploads from recovery keys.
-| Any | Never leave the space without an admin key. |
 
 These server rules are coarser than the permission matrix; for example, the server can't tell a viewer from an editor, so it accepts a viewer's uploads and clients reject them. The server's rules protect availability, in particular against a viewer removing every admin on the server. Clients enforce the exact matrix. Every client periodically compares the access list with the one implied by the log and alerts on any difference.
 
@@ -549,7 +560,7 @@ sequenceDiagram
 3. The teacher's device fetches and decrypts M1, generates its per-space keys and posts M2, encrypted under the teacher-to-admin key: the public keys, the teacher's chosen display name, and a `bello/invite/v1` signature by each new key over the hash of M1 and the keys. Because M2 is encrypted and authenticated under a key only holders of `k` can derive, it carries the MAC the design needs.
 4. Only once M2 is received does the admin device reveal the nonce in M3. The teacher's keys were fixed before the nonce was known, and the admin's nonce was fixed (by the commitment) before the teacher's keys were known, so neither side nor an impostor can steer the code.
 5. Both devices compute the transcript hash `SHA-256("bello/invite/transcript/v1" || 0x00 || SHA-256(M1) || SHA-256(M2) || nonce)` and show the six-digit safety code derived from it (`bello/sas/v1`). The transcript covers the space id, the genesis hash, both sides' signing and KEM keys, the role, the publish flag and the end date.
-6. Both people confirm that the codes match, each on their own device. The teacher's device doesn't trust the anchor in M1, and uploads nothing, until its user confirms; otherwise someone who intercepted the link could pose as the admin and lead the teacher into a fake space. The admin device appends "add author" with the transcript hash and wraps the current epoch key to the teacher's device. The teacher's device joins from the anchor in M1, which the matching code has authenticated.
+6. Both people confirm that the codes match, each on their own device. The teacher's device doesn't trust the anchor in M1, joins nothing and uploads no content until its user confirms; otherwise someone who intercepted the link could pose as the admin and lead the teacher into a fake space. The admin device appends "add author" with the transcript hash and wraps the current epoch key to the teacher's device. The teacher's device joins from the anchor in M1, which the matching code has authenticated.
 
 The invitation is single-use: the admin device accepts only the first M2, and warns if a second one arrives. It refuses M2 after expiry, and the server deletes the mailbox. If people skip the code comparison, a link interceptor can succeed; the app explains the code in plain words, makes comparing it the default, and labels an unconfirmed invitation clearly.
 
@@ -574,9 +585,9 @@ These protections stop a casual takeover, not a determined thief who holds an un
 
 - **Local user verification** on every membership change, so a stolen locked phone can do nothing.
 - **Visible alerts** on every admin device, and on the recovered device, for every removal, proposal, cancel and kit use, naming the device that signed it.
-- **Starting again.** Any member device, including the communicator's own device, can create a new space from its local copy: it copies what it holds into a new space (as in [sharing across spaces](#sharing-across-spaces), with media re-encrypted), becomes its first admin, and re-invites people. The thief keeps what was in the old space but nothing new. This flow is part of version 1 (chunk 10).
+- **Starting again.** Any member device, including the communicator's own device, can create a new space from its local copy: it copies what it holds into a new space (as in [sharing across spaces](#sharing-across-spaces), with media re-encrypted), becomes its first admin, and re-invites people. When a device-only member, such as the communicator's own device, does this, the first admin is a new author record for the person using the device, with admin-class keys generated on that device. Every other device must be re-paired into the new space. The thief keeps what was in the old space but nothing new. This flow is part of version 1 (chunk 10).
 
-A rule making a kit-recovery cancel invalid if its author recently removed another admin's device was considered and not adopted: without a trusted clock, "recently" can't be judged the same way by every device, which would break deterministic validity. Two admins deliberately fighting each other is a conflict between people that cryptography can't settle.
+One validity rule blocks the strip-then-cancel lockout directly: **an admin author who, at the cancel's position, has removed every device of another admin author (leaving that author with no devices) can't cancel a kit recovery while that author still has no devices.** It is a pure function of log state, so every device judges it the same way. Its narrow cost: an admin who removed a co-admin's only, lost device can't cancel a kit recovery until the co-admin has a device again; any other admin still can. Two admins deliberately fighting each other is a conflict between people that cryptography can't settle.
 
 ### End dates
 
@@ -624,7 +635,9 @@ In each space, the recovery key is a special member: it is on the server's acces
 
 The waiting period gates writes and admin rights, never reading. A thief with the kit can read silently as long as they can get the ciphertext. The honest server notifies admins when the recovery key connects and can refuse downloads while a recovery is pending, but that protection is server-enforced only. The app tells families to store the kit like a passport.
 
-**Replacing the kit.** Admins can replace the kit at any time, as a delayed action. Replacing removes the old recovery key from every covered space and starts a new epoch in each.
+**Replacing the kit.** Admins can replace the kit at any time, as a delayed action. The proposal carries the new recovery public keys: the seed is generated, the kit printed and the seed erased when the proposal is made, never kept for the 72 hours or generated at execution. Executing the replacement removes the old recovery key from every covered space and starts a new epoch in each.
+
+**Printing.** Operating system print paths (the iOS print preview, the Android print spooler, the CUPS spool on Linux and macOS) may keep a copy of what is printed. The app renders the kit itself, never saves it as a PDF, and offers writing the words down by hand instead of printing.
 
 ## Sharing across spaces
 
@@ -683,7 +696,7 @@ Out of scope: a fully compromised operating system on an authorised device, coer
 - Test vectors for every structure, label and protocol message, checked in and run in CI: envelopes, log entries, wraps, commitments, pairing and invitation transcripts, safety codes, the kit. Plus RFC 9180 HPKE vectors and the X-Wing draft -11 vectors.
 - Property tests for the membership log: any valid sequence of entries gives the same membership and epoch keys on every device; entries that break the permission matrix or an invariant are rejected.
 - **Deterministic acceptance:** when the same content envelopes and log entries arrive interleaved in different orders, with holds, cuts arriving late and quarantines, every device ends with the same set of accepted changes.
-- The **multi-device harness** (N authors, M communicators, O devices over an in-memory transport) with an **adversarial server** mode that forges keys and wraps, substitutes keys in pairing and invitations, replays old publishes, reorders, withholds removal entries, forks logs and equivocates. Every attack must be rejected or detected, or match a stated limitation in the threat model. The harness starts with the membership log chunk and grows with each chunk.
+- The **multi-device harness** (N authors, M communicators, O devices over an in-memory transport) with an **adversarial server** mode that forges keys and wraps, substitutes keys in pairing and invitations, replays old publishes, reorders, withholds removal entries, forks logs and equivocates, plus members who append invalid entries that the server accepts. Every attack must be rejected or detected, or match a stated limitation in the threat model. The harness starts with the membership log chunk and grows with each chunk.
 - Fuzzing of every decoder (envelopes, log entries, wraps, pairing and invitation messages, kits).
 - An external cryptography audit, including XChaCha20-Poly1305 and the protocol itself, before any family relies on the hosted service.
 
