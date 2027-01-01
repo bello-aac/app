@@ -30,7 +30,7 @@ The core comes first: the data model, publishing, sync and end-to-end encryption
 
 ```sh
 cargo test --workspace
-./scripts/test-swift-bindings.sh    # macOS, needs Xcode
+./scripts/test-swift-bindings.sh    # needs Swift and a C toolchain (Xcode on macOS, or the swift Docker image plus gcc)
 ./scripts/test-kotlin-bindings.sh   # needs JDK 17 or later
 ```
 
