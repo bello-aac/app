@@ -37,5 +37,6 @@ The project runs like a software factory. No confirmation is needed for any step
 1. Settle the intent, then write a spec or design doc (`docs/design/`).
 2. Break the spec into reasonable chunks, each small enough for one pull request.
 3. Implement chunks on branches, in parallel with sub-agents where chunks are independent.
-4. Sign off every commit (`git commit -s`), open a pull request, and run a code review.
-5. When review findings are resolved and CI is green, squash-merge to `main` and delete the branch.
+4. Sign off every commit (`git commit -s`) and open a pull request.
+5. Delegate the review to an Opus sub-agent at high effort. Fix its findings and ask it to re-review, round after round, until it approves. This applies to design docs as well as code.
+6. When the reviewer approves and CI is green, squash-merge to `main` and delete the branch.
