@@ -15,6 +15,7 @@ Public repo for Bello AAC, a free, open-source AAC app. Shared Rust core with Un
 
 - Design before code: core features start as a design doc in `docs/design/`, reviewed before implementation.
 - Test-first. Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` before committing.
+- Anything exposed through `crates/bello-ffi` must also be covered by the Swift and Kotlin smoke tests (`scripts/test-swift-bindings.sh`, `scripts/test-kotlin-bindings.sh`).
 - No `unsafe` code in the core.
 - Every commit is signed off (`git commit -s`).
 - Every source file starts with the MPL-2.0 header.

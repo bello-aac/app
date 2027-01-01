@@ -2,3 +2,8 @@
 .DS_Store
 # Never commit real vocabulary files or exports.
 *.ce
+
+# Gradle
+/bindings/kotlin/.gradle
+/bindings/kotlin/build
+/bindings/kotlin/.kotlin
