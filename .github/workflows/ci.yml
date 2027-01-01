@@ -33,7 +33,32 @@ jobs:
 
   swift-bindings:
     name: Swift bindings
-    # Pinned to avoid the macos-latest to macOS 26 migration queue. Move to macos-26
+    # Runs on Linux in the official Swift image: the binding smoke test needs only
+    # Swift and Foundation, and macOS runners queue unreliably (see swift-bindings-macos).
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble
+    timeout-minutes: 30
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq curl gcc libc6-dev git
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+          "$HOME/.cargo/bin/rustup" show
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/test-swift-bindings.sh
+
+  swift-bindings-macos:
+    name: Swift bindings (macOS, not required)
+    # Not a required check: macOS runners sometimes wait 15 minutes and are cancelled.
+    # Runs on main only, as an early signal for Apple-specific problems.
+    if: github.event_name == 'push'
+    # Pinned to avoid the macos-latest to macOS 26 migration. Move to macos-26
     # once it is stable, before macos-15 is retired.
     runs-on: macos-15
     timeout-minutes: 30
