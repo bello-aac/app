@@ -47,7 +47,7 @@ Suite 1 is the only suite. Its number appears in every envelope, log entry and k
 | Media encryption | ChaCha20-Poly1305 in the STREAM construction, 64 KiB segments, one random key per file | Lets large audio and photos be encrypted and decrypted in a stream. Same segment layout as the age file format payload. |
 | Signatures | Ed25519 (`ed25519-dalek` 3.x), verified with `verify_strict` only | `verify_strict` rejects small-order keys and non-canonical encodings. Post-quantum signatures are deferred; see [decisions](#decisions-on-earlier-open-questions). |
 | Key derivation | HKDF-SHA256 (RFC 5869) | Every derived key is listed in the [label registry](#hkdf-label-registry). |
-| Hashing | SHA-256 | One hash function across the design, always with a domain label. |
+| Hashing | SHA-256 | One hash function across the design. Every hash that is signed, committed to or used as an identifier carries a domain label or sits inside a labelled context. |
 | Password-authenticated key exchange | CPace or SPAKE2 (RFC 9382) | Only for pairing by typed code. Choice recorded in [remaining open questions](#remaining-open-questions). |
 | Secret handling | `zeroize`; secrets stay inside Rust objects | Keys never cross the UniFFI boundary as bytes, because the JVM and Swift heaps can't be reliably wiped. The apps hold handles, not keys. |
 
@@ -65,7 +65,7 @@ Every structure that is hashed, signed or sent is encoded as **deterministic CBO
 
 Signed and hashed structures are carried as byte strings of their exact encoding (for example `header_bytes`), so verifiers never re-encode before checking a signature.
 
-Structures below are written in CDDL style (RFC 8610). The wire-format chunk turns them into a normative specification with test vectors.
+Structures below are written in CDDL style (RFC 8610). The normative byte-level specification, with every field number, label and message, is [Encryption wire format](encryption-wire-format.md). This document governs intent; that one governs bytes.
 
 ### Identifiers and typed keys
 
@@ -74,9 +74,9 @@ Structures below are written in CDDL style (RFC 8610). The wire-format chunk tur
 | Space id | 16 random bytes, chosen by the creating device. |
 | Document id | 16 random bytes. |
 | Typed public key | `[alg: uint, key: bstr]`. `alg` 1 = Ed25519 (32 bytes), 2 = X-Wing draft -11 (1216 bytes). Values reserved for ML-DSA-65 and later KEMs. Every key field in author, device and recovery records is typed, so new algorithms can be added through the suite version. |
-| Key id | First 16 bytes of `SHA-256("bello/key-id/v1" || 0x00 || alg as u16 || key)`. |
-| Log entry hash | `SHA-256("bello/log-entry/v1" || 0x00 || header_bytes)`. |
-| Wraps hash | `SHA-256("bello/wraps/v1" || 0x00 || wraps_bytes)`. |
+| Key id | First 16 bytes of `SHA-256("bello/key-id/v1" \|\| 0x00 \|\| alg as u16 \|\| key)`. |
+| Log entry hash | `SHA-256("bello/log-entry/v1" \|\| 0x00 \|\| header_bytes)`. |
+| Wraps hash | `SHA-256("bello/wraps/v1" \|\| 0x00 \|\| wraps_bytes)`. |
 | Integers inside hash, signature and HKDF inputs | Unsigned, big-endian, fixed width (u8, u16 or u64 as stated). Ids and hashes are fixed length, so no length prefixes are needed. |
 
 ### Signature contexts
@@ -85,15 +85,17 @@ Every Ed25519 signature is over `context || 0x00 || payload`, where the payload 
 
 | Context | Payload | Signed by |
 | --- | --- | --- |
-| `bello/envelope/v1` | `SHA-256(header_bytes) || SHA-256(ciphertext)` | Sender's content signing key |
+| `bello/envelope/v1` | `SHA-256(header_bytes) \|\| SHA-256(ciphertext)` | Sender's content signing key |
 | `bello/log/v1` | `SHA-256(header_bytes)` | Signer's log signing key (or the recovery key) |
-| `bello/conn/v1` | `SHA-256(server origin) || space id || challenge (32) || TLS exporter value (32)` | Content signing key or recovery key |
-| `bello/pairing/v1` | Pairing transcript hash (32) | Each new per-space key (proof of possession) |
-| `bello/invite/v1` | Invitation transcript hash (32) | Each invitee per-space key (proof of possession) |
+| `bello/conn/v1` | `SHA-256(server origin) \|\| space id \|\| challenge (32) \|\| TLS exporter value (32)` | Content signing key or recovery key |
+| `bello/pairing/v1` | Pairing transcript hash (32) `\|\|` space id (16), 48 bytes | Each new per-space signing key (proof of possession) |
+| `bello/invite/v1` | `SHA-256(M1) \|\| SHA-256(DeviceRecord)` (64): the hash of M1 and of the invitee's new keys | Each invitee per-space signing key (proof of possession) |
+
+KEM keys can't sign. They are bound by the authenticated pairing channel, or for invitations by being among the signed keys.
 
 ### HKDF label registry
 
-All derivations use HKDF-SHA256. `info` is always `label || 0x00 || fields`. An empty salt means HKDF's default (32 zero bytes). No label is reused for two purposes.
+All derivations use HKDF-SHA256. `info` is always `label || 0x00 || fields`, so a label with no fields gives `label || 0x00`. An empty salt means HKDF's default (32 zero bytes). No label is reused for two purposes.
 
 | Label | IKM | Salt | Info fields after the label | Output | Used for |
 | --- | --- | --- | --- | --- | --- |
@@ -113,13 +115,13 @@ HPKE `info`, `psk_id` and exporter labels are in the same namespace:
 
 | Label | Where | Inputs |
 | --- | --- | --- |
-| `bello/wrap/v1` | HPKE base mode `info` for an epoch-key wrap | `label || 0x00 || space id || log seq (u64) || prev hash (32) || epoch (u64) || epoch_key_id (32) || recipient key id (16)`; `aad` empty; plaintext is the 32-byte epoch key |
-| `bello/pairing/v1` | HPKE PSK mode `info` | `label || 0x00 || rendezvous id (16)` |
-| `bello/pairing/psk/v1` | HPKE `psk_id` | Label only |
-| `bello/pairing/s2d/v1` | HPKE exporter, 32 bytes | Channel key, scanning device to displaying device |
-| `bello/pairing/reply/v1` | HPKE exporter, 32 bytes | Channel key, displaying device to scanning device |
+| `bello/wrap/v1` | HPKE base mode `info` for an epoch-key wrap | `label \|\| 0x00 \|\| space id \|\| log seq (u64) \|\| prev hash (32) \|\| epoch (u64) \|\| epoch_key_id (32) \|\| recipient key id (16)`; `aad` empty; plaintext is the 32-byte epoch key |
+| `bello/pairing/hpke/v1` | HPKE PSK mode `info` | `label \|\| 0x00 \|\| rendezvous id (16)` |
+| `bello/pairing/psk/v1` | HPKE `psk_id` | Label only, no separator |
+| `bello/pairing/s2d/v1` | HPKE exporter context, 32 bytes | Label only, no separator. Channel key, scanning device to displaying device |
+| `bello/pairing/reply/v1` | HPKE exporter context, 32 bytes | Label only, no separator. Channel key, displaying device to scanning device |
 
-Other labels: `bello/invite/msg/v1` (associated data for invitation messages), `bello/sas-commit/v1` (commitment to the admin's safety code nonce), `bello/invite/transcript/v1`, `bello/pairing/transcript/v1` and `bello/kit/v1` (kit checksum), defined where they are used.
+Other labels: `bello/invite/msg/v1` (associated data for invitation messages), `bello/sas-commit/v1` (commitment to the admin's safety code nonce), `bello/invite/transcript/v1`, `bello/pairing/transcript/v1`, `bello/pairing/space/v1` (per-space hash of a pairing transcript, stored in the log), `bello/envelope-hash/v1` (envelope hash for publish ordering), `bello/kit/v1` (kit checksum), and `bello/kit-words/v1` and `bello/kit-space/v1` (checksums of the kit's printed words and space lines). The wire format defines each exactly.
 
 ## Identities and keys
 
@@ -239,7 +241,7 @@ LogHeader = {
   5: bstr .size 16,     ; signer key id (log signing key or recovery key)
   6: uint,              ; body epoch
   7: bstr .size 32,     ; body epoch_key_id (commitment of the body epoch key)
-  8: bool,              ; starts a new epoch (body epoch = previous epoch + 1)
+  8: bool,              ; starts a new epoch (body epoch = previous epoch + 1); true with epoch 0 at genesis
   9: bstr .size 24,     ; body nonce
   10: bstr .size 32,    ; SHA-256 of body ciphertext
   ? 11: bstr .size 32,  ; wraps hash, present if wraps_bytes is not null
@@ -276,6 +278,7 @@ The plaintext header lets the server do compare-and-swap ordering and check sign
 | Propose delayed action | The action (see [delayed actions](#delayed-actions)) | No | None |
 | Cancel delayed action | Proposal seq and hash | No | None |
 | Execute delayed action | Proposal seq and hash, the action's fields | If the action removes someone or changes the recovery key | As for that action |
+| Delete space (only as a delayed action) | None | No | None |
 
 When the signer remains in the space, removal and the new epoch are one entry, so there is never a window in which a removal is logged but no new key exists. A **self-removal** can't work that way: a leaving device that generated the next epoch key would know the key meant to lock it out. So a self-removal records only the removal and cuts, and the next entry must start a new epoch, signed by a remaining device. That is usually a rotate, though a concurrent admin removal that starts an epoch also satisfies it. Any remaining author device, of any role, appends the rotate automatically when it next syncs; if several try at once, the compare-and-swap lets one win and the others drop theirs as moot. No device seals content while a self-removal is waiting for its rotate; a device that needs to upload appends the rotate first. Until the rotate lands, the leaving device can still read new content sealed under the old epoch, in practice only content from devices that haven't yet seen the self-removal. Actions that the permission matrix marks as delayed are carried by a propose entry and, after 72 hours, an execute entry; the execute entry has the body fields, new epoch and wraps of the action it carries out.
 
@@ -293,10 +296,11 @@ Roles: **admin**; **editor**, with a **can publish** flag; **viewer**. There is 
 | Add author (any role) | Yes | No | No | No | No | No | No |
 | Change another author's role or publish flag | Yes (delayed if demoting an admin) | No | No | No | No | No | No |
 | Remove another author | Yes (delayed if the target is an admin) | No | No | No | No | No | No |
-| Leave (remove self; no new epoch in the same entry) | Yes, unless last admin | Yes | Yes | Yes | No | No | Yes |
-| Add or remove own device (a device removing itself is a self-removal) | Yes | Yes | Yes | Yes | No | No | No |
+| Leave (remove self, and devices it sponsored; no new epoch in the same entry) | Yes, unless last admin | Yes | Yes | Yes | No | No | Yes |
+| Add own device | Yes | Yes | Yes | Yes | No | No | No |
+| Remove a device that this device sponsored (a device removing itself is a self-removal) | Yes | Yes | Yes | Yes | No | No | No |
 | Add a device for another author | Yes, through the invitation protocol | No | No | No | No | No | No |
-| Remove another author's device | Yes | No | No | No | No | No | No |
+| Remove any other device, including the author's own devices sponsored by someone else | Yes | No | No | No | No | No | No |
 | Add device-only member (through pairing) or remove one | Yes | No | No | No | No | No | No |
 | Rotate | Yes | Only after a self-removal or an epoch started by an invalid entry | Same | Same | No | No | No |
 | Change space settings (including publish rules) | Yes | No | No | No | No | No | No |
@@ -306,6 +310,8 @@ Roles: **admin**; **editor**, with a **can publish** flag; **viewer**. There is 
 | Propose a delayed action | Yes | No | No | No | No | No | No |
 | Cancel a delayed action | Yes, if not the proposer | No | No | No | No | No | No |
 | Execute a delayed action | Yes | No | No | No | No | No | Own activation only |
+
+Non-admins remove devices only by sponsorship, matching the server's rule: a device that paired another device sponsored it and can remove it, but a teacher's first device, which an admin's device added through the invitation, can only be removed by an admin. If that device is lost, or the teacher leaves from another device, the app asks an admin to remove it. Giving the server author groups instead would show it which keys belong to one person.
 
 Envelope kinds map to permissions: kind 1 (change) and kind 2 (snapshot) need "write draft changes"; kind 3 (publish) needs "publish".
 
@@ -326,7 +332,7 @@ Clients treat any entry that breaks one of these as invalid, with the consequenc
 
 ### Verifying the log and joining
 
-Every way into a space carries a **trust anchor** from a channel the server does not control: the pairing message, the invitation transcript (confirmed by the safety code) or the recovery kit. An anchor holds the space id, the genesis hash and, except for the kit, a recent head (sequence number and entry hash) plus the key ids of the device that issued it.
+Every way into a space carries a **trust anchor** from a channel the server does not control: the pairing message, the invitation transcript (confirmed by the safety code) or the recovery kit. An anchor holds the space id, the genesis hash, the origin of the server that hosts the space and, except for the kit, a recent head (sequence number and entry hash) plus the key ids of the device that issued it.
 
 A joining device:
 
@@ -344,7 +350,7 @@ Every device remembers the latest head it has verified. It rejects a served log 
 
 The server can't see roles, so it can order entries that clients reject. A hostile server can also insert entries of its own. The dividing line is what an honest server would do.
 
-Each client keeps a **server view** of the access list, rebuilt by applying the access operations in every header in the chain, including entries that had no effect on membership. An entry is a **forgery** if an honest server would have refused it, judged against that server view and the [server rules](#access-list): an undecodable header; a sequence number or previous hash that breaks the chain; a signer key id not in the server view; a signature that fails `verify_strict` against the server view's key; a body or wraps that don't match the hashes in header fields 10 and 11; a body epoch that isn't the current epoch (or the next one, for an entry starting an epoch); access operations the signer's flag doesn't allow; or an entry after a self-removal that doesn't start a new epoch or is signed by the same key. The 72-hour timing of delayed actions uses the server's clock, which clients can't check, so it is not part of the forgery test; clients alert on it instead (see [delayed actions](#delayed-actions)).
+Each client keeps a **server view** of the access list, rebuilt by applying the access operations in every header in the chain, including entries that had no effect on membership. An entry is a **forgery** if an honest server would have refused it, judged against that server view and the [server rules](#access-list): an undecodable header; a sequence number or previous hash that breaks the chain; a signer key id not in the server view; a signature that fails `verify_strict` against the server view's key; a body or wraps that don't match the hashes in header fields 10 and 11; a body epoch that isn't the current epoch (or the next one, for an entry starting an epoch), or a body `epoch_key_id` in an entry that doesn't start an epoch that differs from the one in the entry that started the current epoch; access operations the signer's flag doesn't allow; or an entry after a self-removal that doesn't start a new epoch or is signed by the same key. The 72-hour timing of delayed actions uses the server's clock, which clients can't check, so it is not part of the forgery test; clients alert on it instead (see [delayed actions](#delayed-actions)).
 
 Every other failing entry is one an honest server would accept but clients reject, and it is a **no-op**:
 
@@ -474,17 +480,19 @@ Each space uses its own connection; clients don't share sessions, cookies or TLS
 
 ### Access list
 
-For each space the server stores an **access list** of entries: key id, content signing public key, log signing public key (author devices only), a flag (admin, member, device or recovery), the key id that sponsored it, and when it was added. The flag is the only role information the server has; admitting the admin flag reveals which keys belong to admins.
+For each space the server stores an **access list** of entries: device id (the key id of the content signing key; the server also indexes the log signing key id, and the recovery key's one key id serves both), content signing public key, log signing public key (author devices only), a flag (admin, member, device or recovery), the key id that sponsored it, and when it was added. The flag is the only role information the server has; admitting the admin flag reveals which keys belong to admins.
 
 Access list changes happen only as **access operations inside a log entry's signed header**: `add`, `remove`, `set-flag`, `propose`, `cancel` and `execute`. The server verifies the header signature against the signer's log signing key on the access list, then applies the entry and its operations atomically, or neither. It enforces these rules:
 
 | Signer's flag | May |
 | --- | --- |
-| Admin | Add keys with any flag except recovery; add a recovery key when none exists; remove member, device and admin keys; set a key to admin. Setting an admin key to member, replacing or removing the recovery key only as `execute` of a `propose` at least 72 hours old (server clock) that has not been cancelled. |
-| Member | Add member keys, which it sponsors; remove keys it sponsored, and itself. |
-| Recovery | One `add` of a member key per kit use. That key may later `set-flag` itself to admin by `execute` of the matching proposal after 72 hours, if no admin cancelled it and the recovery key that added it is still on the list. |
+| Admin | Add keys with any flag except recovery; add a recovery key when none exists; remove member, device and admin keys; set a member key to admin; propose; cancel a pending proposal made by a different device; execute any pending proposal, including a recovery activation. Setting an admin key to member, replacing or removing the recovery key, and deleting the space only as `execute` of a `propose` at least 72 hours old (server clock) that has not been cancelled. |
+| Member | Add member keys, which it sponsors; remove keys it sponsored, and itself; execute the activation of its own key after a kit recovery. |
+| Recovery | Only an entry that adds one member key and proposes setting that key to admin, and only while no proposal of its own is pending. The added key may `execute` that proposal after 72 hours, if no admin cancelled it and the recovery key is still on the list. |
 | Device | Nothing. Device keys connect and download only; the server refuses their uploads. |
 | Any | Never leave the space without an admin key. After an entry that removes its own signer's key, the next entry must start a new epoch and be signed by a different key. |
+
+A proposal's operations are authorised, when executed, by the proposer's flag, and the proposer must still be on the list; a proposal lapses if its proposer or, for a recovery, the key it would promote is removed. The exact rules are in the [wire format](encryption-wire-format.md#541-server-rules). Each list holds at most 199 admin, member and device keys plus one recovery key, so every new epoch fits in one entry.
 
 The server also refuses envelope uploads from recovery keys.
 
@@ -500,7 +508,7 @@ These server rules are coarser than the permission matrix; for example, the serv
 | Upload media blob | Content address matches the SHA-256 of the bytes; per-space quota. |
 | Fetch | Log entries after a seq; envelopes for a document after a cursor; media blobs by content address. |
 | Mailbox post and fetch | Short-lived, size-limited relay slots for pairing (10 minutes) and invitations (7 days), addressed by random ids, single-use. Unauthenticated, because a joining device has no keys yet, and rate-limited per IP. |
-| Delete space | Admin key, as a delayed action; data is deleted after a further 30-day grace period. |
+| Delete space | Admin key, as a delayed action. Once executed the space is read-only and its data is deleted after a further 30-day grace period; deletion can't be undone after execution, so the 72-hour proposal window is the time to cancel. |
 
 The server stamps each accepted entry and envelope with its own receive time. These times are untrusted by clients, except that the honest server uses them to enforce the 72-hour delays.
 
@@ -528,7 +536,7 @@ sequenceDiagram
     participant R as Server mailbox
     participant S as Scanning device
     D->>R: post ephemeral X-Wing public key under rendezvous id
-    D-->>S: QR: rendezvous id, pairing secret, hash of public key
+    D-->>S: QR: rendezvous id, pairing secret, hash of public key, mailbox server
     S->>R: fetch public key, check hash
     S->>D: HPKE PSK mode (psk = pairing secret): first message
     Note over S,D: both derive channel keys from the HPKE exporter
@@ -536,12 +544,12 @@ sequenceDiagram
     D-->>S: new per-space public keys, signed (if D is the new device)
 ```
 
-1. The displaying device generates an ephemeral X-Wing key pair, a 32-byte pairing secret and a 16-byte rendezvous id. It posts the public key to the server mailbox under the rendezvous id and shows a QR code containing the rendezvous id, the secret and the SHA-256 of the public key. The QR code stays small because the 1216-byte public key travels through the mailbox and is checked against the hash.
+1. The displaying device generates an ephemeral X-Wing key pair, a 32-byte pairing secret and a 16-byte rendezvous id. It posts the public key to the server mailbox under the rendezvous id and shows a QR code containing the rendezvous id, the secret, the SHA-256 of the public key and the mailbox server's origin (a new device uses its default server). The QR code stays small because the 1216-byte public key travels through the mailbox and is checked against the hash.
 2. The scanning device fetches the public key, checks its hash, and opens an HPKE PSK-mode channel to it with the pairing secret as PSK. On the trusted device, the author confirms with local user verification first.
 3. PSK mode authenticates both sides: apart from the displaying device itself, only the scanner knows the secret, and only the displaying device holds the private key needed to derive the exporter keys. Messages after the first use AEAD keys from the HPKE exporter (`bello/pairing/s2d/v1` and `bello/pairing/reply/v1`) with counter nonces.
-4. The trusted device sends, for each space the new device should join, a trust anchor (space id, genesis hash, current head), its own key ids, and either the author id and role or, for a device-only member, its label. When the trusted device showed the QR code, the code is a bearer credential: anyone who scans it first gets the channel. So the trusted device shows it only briefly, and once the channel is up it shows the joining device's name and type and asks its user to confirm before sending anything.
-5. The new device generates per-space keys and returns their public halves, each signed in the `bello/pairing/v1` context over the pairing transcript hash (`SHA-256("bello/pairing/transcript/v1" || 0x00 || rendezvous id || public key hash || HPKE encapsulation || SHA-256 of the first message)`).
-6. The trusted device appends an "add device" entry (or, for a device-only member, an "add device-only member" entry) per space, with the transcript hash and a wrap of the current epoch key, and tells the new device the resulting heads.
+4. The trusted device sends, for each space the new device should join, a trust anchor (space id, genesis hash, current head, server origin), its own key ids, and either the author id and role or, for a device-only member, its label. When the trusted device showed the QR code, the code is a bearer credential: anyone who scans it first gets the channel. So the trusted device shows it only briefly, and once the channel is up it shows the joining device's name and type and asks its user to confirm before sending anything.
+5. The new device generates per-space keys and returns their public halves, each signing key signing in the `bello/pairing/v1` context over the pairing transcript hash and the space id (`SHA-256("bello/pairing/transcript/v1" || 0x00 || rendezvous id || public key hash || HPKE encapsulation || SHA-256 of the first message)`).
+6. The trusted device appends an "add device" entry (or, for a device-only member, an "add device-only member" entry) per space, with a per-space hash of the transcript (so the logs of different spaces don't share a value) and a wrap of the current epoch key, and tells the new device the resulting heads.
 7. The new device joins as described in [verifying the log and joining](#verifying-the-log-and-joining), starting from the anchor.
 
 **Pairing by code**, when neither device can scan (for example a laptop and a wall panel): the displaying device shows a mailbox number and a six-digit code. The server allocates mailbox numbers, frees them after use, and lengthens them beyond three digits under load, like magic-wormhole nameplates. Both devices run a PAKE over the mailbox with the code as the password. A PAKE limits an attacker to one online guess per run (a one-in-a-million chance), and a failed run ends that mailbox, so both users see the failure. The PAKE session key, passed through HKDF (`bello/pairing/pake/v1`), becomes the HPKE PSK, and the protocol continues from step 2. A server that substitutes the public key can't complete the HPKE key schedule without the PSK.
@@ -550,7 +558,7 @@ sequenceDiagram
 
 A parent inviting a teacher. The invitation protects against three channels differently:
 
-- **The server** never sees the invitation secret, because it lives in the URL fragment, which browsers don't send to web servers. Without the secret the server can neither read the messages nor forge either side.
+- **The server** never sees the invitation secret, because it lives in the URL fragment, which browsers don't send to web servers. Any web page at the invite host runs no script that reads the fragment. Without the secret the server can neither read the messages nor forge either side.
 - **Someone who intercepts the link** (in email, SMS or a messaging app) has the secret and could try to pose as the teacher or the admin. The **safety code**, compared over a live channel, stops them. Commit-then-reveal means they get one random guess per attempt, not a million tries offline.
 - **The live channel** (in person, a phone or video call) is where the two people confirm the safety code. In person, scanning a QR code does this automatically.
 
@@ -570,8 +578,8 @@ sequenceDiagram
 ```
 
 1. The admin device creates a random 32-byte secret `k`, a role, a publish flag, an optional end date and an expiry (7 days by default). From `k` it derives the mailbox id and two AEAD keys (see the [label registry](#hkdf-label-registry)). Every invitation message is encrypted with XChaCha20-Poly1305 under the key for its direction, with a random 24-byte nonce and associated data `"bello/invite/msg/v1" || 0x00 || mailbox id || message number (u8)`, so messages can't be swapped or replayed in another position. It shares the link `https://<invite host>/i#1.<base64url(k)>`.
-2. The admin device also generates a random 32-byte nonce and posts M1, encrypted under the admin-to-teacher key: the trust anchor (space id, genesis hash, current head), the admin device's key ids and public keys, the invitation terms and the commitment `SHA-256("bello/sas-commit/v1" || 0x00 || nonce)`.
-3. The teacher's device fetches and decrypts M1, generates its per-space keys and posts M2, encrypted under the teacher-to-admin key: the public keys, the teacher's chosen display name, and a `bello/invite/v1` signature by each new key over the hash of M1 and the keys. Because M2 is encrypted and authenticated under a key only holders of `k` can derive, it carries the MAC the design needs.
+2. The admin device also generates a random 32-byte nonce and posts M1, encrypted under the admin-to-teacher key: the trust anchor (space id, genesis hash, current head, server origin), the admin device's key ids and public keys, the invitation terms and the commitment `SHA-256("bello/sas-commit/v1" || 0x00 || nonce)`.
+3. The teacher's device fetches and decrypts M1, generates its per-space keys and posts M2, encrypted under the teacher-to-admin key: the public keys, the teacher's chosen display name, and a `bello/invite/v1` signature by each new signing key over the hash of M1 and the keys. Because M2 is encrypted and authenticated under a key only holders of `k` can derive, it carries the MAC the design needs.
 4. Only once M2 is received does the admin device reveal the nonce in M3. The teacher's keys were fixed before the nonce was known, and the admin's nonce was fixed (by the commitment) before the teacher's keys were known, so neither side nor an impostor can steer the code.
 5. Both devices compute the transcript hash `SHA-256("bello/invite/transcript/v1" || 0x00 || SHA-256(M1) || SHA-256(M2) || nonce)` and show the six-digit safety code derived from it (`bello/sas/v1`). The transcript covers the space id, the genesis hash, both sides' signing and KEM keys, the role, the publish flag and the end date.
 6. Both people confirm that the codes match, each on their own device. The teacher's device doesn't trust the anchor in M1, joins nothing and uploads no content until its user confirms; otherwise someone who intercepted the link could pose as the admin and lead the teacher into a fake space. The admin device appends "add author" with the transcript hash and wraps the current epoch key to the teacher's device. The teacher's device joins from the anchor in M1, which the matching code has authenticated.
@@ -582,9 +590,9 @@ The same protocol, with "add device for an existing author" terms, lets an admin
 
 ### Removing a device or author
 
-An admin, or an author removing one of their other devices, appends one entry that removes the target, records cuts, starts a new epoch, carries the previous epoch key, and wraps the new key to every remaining device and the recovery key. An author who leaves, or a device that removes itself, appends a self-removal instead, and a remaining device follows it with a rotate (see [entry types](#entry-types)). Its access operations remove the target's keys from the server's list. From then on, devices that have synced the entry seal new content under the new epoch. At Bello's group sizes, re-wrapping to every device costs milliseconds.
+An admin, or an author removing a device that one of their devices sponsored, appends one entry that removes the target, records cuts, starts a new epoch, carries the previous epoch key, and wraps the new key to every remaining device and the recovery key. An author who leaves, or a device that removes itself, appends a self-removal instead, and a remaining device follows it with a rotate (see [entry types](#entry-types)). Its access operations remove the target's keys from the server's list. From then on, devices that have synced the entry seal new content under the new epoch. At Bello's group sizes, re-wrapping to every device costs milliseconds.
 
-A lost device is removed the same way from any other admin device, or from another of the author's own devices, in one flow that explains in plain words that keys are being changed. Device removals are never delayed, because responding to a lost device quickly matters most.
+A lost device is removed the same way from any other admin device, or from the author's device that sponsored it, in one flow that explains in plain words that keys are being changed. A non-admin's first device, which an admin's device added, is removed by an admin. Device removals are never delayed, because responding to a lost device quickly matters most.
 
 ### Delayed actions
 
@@ -630,7 +638,7 @@ A **recovery kit** holds a 256-bit **recovery seed** and can cover several space
 Kit contents (version 1):
 
 - format version, suite and creation date;
-- the sync server URL;
+- the sync server's origin (for example `https://sync.example.org`);
 - the recovery seed;
 - for each covered space: space id and genesis hash (the trust anchor);
 - a checksum: the first 4 bytes of `SHA-256("bello/kit/v1" || 0x00 || encoded kit)`.
@@ -644,8 +652,8 @@ In each space, the recovery key is a special member: it is on the server's acces
 1. A new device scans or types the kit, connects to each space with the recovery key, and verifies the log from the kit's genesis hash. The kit has no recent head, so the device checks that the chain is intact and that the log contains its own recovery key as a member. A hostile server could serve an older prefix of the log; the recovered device then catches up as soon as it sees a newer head, for example from another member's envelopes, and nothing it reads is forged.
 2. It unwraps the current epoch key with the recovery KEM key, and can **read everything immediately**. This can't be prevented: anyone holding the kit and the ciphertext can read.
 3. It appends a "recovery add device" entry, signed by the recovery key, that adds a new author record with the role **pending admin** and one device. The family names this author later. This entry also counts as the proposal for the pending admin's activation.
-4. Every admin device shows that the kit was used. For 72 hours any admin can cancel, which removes the pending author and the device, starts a new epoch, and proposes replacing the kit.
-5. After 72 hours without a cancel, the recovered device executes its activation and becomes an admin. In the same step it proposes replacing the kit (a new seed for every covered space in which it is an admin), and the app walks the family through printing the new kit. A used kit must be assumed copied.
+4. Every admin device shows that the kit was used. For 72 hours any admin can cancel, which removes the pending author and the device and starts a new epoch. The app then guides the admin to print a new kit and propose replacing the old one, in a separate entry once the new kit is printed.
+5. After 72 hours without a cancel, the recovered device executes its activation and becomes an admin. The app then walks the family through printing a new kit (a new seed for every covered space in which the device is an admin), and the device proposes replacing the old kit in a separate entry once the new kit is printed. A used kit must be assumed copied.
 
 The waiting period gates writes and admin rights, never reading. A thief with the kit can read silently as long as they can get the ciphertext. The honest server notifies admins when the recovery key connects and can refuse downloads while a recovery is pending, but that protection is server-enforced only. The app tells families to store the kit like a passport.
 
@@ -696,7 +704,8 @@ Known leaks and mitigations:
 | A current non-admin author | Act within their role | Bypass role checks, because every client enforces them |
 | Someone who intercepts an invitation link | Try to pose as the teacher or the admin | Succeed if the people compare the safety code: one-in-a-million chance per attempt, and the invitation is single-use |
 | A network attacker | Observe encrypted traffic and its metadata | Read or modify anything (TLS plus end-to-end encryption) |
-| A recovery kit thief | Read everything silently, given the ciphertext. Start a recovery | Gain admin rights without a visible 72-hour window in which any admin can cancel |
+| A recovery kit thief | Read everything silently, given the ciphertext. Start a recovery, and start another after each cancel until the kit is replaced; each attempt is visible and forces a new epoch, which is acceptable | Gain admin rights without a visible 72-hour window in which any admin can cancel |
+| The operator of the web page at the invite host | Serve a page to people who open an invitation link without the app | Read the invitation secret, because the page runs no script that reads the URL fragment |
 | A stolen, locked device | Before the first unlock after boot: attempt offline attacks on storage. After an earlier unlock: whatever an OS exploit gives | Decrypt local data before first unlock without the OS releasing the wrapping key; sign membership changes without user verification |
 
 **Freshness.** Publish ordering stops replays of older publishes. Device sequence numbers expose withheld envelopes as gaps and equivocation as duplicates. Nothing stops a server from withholding everything new, which is a denial of service.
