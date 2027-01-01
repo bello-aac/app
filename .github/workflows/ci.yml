@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -19,7 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
+        run: |
+          rustup toolchain install
+          rustup show
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -27,13 +33,16 @@ jobs:
 
   swift-bindings:
     name: Swift bindings
-    # Pinned: the macos-latest label is migrating images and its queue was unreliable.
+    # Pinned to avoid the macos-latest to macOS 26 migration queue. Move to macos-26
+    # once it is stable, before macos-15 is retired.
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
+        run: |
+          rustup toolchain install
+          rustup show
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/test-swift-bindings.sh
 
@@ -49,7 +58,13 @@ jobs:
           java-version: "17"
       - name: Check the Gradle wrapper is genuine
         uses: gradle/actions/wrapper-validation@v6
+      - name: Cache Gradle and its dependencies
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
       - name: Install toolchain from rust-toolchain.toml
-        run: rustup show
+        run: |
+          rustup toolchain install
+          rustup show
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/test-kotlin-bindings.sh
