@@ -9,7 +9,7 @@ summary: The CRDT choice, the documents in each space, every entity and field, d
 
 ## Goal
 
-This document defines what the Rust core stores for each communicator and how it changes: boards, calendar, media, voice and settings; drafts and publishes; conflicts and history; sharing; several profiles on one device. It is detailed enough to build the core without guessing, and it adopts every constraint the [encryption design](encryption.md) places on it. The byte-level structures shared with the envelope and log layers live in the [encryption wire format](encryption-wire-format.md); the changes this design needs there are listed in [required wire-format changes](#required-wire-format-changes).
+This document defines what the Rust core stores for each communicator and how it changes: boards, calendar, media, voice and settings; drafts and publishes; conflicts and history; sharing; several profiles on one device. It is detailed enough to build the core without guessing, and it adopts every constraint the [encryption design](encryption.md) places on it. The byte-level structures shared with the envelope and log layers live in the [encryption wire format](encryption-wire-format.md); this pull request also makes the wire-format changes this design needs (see [wire-format changes made in this PR](#wire-format-changes-made-in-this-pr)).
 
 Examples use invented people: Sam (a communicator), Alex (a parent and admin), Ms Rivera (a teacher), Dr Lee (a speech-language pathologist), and the siblings Robin and Casey.
 
@@ -505,7 +505,7 @@ Each device writes to a document under peer ids derived from its own key:
 
 ```
 peer = u64 from the first 8 bytes, big-endian, of
-       SHA-256("bello/crdt-peer/v1" || 0x00 || space id || document id || sender device id || u32(session))
+       SHA-256("bello/crdt-peer/v1" || 0x00 || space id || document id || sender device id || u64(session))
 ```
 
 `session` is a counter the device keeps for each document. The device reuses its current session while its local store shows a clean shutdown and moves to the next value, persisted before the first commit, after an unclean shutdown or whenever the local store can't prove continuity. Loro warns that two concurrent writers must never share a peer id; one local store per device, commits persisted before export, and a new session after any doubt guarantee that. Sessions stay few (typically one per document per device for years), which keeps version vectors small; chunk D2 measures peer count in its benchmark. If a derived value is one Loro reserves (docs.rs documents none; chunk D2 confirms), the device skips to the next session.
@@ -639,7 +639,7 @@ Each type's published state is the entity tables above, encoded as [described](#
 
 The communicator's device needs nothing from the draft or the media library to render a publish.
 
-**Counters and ordering.** Publish counters and ordering are per document id: a publishing device sets the counter to one more than the highest counter it has seen among publishes of the same document naming the same log position (encryption design; see [required wire-format changes](#required-wire-format-changes)).
+**Counters and ordering.** Publish counters and ordering are per document id: a publishing device sets the counter to one more than the highest counter it has seen among publishes of the same document naming the same log position (encryption design; [wire format section 6.3](encryption-wire-format.md#63-envelope-hash-and-publish-ordering)).
 
 ### Publishing
 
@@ -970,17 +970,19 @@ flowchart TD
     E11[Encryption 11: local storage] --> D12
 ```
 
-## Required wire-format changes
+## Wire-format changes made in this PR
 
-These go in a small follow-up pull request to `docs/design/encryption-wire-format.md` once it is merged. Until then, this section is normative for the data model.
+This pull request also edits the [encryption wire format](encryption-wire-format.md) and, for consistency, [encryption.md](encryption.md):
 
-1. **SpaceSettings (section 5.7).** Replace the placeholder with the structure in [the document directory](#the-document-directory): `SpaceSettings = {1: 1 / 2, 2: {+ uint => document-id}, 3: PublishRules}` and `PublishRules = {1: bool}`. Field 12 stays required in genesis (type 1) and "change space settings" (type 9) bodies.
-2. **Settings validity (section 5.8).** Add the three validity rules: a genesis directory with exactly type codes 1 to 5, distinct document ids and live add off; a type 9 entry keeps the space kind and every existing directory entry, adding only new type codes with unused ids; new type codes or publish rules need a new suite or structure version. A breach makes the entry invalid by a member (a no-op), not a forgery.
-3. **Publish counters (section 6.3 and opening).** State that the publish counter and publish ordering are per document id: the counter is one more than the highest counter the device has seen among publishes of the same document naming the same log position.
-4. **MediaRef (section 7).** Keep `MediaRef` as defined; note that the data model embeds it in `MediaRecord` (field 2) and in the media library's `MediaItem` (`ref`), and that no other structure duplicates its fields.
-5. **Hash labels (section 4.4).** Add `bello/crdt-peer/v1` (peer id derivation), `bello/render/v1` (render keys), `bello/link-id/v1` (library link Ids) and `bello/state/v1` (document state hash), with the formulas in this document.
-6. **Envelope size (section 1.6).** No change: the 4 MiB limit stays. Replace "the data model design may revise it before chunk 4" with a pointer to [envelope sizes](#envelope-sizes), which keeps the option to revise it if chunk D2's measurements require.
-7. **Envelope plaintext (section 6.2).** Name the plaintext structures: `ChangePayload` (kind 1), `SnapshotPayload` (kind 2) and `PublishPayload` (kind 3), defined in this document and, from chunk D1, in `data-model-wire-format.md`.
+1. **SpaceSettings** (wire format section 5.7) is now the structure in [the document directory](#the-document-directory), with `PublishRules`.
+2. **Space settings validity** (section 5.8): the genesis directory holds exactly types 1 to 5 with distinct ids and live add off; a "change space settings" entry keeps the space kind and every directory entry; new type codes or publish rules need a new suite or structure version. A breach makes the entry invalid by a member, not a forgery.
+3. **Publish counters and ordering** (section 6.3, and encryption.md's publishing section) are per document id.
+4. **MediaRef** (section 7) is embedded in `MediaRecord` field 2 and in `MediaItem.ref`.
+5. **Hash labels** (section 4.4): `bello/crdt-peer/v1`, `bello/render/v1`, `bello/link-id/v1` and `bello/state/v1`.
+6. **Envelope size** (sections 1.6 and 15): the 4 MiB limit stays and points to [envelope sizes](#envelope-sizes).
+7. **Envelope plaintext** (section 6.2) names `ChangePayload`, `SnapshotPayload` and `PublishPayload`.
+
+encryption.md also now records that the data model chooses Loro, keeps the signed change envelopes, defines link as a library space and defines calendar live add as the one publish-rule exception.
 
 ## Decisions on open questions
 
@@ -1004,7 +1006,7 @@ Defaults adopted after review round 1.
 ## References
 
 - [Encryption and key management](encryption.md), accepted.
-- [Encryption wire format](encryption-wire-format.md), in review.
+- [Encryption wire format](encryption-wire-format.md).
 - Loro: [crates.io](https://crates.io/crates/loro), [documentation for 1.21.4](https://docs.rs/loro/1.21.4/loro/).
 - Automerge: [crates.io](https://crates.io/crates/automerge), [documentation for 0.13.0](https://docs.rs/automerge/0.13.0/automerge/), [releases](https://github.com/automerge/automerge/releases).
 - [Open Board Format specification](https://www.openboardformat.org/docs) and [examples](https://www.openboardformat.org/examples).
