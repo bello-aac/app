@@ -304,7 +304,7 @@ Roles: **admin**; **editor**, with a **can publish** flag; **viewer**. There is 
 | Replace or remove recovery key | Yes (delayed) | No | No | No | No | No | No |
 | Recovery add device | No | No | No | No | No | Yes | No |
 | Propose a delayed action | Yes | No | No | No | No | No | No |
-| Cancel a delayed action | Yes, if not the proposer (kit recoveries: see [delayed actions](#delayed-actions)) | No | No | No | No | No | No |
+| Cancel a delayed action | Yes, if not the proposer | No | No | No | No | No | No |
 | Execute a delayed action | Yes | No | No | No | No | No | Own activation only |
 
 Envelope kinds map to permissions: kind 1 (change) and kind 2 (snapshot) need "write draft changes"; kind 3 (publish) needs "publish".
@@ -342,13 +342,19 @@ Every device remembers the latest head it has verified. It rejects a served log 
 
 ### Forged and invalid entries
 
-The server can't see roles, so it can order entries that clients reject. A hostile server can also insert entries of its own. Clients sort every entry that fails verification into exactly one of three cases:
+The server can't see roles, so it can order entries that clients reject. A hostile server can also insert entries of its own. The dividing line is what an honest server would do.
+
+Each client keeps a **server view** of the access list, rebuilt by applying the access operations in every header in the chain, including entries that had no effect on membership. An entry is a **forgery** if an honest server would have refused it, judged against that server view and the [server rules](#access-list): an undecodable header; a sequence number or previous hash that breaks the chain; a signer key id not in the server view; a signature that fails `verify_strict` against the server view's key; a body or wraps that don't match the hashes in header fields 10 and 11; a body epoch that isn't the current epoch (or the next one, for an entry starting an epoch); access operations the signer's flag doesn't allow; or an entry after a self-removal that doesn't start a new epoch or is signed by the same key. The 72-hour timing of delayed actions uses the server's clock, which clients can't check, so it is not part of the forgery test; clients alert on it instead (see [delayed actions](#delayed-actions)).
+
+Every other failing entry is one an honest server would accept but clients reject, and it is a **no-op**:
 
 | Case | What it is | What clients do |
 | --- | --- | --- |
-| **Forgery** | Undecodable header; unknown signer key id; signature that fails `verify_strict`; body or wraps that don't match the hashes in the signed header | An honest server never orders such an entry, so it proves server tampering. Clients reject the served log at that point, raise a forgery alert and never chain past it. Nobody is removed. |
-| **Non-member signer** | A valid signature from a key that is not a member at that position, for example a removed key colluding with a hostile server | Membership no-op. Clients raise an alert, because an honest server would have refused the key. Nobody is removed. |
-| **Invalid by a member** | A valid signature from a current member, with an entry that breaks the permission matrix or an invariant: a viewer's "add author", an entry after a self-removal that doesn't start an epoch, a header whose access operations don't match its body, or a body that matches its hash but doesn't decrypt or decode | Membership no-op, and the only case that triggers automatic repair. |
+| **Forgery** | An entry an honest server would have refused, as above | It proves server tampering. Clients reject the served log at that point, raise a forgery alert and never chain past it. Nobody is removed. |
+| **Non-member signer** | A valid signature from a key in the server view that is not a member in the valid log, for example a key added only by an earlier no-op entry's access operations | Membership no-op and an alert. Nobody is removed; repairing the earlier entry removes the stray key from the server's list. |
+| **Invalid by a member** | A valid signature from a current member, with an entry that breaks the permission matrix or an invariant: a viewer's "add author", a header whose access operations don't match its body, or a body that matches its hash but doesn't decrypt or decode | Membership no-op, and the only case that triggers automatic repair. |
+
+Because every forgery condition is one the honest server checks, no member can freeze the log by uploading something the server accepts and clients refuse to chain past.
 
 Rules for no-op entries (the second and third cases):
 
@@ -476,7 +482,7 @@ Access list changes happen only as **access operations inside a log entry's sign
 | --- | --- |
 | Admin | Add keys with any flag except recovery; add a recovery key when none exists; remove member, device and admin keys; set a key to admin. Setting an admin key to member, replacing or removing the recovery key only as `execute` of a `propose` at least 72 hours old (server clock) that has not been cancelled. |
 | Member | Add member keys, which it sponsors; remove keys it sponsored, and itself. |
-| Recovery | One `add` of a member key per kit use. That key may later `set-flag` itself to admin by `execute` of the matching proposal after 72 hours, if no admin cancelled it. |
+| Recovery | One `add` of a member key per kit use. That key may later `set-flag` itself to admin by `execute` of the matching proposal after 72 hours, if no admin cancelled it and the recovery key that added it is still on the list. |
 | Device | Nothing. Device keys connect and download only; the server refuses their uploads. |
 | Any | Never leave the space without an admin key. After an entry that removes its own signer's key, the next entry must start a new epoch and be signed by a different key. |
 
@@ -489,7 +495,7 @@ These server rules are coarser than the permission matrix; for example, the serv
 | Request | Server checks |
 | --- | --- |
 | Create space | Genesis entry with an access list of one admin key; rate limits (below). |
-| Append log entry | Compare-and-swap on seq and previous hash; signature; body epoch is the current epoch, or the current epoch plus one when the entry starts a new epoch; access operation rules; size limit (256 KiB). Returns the new head, or a conflict with the current head. |
+| Append log entry | Compare-and-swap on seq and previous hash; signature; SHA-256 of the body equals header field 10 and the wraps hash equals field 11; body epoch is the current epoch, or the current epoch plus one when the entry starts a new epoch; access operation rules; size limit (256 KiB). Returns the new head, or a conflict with the current head. |
 | Upload envelope | Space and sender key match the connection; the sender is not a device-only key or a recovery key; epoch equals the current epoch (an honest server refuses stale epochs); device seq is higher than any accepted from that device; log seq is at most the head; size limit. |
 | Upload media blob | Content address matches the SHA-256 of the bytes; per-space quota. |
 | Fetch | Log entries after a seq; envelopes for a document after a cursor; media blobs by content address. |
@@ -585,7 +591,7 @@ A lost device is removed the same way from any other admin device, or from anoth
 Two protections make taking over a space from a stolen admin phone harder and visible:
 
 - **Local user verification.** Every log entry is signed with the admin-class log signing key, which the operating system releases only after Face ID, a fingerprint or the passcode.
-- **72-hour delay** for removing or demoting another admin, and for replacing or removing the recovery key. The admin proposes the action; every admin device shows it prominently with a countdown; any admin other than the proposer can cancel it; after 72 hours any admin device can execute it. The execute entry is re-validated at its own position, so a proposal lapses if its proposer has been removed. The one exception is a pending admin's activation, which doesn't lapse when the recovery key that proposed it is replaced.
+- **72-hour delay** for removing or demoting another admin, and for replacing or removing the recovery key. The admin proposes the action; every admin device shows it prominently with a countdown; any admin other than the proposer can cancel it; after 72 hours any admin device can execute it. The execute entry is re-validated at its own position, so a proposal lapses if its proposer has been removed. For a kit recovery the proposer is the recovery key, so executing a kit replacement while a recovery is pending ends that recovery, visibly, just as a cancel would.
 
 Bello has no trusted clock. The honest server enforces the 72 hours with its own receive times. Each admin client also records when it first saw a proposal and alerts if an execute appears sooner than 72 hours by its own clock. A hostile server colluding with a thief can shorten the delay for devices that never saw the proposal.
 
@@ -595,7 +601,7 @@ These protections stop a casual takeover, not a determined thief who holds an un
 - **Visible alerts** on every admin device, and on the recovered device, for every removal, proposal, cancel and kit use, naming the device that signed it.
 - **Starting again.** Any member device, including the communicator's own device, can create a new space from its local copy: it copies what it holds into a new space (as in [sharing across spaces](#sharing-across-spaces), with media re-encrypted), becomes its first admin, and re-invites people. When a device-only member, such as the communicator's own device, does this, the first admin is a new author record for the person using the device, with admin-class keys generated on that device. Every other device must be re-paired into the new space. The thief keeps what was in the old space but nothing new. This flow is part of version 1 (chunk 10).
 
-One validity rule narrows the strip-then-block lockout. **While an admin author has left another admin author with no devices (by removing every one of that author's devices), that admin can't (a) cancel a kit recovery, (b) remove a pending admin author or any of its devices, or (c) execute a kit replacement while a kit recovery is pending.** Each is judged at the entry's own position, a pure function of log state, so every device judges it the same way. A pending admin also stays pending, and can still activate, if the recovery key that added it is replaced in the meantime. Together these stop the admin who stripped a co-admin from blocking that co-admin's kit recovery by cancelling it, by removing the recovered device, or by swapping the kit underneath it. They don't stop a thief who leaves the co-admin one device and removes it later, nor a recovery by someone else with the kit. Their narrow cost: an admin who removed a co-admin's only, lost device can't do (a) to (c) until the co-admin has a device again; any other admin still can. Two admins deliberately fighting each other is a conflict between people that cryptography can't settle.
+No validity rule in the log can reliably stop such a thief. The server can't see authors, so it applies the thief's access operations even where clients would treat the entry as having no effect, and a recovered device that has been taken off the server's list can't connect, leaving the thief as the only admin able to repair. The protections that hold are the three above: local user verification before any membership change, alerts on every admin device naming the signing device, and starting a new space from any member device's local copy. Two admins deliberately fighting each other is a conflict between people that cryptography can't settle.
 
 ### End dates
 
@@ -704,7 +710,7 @@ Out of scope: a fully compromised operating system on an authorised device, coer
 - Test vectors for every structure, label and protocol message, checked in and run in CI: envelopes, log entries, wraps, commitments, pairing and invitation transcripts, safety codes, the kit. Plus RFC 9180 HPKE vectors and the X-Wing draft -11 vectors.
 - Property tests for the membership log: any valid sequence of entries gives the same membership and epoch keys on every device; entries that break the permission matrix or an invariant are rejected.
 - **Deterministic acceptance:** when the same content envelopes and log entries arrive interleaved in different orders, with holds, cuts arriving late and quarantines, every device ends with the same set of accepted changes.
-- The **multi-device harness** (N authors, M communicators, O devices over an in-memory transport) with an **adversarial server** mode that forges keys and wraps, substitutes keys in pairing and invitations, replays old publishes, reorders, withholds removal entries, forks logs and equivocates, inserts entries naming an honest member's key id with a bad signature (which must be rejected as forgery without removing anyone), and accepts entries from removed keys; plus members who append invalid entries that the server accepts. Every attack must be rejected or detected, or match a stated limitation in the threat model. The harness starts with the membership log chunk and grows with each chunk.
+- The **multi-device harness** (N authors, M communicators, O devices over an in-memory transport) with an **adversarial server** mode that forges keys and wraps, substitutes keys in pairing and invitations, replays old publishes, reorders, withholds removal entries, forks logs and equivocates, inserts entries naming an honest member's key id with a bad signature (which must be rejected as forgery without removing anyone), and accepts entries from removed keys; plus members who append invalid entries that the server accepts, including both attempts to freeze the log: a signed header with a body or wraps that don't match it, and a no-op entry that adds a key to the server's list which then signs the next entry. Every attack must be rejected or detected, or match a stated limitation in the threat model. The harness starts with the membership log chunk and grows with each chunk.
 - Fuzzing of every decoder (envelopes, log entries, wraps, pairing and invitation messages, kits).
 - An external cryptography audit, including XChaCha20-Poly1305 and the protocol itself, before any family relies on the hosted service.
 
