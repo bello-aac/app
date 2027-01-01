@@ -38,5 +38,5 @@ The project runs like a software factory. No confirmation is needed for any step
 2. Break the spec into reasonable chunks, each small enough for one pull request.
 3. Implement chunks on branches, in parallel with sub-agents where chunks are independent.
 4. Sign off every commit (`git commit -s`) and open a pull request.
-5. Delegate the review to an Opus sub-agent at high effort. Fix its findings and ask it to re-review, round after round, until it approves. This applies to design docs as well as code.
+5. Delegate the review to a separate Opus sub-agent at high effort (never the agent that wrote the change). Fix its findings, or reply with reasoning where you disagree, and send them back to the same reviewer to re-review, round after round, until it approves. This applies to design docs as well as code. If the reviewer hasn't approved after its third review, or a finding needs a product decision, stop and raise it with the project lead.
 6. When the reviewer approves and CI is green, squash-merge to `main` and delete the branch.
