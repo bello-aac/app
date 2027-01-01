@@ -10,11 +10,13 @@
 //! big-endian counter followed by a flag byte, `0x01` for the final segment
 //! and `0x00` otherwise. There is no associated data.
 //!
-//! Every segment but the last holds exactly 64 KiB of plaintext. The last may
-//! be shorter, and is empty only when the whole plaintext is empty. So
-//! reordering, dropping, duplicating or truncating segments is detected.
+//! Every segment but the last holds exactly 64 KiB of plaintext. The last
+//! holds 1 to 64 KiB. So reordering, dropping, duplicating or truncating
+//! segments is detected.
 //!
-//! Callers pad media with [`crate::padding`] before encrypting.
+//! Callers pad media with [`crate::padding`] before encrypting, so the
+//! plaintext is at least 256 bytes (wire format section 7). Empty plaintext
+//! is refused, and a blob's length is `len + 16 * ceil(len / 65536)`.
 
 use std::io::{self, Read, Write};
 
@@ -49,10 +51,11 @@ secret_type!(
     storable
 );
 
-/// The ciphertext length for a plaintext of `len` bytes, or `None` on
-/// overflow.
+/// The ciphertext length for a plaintext of `len` bytes,
+/// `len + 16 * ceil(len / 65536)`, or `None` on overflow. (Empty plaintext
+/// can't be sealed.)
 pub fn sealed_len(len: u64) -> Option<u64> {
-    let segments = len.div_ceil(SEGMENT_LEN as u64).max(1);
+    let segments = len.div_ceil(SEGMENT_LEN as u64);
     len.checked_add(segments.checked_mul(TAG_LEN as u64)?)
 }
 
@@ -67,16 +70,16 @@ fn cipher(key: &MediaKey) -> ChaCha20Poly1305 {
     ChaCha20Poly1305::new(key.secret_bytes().into())
 }
 
-/// Seals a media file held in memory.
+/// Seals a media file held in memory. Fails with [`Error::InvalidInput`] if
+/// `plaintext` is empty.
 pub fn seal(key: &MediaKey, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+    if plaintext.is_empty() {
+        return Err(Error::InvalidInput);
+    }
     let total = sealed_len(plaintext.len() as u64).ok_or(Error::InvalidInput)?;
     let mut out = Vec::with_capacity(usize::try_from(total).map_err(|_| Error::InvalidInput)?);
     let mut encryptor = Encryptor::new(key);
     let mut segments = plaintext.chunks(SEGMENT_LEN).peekable();
-    if segments.peek().is_none() {
-        out.extend(encryptor.finish(&[])?);
-        return Ok(out);
-    }
     while let Some(segment) = segments.next() {
         if segments.peek().is_some() {
             out.extend(encryptor.seal_segment(segment)?);
@@ -90,7 +93,7 @@ pub fn seal(key: &MediaKey, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// Opens a media file held in memory.
 pub fn open(key: &MediaKey, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if ciphertext.len() < TAG_LEN {
+    if ciphertext.len() <= TAG_LEN {
         return Err(Error::Decryption);
     }
     let mut out = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
@@ -141,10 +144,9 @@ impl Encryptor {
         Ok(sealed)
     }
 
-    /// Seals the last segment, which holds at most [`SEGMENT_LEN`] bytes and
-    /// is empty only if it is also the first.
+    /// Seals the last segment, which holds 1 to [`SEGMENT_LEN`] bytes.
     pub fn finish(self, segment: &[u8]) -> Result<Vec<u8>, Error> {
-        if segment.len() > SEGMENT_LEN || (segment.is_empty() && self.counter > 0) {
+        if segment.is_empty() || segment.len() > SEGMENT_LEN {
             return Err(Error::InvalidInput);
         }
         self.seal(segment, true)
@@ -207,10 +209,7 @@ impl Decryptor {
 
     /// Opens the last segment.
     pub fn finish(self, segment: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        if segment.len() > SEALED_SEGMENT_LEN
-            || segment.len() < TAG_LEN
-            || (segment.len() == TAG_LEN && self.counter > 0)
-        {
+        if segment.len() > SEALED_SEGMENT_LEN || segment.len() <= TAG_LEN {
             return Err(Error::Decryption);
         }
         self.open(segment, true)
@@ -248,7 +247,8 @@ fn to_io(e: Error) -> io::Error {
 }
 
 /// Reads plaintext from `reader` until it ends and writes the sealed stream
-/// to `writer`. Returns the number of ciphertext bytes written.
+/// to `writer`. Returns the number of ciphertext bytes written. Fails if the
+/// reader is empty.
 pub fn seal_stream(
     key: &MediaKey,
     reader: &mut impl Read,

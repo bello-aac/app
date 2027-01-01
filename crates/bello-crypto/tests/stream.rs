@@ -15,8 +15,7 @@ fn data(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
-const BOUNDARY_LENGTHS: [usize; 9] = [
-    0,
+const BOUNDARY_LENGTHS: [usize; 8] = [
     1,
     SEGMENT_LEN - 1,
     SEGMENT_LEN,
@@ -48,7 +47,7 @@ fn round_trip_at_segment_boundaries() {
 
 #[test]
 fn sealed_lengths() {
-    assert_eq!(sealed_len(0), Some(16));
+    assert_eq!(sealed_len(0), Some(0));
     assert_eq!(sealed_len(1), Some(17));
     assert_eq!(
         sealed_len(SEGMENT_LEN as u64),
@@ -156,10 +155,10 @@ fn reordering_duplication_and_extension_are_detected() {
     let dropped_middle = [s0, s2].concat();
     assert_eq!(stream::open(&key, &dropped_middle), Err(Error::Decryption));
 
-    // Appending an empty final segment from another file of the same key.
-    let empty = stream::seal(&key, &[]).unwrap();
+    // Appending a final segment from another file under the same key.
+    let other = stream::seal(&key, b"x").unwrap();
     assert_eq!(
-        stream::open(&key, &[ct.as_slice(), &empty].concat()),
+        stream::open(&key, &[ct.as_slice(), &other].concat()),
         Err(Error::Decryption)
     );
 }
@@ -236,10 +235,29 @@ fn media_key_storage_round_trip() {
     assert_eq!(format!("{key:?}"), "MediaKey(redacted)");
 }
 
+/// Media is padded to at least 256 bytes before sealing, so empty input is
+/// refused on both sides, including a lone 16-byte tag.
+#[test]
+fn empty_input_is_refused() {
+    let key = MediaKey::generate().unwrap();
+    assert_eq!(stream::seal(&key, &[]), Err(Error::InvalidInput));
+    assert_eq!(Encryptor::new(&key).finish(&[]), Err(Error::InvalidInput));
+    let mut out = Vec::new();
+    assert!(stream::seal_stream(&key, &mut &[][..], &mut out).is_err());
+
+    // A lone 16-byte tag is rejected before decryption is attempted.
+    assert_eq!(stream::open(&key, &[0u8; TAG_LEN]), Err(Error::Decryption));
+    assert_eq!(
+        Decryptor::new(&key).finish(&[0u8; TAG_LEN]),
+        Err(Error::Decryption)
+    );
+    assert_eq!(stream::open(&key, &[]), Err(Error::Decryption));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
     #[test]
-    fn round_trip_any(len in 0usize..(3 * SEGMENT_LEN + 100), seed in any::<u8>()) {
+    fn round_trip_any(len in 1usize..(3 * SEGMENT_LEN + 100), seed in any::<u8>()) {
         let key = MediaKey::generate().unwrap();
         let pt: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
         let ct = stream::seal(&key, &pt).unwrap();

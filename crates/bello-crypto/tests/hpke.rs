@@ -2,21 +2,25 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! HPKE with X-Wing through the public API: round trips, tampering and
-//! separation between modes, infos, PSKs and keys.
+//! HPKE with X-Wing through the public API: epoch-key wraps (base mode) and
+//! pairing (PSK mode), round trips, tampering and separation.
 
 use bello_crypto::hpke::{
-    self, ENCAPSULATION_LEN, Encapsulation, ExportLabel, HpkeInfo, HpkeMode, HpkePsk,
-    KemPrivateKey, KemPublicKey, PUBLIC_KEY_LEN,
+    self, ENCAPSULATION_LEN, Encapsulation, HpkePsk, KemPrivateKey, KemPublicKey, PUBLIC_KEY_LEN,
+    PairingInfo, WRAPPED_KEY_LEN, WrapInfo,
 };
 use bello_crypto::kdf::{self, EpochKey, RecoverySeed};
 use bello_crypto::{Error, SpaceId};
 
-fn wrap_info(seq: u64) -> HpkeInfo {
+fn wrap_info(seq: u64) -> WrapInfo {
     let space = SpaceId([0xa0; 16]);
     let epoch_key = EpochKey::from_secret_bytes(&[0x01; 32]);
     let commitment = kdf::epoch_key_id(&epoch_key, &space, 3);
-    HpkeInfo::epoch_key_wrap(&space, seq, &[0x11; 32], 3, &commitment, &[0x22; 16])
+    WrapInfo::new(&space, seq, &[0x11; 32], 3, &commitment, &[0x22; 16])
+}
+
+fn pairing_info() -> PairingInfo {
+    PairingInfo::new(&[0x33; 16])
 }
 
 #[test]
@@ -24,50 +28,47 @@ fn sizes_match_the_design() {
     let (sk, pk) = hpke::generate_key_pair().unwrap();
     assert_eq!(sk.to_secret_bytes().len(), 32);
     assert_eq!(pk.as_bytes().len(), 1216);
-    let (enc, ct) = hpke::seal(&pk, &wrap_info(1), HpkeMode::Base, b"", &[7u8; 32]).unwrap();
+    let (enc, wrapped) =
+        hpke::wrap_epoch_key(&pk, &wrap_info(1), &EpochKey::generate().unwrap()).unwrap();
     assert_eq!(enc.as_bytes().len(), 1120);
-    // A wrap's ciphertext: the 32-byte epoch key plus a 16-byte tag.
-    assert_eq!(ct.len(), 48);
+    assert_eq!(wrapped.len(), 48);
+    assert_eq!(wrap_info(1).as_bytes().len(), 126);
+    assert_eq!(pairing_info().as_bytes().len(), 38);
 }
 
 #[test]
-fn base_mode_round_trip() {
+fn wrap_round_trip() {
     let (sk, pk) = hpke::generate_key_pair().unwrap();
+    let epoch_key = EpochKey::generate().unwrap();
     let info = wrap_info(5);
-    let (enc, ct) = hpke::seal(&pk, &info, HpkeMode::Base, b"", b"epoch key bytes").unwrap();
-    let pt = hpke::open(&sk, &enc, &info, HpkeMode::Base, b"", &ct).unwrap();
-    assert_eq!(pt.as_slice(), b"epoch key bytes");
+    let (enc, wrapped) = hpke::wrap_epoch_key(&pk, &info, &epoch_key).unwrap();
+    let unwrapped = hpke::unwrap_epoch_key(&sk, &enc, &info, &wrapped).unwrap();
+    assert_eq!(unwrapped.expose_secret(), epoch_key.expose_secret());
 }
 
 #[test]
-fn base_mode_rejects_wrong_info_aad_key_and_tampering() {
+fn unwrap_rejects_wrong_info_key_and_tampering() {
     let (sk, pk) = hpke::generate_key_pair().unwrap();
     let info = wrap_info(5);
-    let (enc, ct) = hpke::seal(&pk, &info, HpkeMode::Base, b"aad", b"secret").unwrap();
+    let (enc, wrapped) = hpke::wrap_epoch_key(&pk, &info, &EpochKey::generate().unwrap()).unwrap();
 
     // Another log position.
     assert_eq!(
-        hpke::open(&sk, &enc, &wrap_info(6), HpkeMode::Base, b"aad", &ct),
-        Err(Error::Decryption)
-    );
-    // Other associated data.
-    assert_eq!(
-        hpke::open(&sk, &enc, &info, HpkeMode::Base, b"other", &ct),
-        Err(Error::Decryption)
+        hpke::unwrap_epoch_key(&sk, &enc, &wrap_info(6), &wrapped).unwrap_err(),
+        Error::Decryption
     );
     // Another recipient.
     let (other_sk, _) = hpke::generate_key_pair().unwrap();
     assert_eq!(
-        hpke::open(&other_sk, &enc, &info, HpkeMode::Base, b"aad", &ct),
-        Err(Error::Decryption)
+        hpke::unwrap_epoch_key(&other_sk, &enc, &info, &wrapped).unwrap_err(),
+        Error::Decryption
     );
-
     // Any flipped ciphertext bit.
-    for i in 0..ct.len() {
-        let mut bad = ct.clone();
+    for i in 0..WRAPPED_KEY_LEN {
+        let mut bad = wrapped;
         bad[i] ^= 0x01;
         assert!(
-            hpke::open(&sk, &enc, &info, HpkeMode::Base, b"aad", &bad).is_err(),
+            hpke::unwrap_epoch_key(&sk, &enc, &info, &bad).is_err(),
             "byte {i}"
         );
     }
@@ -77,113 +78,79 @@ fn base_mode_rejects_wrong_info_aad_key_and_tampering() {
         bad[i] ^= 0x01;
         let bad = Encapsulation::from_bytes(&bad).unwrap();
         assert!(
-            hpke::open(&sk, &bad, &info, HpkeMode::Base, b"aad", &ct).is_err(),
+            hpke::unwrap_epoch_key(&sk, &bad, &info, &wrapped).is_err(),
             "enc byte {i}"
         );
     }
-    // Truncated ciphertext.
-    assert!(
-        hpke::open(
-            &sk,
-            &enc,
-            &info,
-            HpkeMode::Base,
-            b"aad",
-            &ct[..ct.len() - 1]
-        )
-        .is_err()
-    );
 }
 
 #[test]
-fn psk_mode_round_trip_and_exporter_agreement() {
+fn pairing_round_trip_and_channel_key_agreement() {
     let (sk, pk) = hpke::generate_key_pair().unwrap();
     let psk = HpkePsk::generate().unwrap();
-    let info = HpkeInfo::pairing(&[0x33; 16]);
+    let info = pairing_info();
 
-    let (enc, mut sender) = hpke::setup_sender(&pk, &info, HpkeMode::Psk(&psk)).unwrap();
-    let mut receiver = hpke::setup_receiver(&sk, &enc, &info, HpkeMode::Psk(&psk)).unwrap();
-
-    // Several messages in sequence.
-    for i in 0u8..4 {
-        let ct = sender.seal(&[i], &[i; 10]).unwrap();
-        assert_eq!(receiver.open(&[i], &ct).unwrap().as_slice(), &[i; 10]);
-    }
-
-    for label in [
-        ExportLabel::PairingScannerToDisplayer,
-        ExportLabel::PairingReply,
-    ] {
-        assert_eq!(
-            sender.export(label).unwrap(),
-            receiver.export(label).unwrap()
-        );
-    }
-    assert_ne!(
-        sender
-            .export(ExportLabel::PairingScannerToDisplayer)
-            .unwrap(),
-        sender.export(ExportLabel::PairingReply).unwrap()
-    );
+    let (enc, ct, sender_keys) =
+        hpke::pairing_seal(&pk, &info, &psk, b"hello from the scanner").unwrap();
+    let (first, receiver_keys) = hpke::pairing_open(&sk, &enc, &info, &psk, &ct).unwrap();
+    assert_eq!(first.as_slice(), b"hello from the scanner");
+    assert_eq!(sender_keys, receiver_keys);
+    assert_ne!(sender_keys.scanner_to_displayer, sender_keys.reply);
 }
 
 #[test]
-fn messages_must_be_opened_in_order() {
-    let (sk, pk) = hpke::generate_key_pair().unwrap();
-    let info = HpkeInfo::pairing(&[0x33; 16]);
-    let (enc, mut sender) = hpke::setup_sender(&pk, &info, HpkeMode::Base).unwrap();
-    let first = sender.seal(b"", b"first").unwrap();
-    let second = sender.seal(b"", b"second").unwrap();
-    let mut receiver = hpke::setup_receiver(&sk, &enc, &info, HpkeMode::Base).unwrap();
-    assert_eq!(receiver.open(b"", &second), Err(Error::Decryption));
-    // A failed open doesn't advance the sequence.
-    assert_eq!(receiver.open(b"", &first).unwrap().as_slice(), b"first");
-    assert_eq!(receiver.open(b"", &second).unwrap().as_slice(), b"second");
-}
-
-#[test]
-fn psk_mode_rejects_wrong_psk_and_mode_mismatch() {
+fn pairing_rejects_wrong_psk_info_and_tampering() {
     let (sk, pk) = hpke::generate_key_pair().unwrap();
     let psk = HpkePsk::generate().unwrap();
     let wrong = HpkePsk::generate().unwrap();
-    let info = HpkeInfo::pairing(&[0x33; 16]);
-    let (enc, ct) = hpke::seal(&pk, &info, HpkeMode::Psk(&psk), b"", b"hello").unwrap();
+    let info = pairing_info();
+    let (enc, ct, _) = hpke::pairing_seal(&pk, &info, &psk, b"hello").unwrap();
 
-    assert!(hpke::open(&sk, &enc, &info, HpkeMode::Psk(&wrong), b"", &ct).is_err());
-    assert!(hpke::open(&sk, &enc, &info, HpkeMode::Base, b"", &ct).is_err());
-    assert!(
-        hpke::open(
-            &sk,
-            &enc,
-            &HpkeInfo::pairing(&[0x34; 16]),
-            HpkeMode::Psk(&psk),
-            b"",
-            &ct
-        )
-        .is_err()
+    assert_eq!(
+        hpke::pairing_open(&sk, &enc, &info, &wrong, &ct).unwrap_err(),
+        Error::Decryption
     );
-
-    let (enc, ct) = hpke::seal(&pk, &info, HpkeMode::Base, b"", b"hello").unwrap();
-    assert!(hpke::open(&sk, &enc, &info, HpkeMode::Psk(&psk), b"", &ct).is_err());
-
-    // Exported keys differ between PSKs, so a device without the PSK derives
-    // different channel keys.
-    let (enc, sender) = hpke::setup_sender(&pk, &info, HpkeMode::Psk(&psk)).unwrap();
-    let receiver = hpke::setup_receiver(&sk, &enc, &info, HpkeMode::Psk(&wrong)).unwrap();
-    assert_ne!(
-        sender.export(ExportLabel::PairingReply).unwrap(),
-        receiver.export(ExportLabel::PairingReply).unwrap()
+    assert_eq!(
+        hpke::pairing_open(&sk, &enc, &PairingInfo::new(&[0x34; 16]), &psk, &ct).unwrap_err(),
+        Error::Decryption
     );
+    let (other_sk, _) = hpke::generate_key_pair().unwrap();
+    assert_eq!(
+        hpke::pairing_open(&other_sk, &enc, &info, &psk, &ct).unwrap_err(),
+        Error::Decryption
+    );
+    for i in 0..ct.len() {
+        let mut bad = ct.clone();
+        bad[i] ^= 0x01;
+        assert!(
+            hpke::pairing_open(&sk, &enc, &info, &psk, &bad).is_err(),
+            "byte {i}"
+        );
+    }
+}
+
+/// A wrap and a pairing message are in different modes with different
+/// `info` labels, and the typed API gives no way to open one as the other.
+/// The closest a caller can get, opening a wrap's ciphertext through the
+/// pairing API, fails.
+#[test]
+fn wraps_and_pairing_do_not_mix() {
+    let (sk, pk) = hpke::generate_key_pair().unwrap();
+    let (enc, wrapped) =
+        hpke::wrap_epoch_key(&pk, &wrap_info(1), &EpochKey::generate().unwrap()).unwrap();
+    let psk = HpkePsk::generate().unwrap();
+    assert!(hpke::pairing_open(&sk, &enc, &pairing_info(), &psk, &wrapped).is_err());
 }
 
 #[test]
-fn each_seal_uses_a_fresh_encapsulation() {
+fn each_wrap_uses_a_fresh_encapsulation() {
     let (_, pk) = hpke::generate_key_pair().unwrap();
+    let key = EpochKey::generate().unwrap();
     let info = wrap_info(1);
-    let (enc1, ct1) = hpke::seal(&pk, &info, HpkeMode::Base, b"", b"same").unwrap();
-    let (enc2, ct2) = hpke::seal(&pk, &info, HpkeMode::Base, b"", b"same").unwrap();
+    let (enc1, w1) = hpke::wrap_epoch_key(&pk, &info, &key).unwrap();
+    let (enc2, w2) = hpke::wrap_epoch_key(&pk, &info, &key).unwrap();
     assert_ne!(enc1, enc2);
-    assert_ne!(ct1, ct2);
+    assert_ne!(w1, w2);
 }
 
 #[test]
@@ -203,14 +170,29 @@ fn malformed_inputs_are_rejected() {
 }
 
 /// An encapsulation key whose ML-KEM part fails the FIPS 203 modulus check
-/// (coefficients of 0xfff are above q) is refused, as draft -11 requires.
+/// is refused when it is parsed, so it can never be registered and make
+/// later wraps fail.
 #[test]
-fn encapsulation_key_check_is_enforced() {
-    let bad = KemPublicKey::from_bytes(&[0xff; PUBLIC_KEY_LEN]).unwrap();
+fn encapsulation_key_check_runs_at_parse() {
+    // Every coefficient 0xfff, above q = 3329.
     assert_eq!(
-        hpke::seal(&bad, &wrap_info(1), HpkeMode::Base, b"", b"x").unwrap_err(),
-        Error::Hpke
+        KemPublicKey::from_bytes(&[0xff; PUBLIC_KEY_LEN]).unwrap_err(),
+        Error::InvalidKey
     );
+    // A valid key with one ML-KEM coefficient pushed out of range: the first
+    // 12-bit coefficient is bytes 0 and the low half of byte 1.
+    let (_, pk) = hpke::generate_key_pair().unwrap();
+    let mut bad = *pk.as_bytes();
+    bad[0] = 0xff;
+    bad[1] |= 0x0f;
+    assert_eq!(
+        KemPublicKey::from_bytes(&bad).unwrap_err(),
+        Error::InvalidKey
+    );
+    // The X25519 part accepts any 32 bytes.
+    let mut x25519_changed = *pk.as_bytes();
+    x25519_changed[1184..].fill(0xff);
+    assert!(KemPublicKey::from_bytes(&x25519_changed).is_ok());
 }
 
 #[test]
@@ -218,6 +200,7 @@ fn private_key_storage_round_trip() {
     let (sk, pk) = hpke::generate_key_pair().unwrap();
     let restored = KemPrivateKey::from_secret_bytes(&sk.to_secret_bytes());
     assert_eq!(restored.public_key().unwrap(), pk);
+    assert_eq!(KemPublicKey::from_bytes(pk.as_bytes()).unwrap(), pk);
 }
 
 #[test]
@@ -233,13 +216,10 @@ fn recovery_kem_key_is_per_space_and_deterministic() {
 
     let sk = kdf::recovery_kem_key(&seed, &space_a);
     let info = wrap_info(9);
-    let (enc, ct) = hpke::seal(&a1, &info, HpkeMode::Base, b"", b"epoch key").unwrap();
-    assert_eq!(
-        hpke::open(&sk, &enc, &info, HpkeMode::Base, b"", &ct)
-            .unwrap()
-            .as_slice(),
-        b"epoch key"
-    );
+    let epoch_key = EpochKey::generate().unwrap();
+    let (enc, wrapped) = hpke::wrap_epoch_key(&a1, &info, &epoch_key).unwrap();
+    let unwrapped = hpke::unwrap_epoch_key(&sk, &enc, &info, &wrapped).unwrap();
+    assert_eq!(unwrapped.expose_secret(), epoch_key.expose_secret());
 }
 
 #[test]

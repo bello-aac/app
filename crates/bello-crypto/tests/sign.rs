@@ -8,8 +8,8 @@ use bello_crypto::kdf::{self, RecoverySeed};
 use bello_crypto::sign::{Signature, SignedPayload, SigningKey, VerifyingKey};
 use bello_crypto::{Error, SpaceId};
 
-/// One payload per context. Pairing and Invitation share the same transcript
-/// hash, and Log shares Envelope's header hash, so only the context tells
+/// One payload per context. Envelope and Invitation have identical payload
+/// bytes, and Log's payload is a prefix of both, so only the context tells
 /// them apart.
 fn payloads() -> Vec<SignedPayload> {
     let h = [0x5a; 32];
@@ -25,8 +25,14 @@ fn payloads() -> Vec<SignedPayload> {
             challenge: [2; 32],
             tls_exporter: [3; 32],
         },
-        SignedPayload::Pairing { transcript_hash: h },
-        SignedPayload::Invitation { transcript_hash: h },
+        SignedPayload::Pairing {
+            transcript_hash: h,
+            space_id: SpaceId([1; 16]),
+        },
+        SignedPayload::Invitation {
+            m1_hash: h,
+            device_record_hash: [0x6b; 32],
+        },
     ]
 }
 
@@ -65,16 +71,18 @@ fn a_signature_under_one_context_fails_under_every_other() {
 fn messages_are_context_nul_payload() {
     let m = SignedPayload::Pairing {
         transcript_hash: [0xee; 32],
+        space_id: SpaceId([0x0f; 16]),
     }
     .message();
     assert_eq!(&m[..16], b"bello/pairing/v1");
     assert_eq!(m[16], 0x00);
-    assert_eq!(&m[17..], &[0xee; 32]);
+    assert_eq!(&m[17..49], &[0xee; 32]);
+    assert_eq!(&m[49..], &[0x0f; 16]);
     let lengths: Vec<usize> = payloads()
         .iter()
         .map(|p| p.message().len() - p.context().len() - 1)
         .collect();
-    assert_eq!(lengths, vec![64, 32, 112, 32, 32]);
+    assert_eq!(lengths, vec![64, 32, 112, 48, 64]);
 }
 
 #[test]
@@ -193,4 +201,24 @@ fn debug_never_prints_the_seed() {
     let key = SigningKey::from_secret_bytes(&seed);
     let s = format!("{key:?}");
     assert!(!s.contains("cdcdcdcd"), "{s}");
+}
+
+#[test]
+fn pairing_signature_is_bound_to_its_space() {
+    let key = SigningKey::generate().unwrap();
+    let transcript_hash = [0x77; 32];
+    let for_a = SignedPayload::Pairing {
+        transcript_hash,
+        space_id: SpaceId([0xa; 16]),
+    };
+    let for_b = SignedPayload::Pairing {
+        transcript_hash,
+        space_id: SpaceId([0xb; 16]),
+    };
+    let sig = key.sign(&for_a);
+    key.verifying_key().verify(&for_a, &sig).unwrap();
+    assert_eq!(
+        key.verifying_key().verify(&for_b, &sig),
+        Err(Error::InvalidSignature)
+    );
 }

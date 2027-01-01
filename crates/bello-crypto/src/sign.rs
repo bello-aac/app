@@ -9,9 +9,11 @@
 //! The only way to sign or verify is through a [`SignedPayload`], so no
 //! signature can be made without a context or replayed in another one.
 //!
-//! Verification always uses `verify_strict`, which rejects small-order keys
-//! and non-canonical encodings. [`VerifyingKey::from_bytes`] also rejects
-//! small-order ("weak") keys up front.
+//! Verification always uses `verify_strict`, which rejects non-canonical
+//! `S`, small-order `R` and small-order keys. [`VerifyingKey::from_bytes`]
+//! is stricter still: it accepts only the canonical encoding of a point in
+//! the prime-order subgroup, so each key has exactly one encoding (and one
+//! key id) and keys with a small-order component are refused.
 
 use ed25519_dalek::Signer;
 use zeroize::Zeroizing;
@@ -54,17 +56,23 @@ pub enum SignedPayload {
         /// The RFC 9266 `tls-exporter` value.
         tls_exporter: [u8; 32],
     },
-    /// `bello/pairing/v1`: the pairing transcript hash, signed by each new
-    /// per-space key as proof of possession.
+    /// `bello/pairing/v1`: `pairing transcript hash || space id` (48
+    /// bytes), signed by each new per-space signing key as proof of
+    /// possession (wire format section 8.6).
     Pairing {
         /// The pairing transcript hash.
         transcript_hash: [u8; 32],
+        /// The space the new keys are for.
+        space_id: SpaceId,
     },
-    /// `bello/invite/v1`: the invitation transcript hash, signed by each
-    /// invitee per-space key as proof of possession.
+    /// `bello/invite/v1`: `SHA-256(M1) || SHA-256(DeviceRecord)` (64 bytes),
+    /// signed by each invitee per-space signing key as proof of possession
+    /// (wire format section 9.5).
     Invitation {
-        /// The invitation transcript hash.
-        transcript_hash: [u8; 32],
+        /// SHA-256 of the plaintext encoding of M1.
+        m1_hash: [u8; 32],
+        /// SHA-256 of the exact `DeviceRecord` bytes inside M2 (M2 field 1).
+        device_record_hash: [u8; 32],
     },
 }
 
@@ -105,8 +113,20 @@ impl SignedPayload {
                 m.extend_from_slice(challenge);
                 m.extend_from_slice(tls_exporter);
             }
-            SignedPayload::Pairing { transcript_hash }
-            | SignedPayload::Invitation { transcript_hash } => m.extend_from_slice(transcript_hash),
+            SignedPayload::Pairing {
+                transcript_hash,
+                space_id,
+            } => {
+                m.extend_from_slice(transcript_hash);
+                m.extend_from_slice(&space_id.0);
+            }
+            SignedPayload::Invitation {
+                m1_hash,
+                device_record_hash,
+            } => {
+                m.extend_from_slice(m1_hash);
+                m.extend_from_slice(device_record_hash);
+            }
         }
         m
     }
@@ -163,7 +183,40 @@ impl SigningKey {
     }
 }
 
-/// An Ed25519 public key that is not of small order.
+/// Why a public key was refused. Internal, so tests can check which rule
+/// fired; callers only ever see [`Error::InvalidKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyRejection {
+    /// The encoding doesn't decompress to a curve point.
+    Decompression,
+    /// The point is wholly of small order (order 1, 2, 4 or 8).
+    SmallOrder,
+    /// The encoding is not the canonical one for its point (y >= p, or the
+    /// sign bit set for x = 0).
+    NonCanonical,
+    /// The point has a small-order component (it is not in the prime-order
+    /// subgroup).
+    Torsion,
+}
+
+fn parse_key(bytes: &[u8; PUBLIC_KEY_LEN]) -> Result<ed25519_dalek::VerifyingKey, KeyRejection> {
+    let key =
+        ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|_| KeyRejection::Decompression)?;
+    if key.is_weak() {
+        return Err(KeyRejection::SmallOrder);
+    }
+    let point = key.to_edwards();
+    if point.compress().to_bytes() != *bytes {
+        return Err(KeyRejection::NonCanonical);
+    }
+    if !point.is_torsion_free() {
+        return Err(KeyRejection::Torsion);
+    }
+    Ok(key)
+}
+
+/// An Ed25519 public key: the canonical encoding of a point in the
+/// prime-order subgroup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifyingKey(ed25519_dalek::VerifyingKey);
 
@@ -178,14 +231,11 @@ impl core::fmt::Debug for VerifyingKey {
 }
 
 impl VerifyingKey {
-    /// Parses a public key, rejecting encodings that don't decompress and
-    /// small-order keys.
+    /// Parses a public key. Rejects encodings that don't decompress,
+    /// non-canonical encodings, small-order points and points with a
+    /// small-order component.
     pub fn from_bytes(bytes: &[u8; PUBLIC_KEY_LEN]) -> Result<Self, Error> {
-        let key = ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|_| Error::InvalidKey)?;
-        if key.is_weak() {
-            return Err(Error::InvalidKey);
-        }
-        Ok(Self(key))
+        parse_key(bytes).map(Self).map_err(|_| Error::InvalidKey)
     }
 
     /// The key's 32-byte encoding.
@@ -291,12 +341,14 @@ mod tests {
             (
                 SignedPayload::Pairing {
                     transcript_hash: hex_array(&s["pairing"]["transcript_hash"]),
+                    space_id: SpaceId(hex_array(&s["pairing"]["space_id"])),
                 },
                 &s["pairing"],
             ),
             (
                 SignedPayload::Invitation {
-                    transcript_hash: hex_array(&s["invitation"]["transcript_hash"]),
+                    m1_hash: hex_array(&s["invitation"]["m1_hash"]),
+                    device_record_hash: hex_array(&s["invitation"]["device_record_hash"]),
                 },
                 &s["invitation"],
             ),
@@ -307,5 +359,121 @@ mod tests {
             // The public API signs exactly those bytes.
             assert_eq!(key.sign(&payload), key.sign_raw(&message));
         }
+    }
+
+    /// The 12 ed25519-speccheck cases ("Taming the many EdDSAs"). `ed25519-dalek`'s
+    /// `verify_strict` alone gives the results in the speccheck README (it accepts
+    /// only case 3); Bello's key parsing also refuses case 3's mixed-order key, so
+    /// every case is rejected, at the stage the key's order predicts.
+    #[test]
+    fn speccheck_cases_are_all_rejected() {
+        let file = load(include_str!("../tests/vectors/ed25519-speccheck.json"));
+        let vectors = file["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 12);
+        for v in vectors {
+            let case = v["case"].as_u64().unwrap();
+            let key_bytes: [u8; 32] = hex_array(&v["pub_key"]);
+            let message = hex(&v["message"]);
+            let signature = Signature::from_bytes(&hex_array(&v["signature"]));
+
+            let dalek_strict = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)
+                .map(|k| {
+                    k.verify_strict(
+                        &message,
+                        &ed25519_dalek::Signature::from_bytes(&signature.0),
+                    )
+                    .is_ok()
+                })
+                .unwrap_or(false);
+            assert_eq!(
+                dalek_strict,
+                v["dalek_verify_strict"].as_bool().unwrap(),
+                "case {case}"
+            );
+
+            let expected = match v["public_key_order"].as_str().unwrap() {
+                "small" | "small, non-canonical" => Some(KeyRejection::SmallOrder),
+                "mixed" => Some(KeyRejection::Torsion),
+                "full" => None,
+                other => panic!("unexpected order {other}"),
+            };
+            match (parse_key(&key_bytes), expected) {
+                (Err(reason), Some(want)) => assert_eq!(reason, want, "case {case}"),
+                (Ok(key), None) => assert_eq!(
+                    VerifyingKey(key).verify_raw(&message, &signature),
+                    Err(Error::InvalidSignature),
+                    "case {case}"
+                ),
+                (got, want) => panic!(
+                    "case {case}: parsed {:?}, expected {want:?}",
+                    got.map(|_| ())
+                ),
+            }
+        }
+    }
+
+    /// Points of order 1, 2, 4 and 8 are refused as small-order, not merely
+    /// because they fail to decompress.
+    #[test]
+    fn small_order_keys_are_refused_as_small_order() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut order_two = [0xffu8; 32];
+        order_two[0] = 0xec;
+        order_two[31] = 0x7f;
+        let order_four = [0u8; 32];
+        let order_eight = [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x05,
+        ];
+        for key in [identity, order_two, order_four, order_eight] {
+            assert_eq!(
+                parse_key(&key).map(|_| ()),
+                Err(KeyRejection::SmallOrder),
+                "{key:02x?}"
+            );
+        }
+    }
+
+    /// `y = p + k` (k = 0 to 18) is a non-canonical encoding of the point with
+    /// `y = k`. `ed25519-dalek` decompresses some of these to valid, non-weak
+    /// keys; Bello must refuse every one, so no key has two encodings.
+    #[test]
+    fn non_canonical_y_is_refused() {
+        // p = 2^255 - 19, little-endian.
+        let mut p = [0xffu8; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+        let mut dalek_accepted = 0;
+        for k in 0u8..19 {
+            for sign in [0u8, 0x80] {
+                let mut bytes = p;
+                bytes[0] += k;
+                bytes[31] |= sign;
+                if let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                    && !key.is_weak()
+                {
+                    dalek_accepted += 1;
+                    assert_eq!(
+                        parse_key(&bytes).map(|_| ()),
+                        Err(KeyRejection::NonCanonical),
+                        "y = p + {k}"
+                    );
+                }
+                assert!(VerifyingKey::from_bytes(&bytes).is_err(), "y = p + {k}");
+            }
+        }
+        assert!(dalek_accepted > 0, "the test exercises the canonical check");
+    }
+
+    /// `x = 0` with the sign bit set is also non-canonical; both such points
+    /// are small-order.
+    #[test]
+    fn negative_zero_x_is_refused() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        identity[31] = 0x80;
+        assert!(VerifyingKey::from_bytes(&identity).is_err());
     }
 }

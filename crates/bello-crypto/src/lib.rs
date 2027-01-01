@@ -9,7 +9,7 @@
 //!
 //! | Module | Primitive |
 //! | --- | --- |
-//! | [`hpke`] | HPKE (RFC 9180) with X-Wing (draft-connolly-cfrg-xwing-kem-11, KEM `0x647a`), HKDF-SHA256 and ChaCha20-Poly1305: base and PSK modes and the exporter |
+//! | [`hpke`] | HPKE (RFC 9180) with X-Wing (draft-connolly-cfrg-xwing-kem-11, KEM `0x647a`), HKDF-SHA256 and ChaCha20-Poly1305: base-mode epoch-key wraps, PSK-mode pairing and its exported channel keys |
 //! | [`aead`] | XChaCha20-Poly1305 with random 192-bit nonces |
 //! | [`stream`] | ChaCha20-Poly1305 STREAM for media, 64 KiB segments, age payload layout |
 //! | [`sign`] | Ed25519 with mandatory signature contexts, verified with `verify_strict` |
@@ -22,9 +22,9 @@
 //!   callers, and every input is encoded exactly as the design's tables say.
 //! - Nonces for XChaCha20-Poly1305 are generated inside the crate and consumed
 //!   when used, so a nonce can't be sealed under twice.
-//! - Secret keys zeroize on drop, don't implement `Debug` in a way that prints
-//!   them and aren't compared with `==`. Decrypted plaintext is returned in
-//!   [`zeroize::Zeroizing`] buffers.
+//! - Secret keys zeroize on drop, don't implement `Debug` in a way that
+//!   prints them, and are compared, if at all, only in constant time.
+//!   Decrypted plaintext is returned in [`zeroize::Zeroizing`] buffers.
 //! - Failures are reported as one opaque [`Error`] per kind, never with
 //!   details that could act as an oracle.
 
