@@ -1,0 +1,13 @@
+[package]
+name = "bello-core"
+description = "Shared core for Bello AAC: data model, publishing, sync and encryption."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

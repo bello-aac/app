@@ -1,0 +1,31 @@
+# Bello AAC app: agent guide
+
+Public repo for Bello AAC, a free, open-source AAC app. Shared Rust core with UniFFI bindings, SwiftUI apps for Apple devices, Kotlin Compose apps for Android, Chromebooks, wall panels, Windows and Linux, and a Rust sync server.
+
+## Rules that don't change
+
+- Core vocabulary buttons never move, reorder or hide on their own. Adaptive content goes in fixed zones.
+- Speaking must work offline, with no account and no server.
+- People write boards and calendars. AI only drafts, and its output is marked until a person selects it.
+- Changes reach a communicator's devices only when an author publishes them. Keep version history and undo.
+- User content is end-to-end encrypted. The sync server must never be able to read it.
+- Never use anyone's words, boards or calendar to train models.
+
+## Working in this repo
+
+- Design before code: core features start as a design doc in `docs/design/`, reviewed before implementation.
+- Test-first. Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` before committing.
+- No `unsafe` code in the core.
+- Every commit is signed off (`git commit -s`).
+- Every source file starts with the MPL-2.0 header.
+
+## Licensing
+
+- Our code is MPL-2.0. Don't copy or link GPL or AGPL code into it.
+- Don't ship or imitate PCS symbols. Don't bundle proprietary vocabulary layouts. Check the licence of every symbol set, voice and dependency.
+
+## Privacy (this repo is public)
+
+- Never commit real names, photos, boards, calendars, vocabulary files (such as `.ce` or real `.obz` exports), keys or secrets. Use invented examples in tests and docs.
+- Never commit material from the private planning repo without a privacy check.
+- Ask before pushing or publishing anything.
