@@ -7,3 +7,7 @@
 /bindings/kotlin/.gradle
 /bindings/kotlin/build
 /bindings/kotlin/.kotlin
+
+# Local agent worktrees
+/.claude/worktrees/
+/.claude/settings.local.json
