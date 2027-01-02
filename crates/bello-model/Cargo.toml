@@ -59,3 +59,8 @@ serde_json = "=1.0.158"
 name = "vocab"
 harness = false
 
+# The cost of receiving change envelopes, scratch copy against direct
+# import: `cargo bench -p bello-model --bench changes`.
+[[bench]]
+name = "changes"
+harness = false
