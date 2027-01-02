@@ -1,0 +1,270 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The Loro deep value mapping and the state hash.
+//!
+//! [`DeepValue`] mirrors the values a Loro document's deep value holds,
+//! without depending on Loro; chunk D2 converts from `loro::LoroValue` by
+//! walking the document's containers, so that a container type Bello doesn't
+//! use (text, tree, counter) arrives here as
+//! [`DeepValue::UnsupportedContainer`] rather than as the plain value Loro's
+//! own deep value would turn it into.
+//!
+//! The mapping to CBOR (data model, "Encoding published states and hashes";
+//! CDDL `DeepValue` in `docs/design/data-model-wire-format.md`):
+//!
+//! | Loro | CBOR |
+//! | --- | --- |
+//! | Map | `[1, key, value, key, value, ...]`: keys as text in ascending byte order, no duplicates |
+//! | List or movable list | `[2, item, item, ...]` |
+//! | String | text string |
+//! | Binary | byte string |
+//! | Bool | `false` or `true` |
+//! | Null | `null` |
+//! | Non-negative `I64` | unsigned integer |
+//! | Negative `I64`, `Double`, text, tree or counter container | invalid document |
+//!
+//! The leading 1 or 2 tells maps and lists apart, so different deep values
+//! never share an encoding, and each container costs one nesting level.
+//!
+//! The state hash is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`.
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
+
+use crate::cbor::{self, MAX_DEPTH, Value};
+use crate::error::{DecodeError, StateError};
+
+/// The encoding's marker for a Loro map.
+pub const MAP_MARKER: u64 = 1;
+/// The encoding's marker for a Loro list or movable list.
+pub const LIST_MARKER: u64 = 2;
+
+/// The hash label of the state hash (wire format section 4.4).
+// TODO: use bello-crypto's typed hash-label module for `bello/state/v1` once
+// it lands (branch crypto-envelopes), and drop the direct sha2 dependency.
+pub const STATE_HASH_LABEL: &str = "bello/state/v1";
+
+/// A value in a Loro document's deep value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeepValue {
+    /// Null.
+    Null,
+    /// A boolean.
+    Bool(bool),
+    /// A 64-bit signed integer. Only non-negative values are valid.
+    I64(i64),
+    /// A float. Never valid in a Bello document.
+    Double(f64),
+    /// A string.
+    String(String),
+    /// Binary data.
+    Binary(Vec<u8>),
+    /// A list or movable list.
+    List(Vec<DeepValue>),
+    /// A map, keyed by string.
+    Map(BTreeMap<String, DeepValue>),
+    /// A container of a type Bello doesn't use (text, tree, counter or a type
+    /// unknown to the core). Never valid in a Bello document.
+    UnsupportedContainer,
+}
+
+impl DeepValue {
+    /// Levels of maps and lists in this value, counting the outermost. A
+    /// scalar has depth 0. Equal to the depth of its CBOR encoding.
+    pub fn depth(&self) -> usize {
+        match self {
+            DeepValue::List(items) => 1 + items.iter().map(DeepValue::depth).max().unwrap_or(0),
+            DeepValue::Map(map) => 1 + map.values().map(DeepValue::depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+/// Maps a deep value to its CBOR item, or says why the document is invalid.
+pub fn to_cbor(value: &DeepValue) -> Result<Value, StateError> {
+    fn walk(value: &DeepValue, level: usize) -> Result<Value, StateError> {
+        Ok(match value {
+            DeepValue::Null => Value::Null,
+            DeepValue::Bool(b) => Value::Bool(*b),
+            DeepValue::I64(n) => {
+                Value::Uint(u64::try_from(*n).map_err(|_| StateError::NegativeInteger)?)
+            }
+            DeepValue::Double(_) => return Err(StateError::Float),
+            DeepValue::String(s) => Value::Text(s.clone()),
+            DeepValue::Binary(b) => Value::Bytes(b.clone()),
+            DeepValue::UnsupportedContainer => return Err(StateError::UnsupportedContainer),
+            DeepValue::List(items) => {
+                if level > MAX_DEPTH {
+                    return Err(StateError::TooDeep);
+                }
+                let mut out = Vec::with_capacity(items.len() + 1);
+                out.push(Value::Uint(LIST_MARKER));
+                for item in items {
+                    out.push(walk(item, level + 1)?);
+                }
+                Value::Array(out)
+            }
+            DeepValue::Map(map) => {
+                if level > MAX_DEPTH {
+                    return Err(StateError::TooDeep);
+                }
+                let mut out = Vec::with_capacity(2 * map.len() + 1);
+                out.push(Value::Uint(MAP_MARKER));
+                // BTreeMap<String, _> iterates in ascending byte order.
+                for (k, v) in map {
+                    out.push(Value::Text(k.clone()));
+                    out.push(walk(v, level + 1)?);
+                }
+                Value::Array(out)
+            }
+        })
+    }
+    walk(value, 1)
+}
+
+/// The deterministic encoding of a deep value: the state hash input after the
+/// label.
+pub fn encode(value: &DeepValue) -> Result<Vec<u8>, StateError> {
+    let item = to_cbor(value)?;
+    cbor::encode(&item).map_err(|_| StateError::TooDeep)
+}
+
+/// Decodes the encoding of a deep value strictly.
+pub fn decode(bytes: &[u8]) -> Result<DeepValue, DecodeError> {
+    from_cbor(&cbor::decode(bytes)?)
+}
+
+/// Maps a CBOR item back to a deep value, rejecting anything [`to_cbor`]
+/// can't produce.
+pub fn from_cbor(value: &Value) -> Result<DeepValue, DecodeError> {
+    Ok(match value {
+        Value::Null => DeepValue::Null,
+        Value::Bool(b) => DeepValue::Bool(*b),
+        Value::Uint(n) => DeepValue::I64(i64::try_from(*n).map_err(|_| DecodeError::OutOfRange)?),
+        Value::Text(s) => DeepValue::String(s.clone()),
+        Value::Bytes(b) => DeepValue::Binary(b.clone()),
+        Value::Map(_) => return Err(DecodeError::WrongType),
+        Value::Array(items) => match items.split_first() {
+            None => return Err(DecodeError::WrongLength),
+            Some((Value::Uint(LIST_MARKER), rest)) => {
+                DeepValue::List(rest.iter().map(from_cbor).collect::<Result<_, _>>()?)
+            }
+            Some((Value::Uint(MAP_MARKER), rest)) => {
+                let (pairs, []) = rest.as_chunks::<2>() else {
+                    return Err(DecodeError::WrongLength);
+                };
+                let mut map: BTreeMap<String, DeepValue> = BTreeMap::new();
+                for [key, value] in pairs {
+                    let key = match key {
+                        Value::Text(s) => s,
+                        Value::Null => return Err(DecodeError::Null),
+                        _ => return Err(DecodeError::WrongType),
+                    };
+                    if let Some((last, _)) = map.last_key_value() {
+                        match key.as_str().cmp(last.as_str()) {
+                            core::cmp::Ordering::Equal => {
+                                return Err(DecodeError::DuplicateCollectionKey);
+                            }
+                            core::cmp::Ordering::Less => {
+                                return Err(DecodeError::UnsortedCollection);
+                            }
+                            core::cmp::Ordering::Greater => {}
+                        }
+                    }
+                    map.insert(key.clone(), from_cbor(value)?);
+                }
+                DeepValue::Map(map)
+            }
+            Some((Value::Uint(_), _)) => return Err(DecodeError::BadEnum),
+            Some(_) => return Err(DecodeError::WrongType),
+        },
+    })
+}
+
+/// A document's state hash.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StateHash(pub [u8; 32]);
+
+impl fmt::Debug for StateHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StateHash({self})")
+    }
+}
+
+impl fmt::Display for StateHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+/// The state hash of a document's deep value, or why the document is invalid.
+pub fn state_hash(value: &DeepValue) -> Result<StateHash, StateError> {
+    Ok(state_hash_of_encoding(&encode(value)?))
+}
+
+/// The state hash over an already encoded deep value.
+pub fn state_hash_of_encoding(encoding: &[u8]) -> StateHash {
+    let mut hasher = Sha256::new();
+    hasher.update(STATE_HASH_LABEL.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(encoding);
+    StateHash(hasher.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(entries: &[(&str, DeepValue)]) -> DeepValue {
+        DeepValue::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn maps_and_lists_never_collide() {
+        // A map {"a": 1} and a list [["a", 1]] had the same encoding under a
+        // plain pair-array mapping. With markers they differ.
+        let m = map(&[("a", DeepValue::I64(1))]);
+        let l = DeepValue::List(vec![DeepValue::List(vec![
+            DeepValue::String("a".into()),
+            DeepValue::I64(1),
+        ])]);
+        assert_ne!(encode(&m).unwrap(), encode(&l).unwrap());
+        assert_eq!(::hex::encode(encode(&m).unwrap()), "8301616101");
+        assert_eq!(::hex::encode(encode(&l).unwrap()), "82028302616101");
+    }
+
+    #[test]
+    fn invalid_documents() {
+        assert_eq!(
+            state_hash(&DeepValue::I64(-1)),
+            Err(StateError::NegativeInteger)
+        );
+        assert_eq!(state_hash(&DeepValue::Double(0.5)), Err(StateError::Float));
+        assert_eq!(
+            state_hash(&DeepValue::List(vec![DeepValue::UnsupportedContainer])),
+            Err(StateError::UnsupportedContainer)
+        );
+    }
+
+    #[test]
+    fn depth_limit() {
+        let mut v = DeepValue::Null;
+        for _ in 0..MAX_DEPTH {
+            v = DeepValue::List(vec![v]);
+        }
+        assert_eq!(v.depth(), MAX_DEPTH);
+        let bytes = encode(&v).unwrap();
+        assert_eq!(decode(&bytes), Ok(v.clone()));
+        let too_deep = DeepValue::List(vec![v]);
+        assert_eq!(encode(&too_deep), Err(StateError::TooDeep));
+    }
+}
