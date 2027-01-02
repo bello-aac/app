@@ -354,7 +354,7 @@ ProposalRef = [seq: uint, entry_hash: hash32]   ; the entry holding the proposal
 
 | Op | Fields | Constraints |
 | --- | --- | --- |
-| `add` | Content signing key (alg 1); log signing key (alg 1) or `null`; flag | Log key required for flags 1 and 2; `null` for flags 3 and 4 (the recovery key's Ed25519 key is its content key and serves as its log key). The content key and log key MUST differ, and neither key id may equal any key id currently on the list. The device id is computed from the content key; the sponsor is the signer's device; the server records its receive time. |
+| `add` | Content signing key (alg 1); log signing key (alg 1) or `null`; flag | Log key required for flags 1 and 2; `null` for flags 3 and 4 (the recovery key's Ed25519 key is its content key and serves as its log key). Each key MUST be the canonical encoding of a point in the prime-order subgroup: it decompresses, re-encodes to the same 32 bytes, and has no small-order component. So every key has exactly one encoding and one key id. The content key and log key MUST differ, and neither key id may equal any key id currently on the list. The device id is computed from the content key; the sponsor is the signer's device (for an `add` applied by `execute`, the proposer's device); the server records its receive time. |
 | `remove` | Device id | The device must be on the list after the preceding ops. |
 | `set-flag` | Device id, new flag | Flags 1 and 2 only, applied to an admin or member device. |
 | `propose` | Inner ops | At most one `propose` per entry. The proposal is identified by the containing entry's `[seq, entry hash]`; its **proposer** is the signer's device. Inner ops are checked when executed, not when proposed. |
@@ -376,7 +376,7 @@ The server applies the ops of an entry in array order, atomically with the entry
 | Member (2) | `add` with flag 2 (the signer becomes the sponsor); `remove` a device it sponsored, or itself; `execute` the recovery proposal of the type 12 entry that added the signer's own device. Nothing else: no `propose`, no `cancel`. |
 | Recovery (4) | Only an entry whose ops are exactly `[add(content, log, 2), propose([set-flag(that device id, 1)])]`, and only while no proposal whose proposer is the recovery key is pending. |
 | Device (3) | Nothing. Device keys connect and download only. |
-| Any | The list never loses its last admin key. After an entry whose ops remove its own signer's device, the next entry must start a new epoch and be signed by a different device. The list holds at most 199 keys with flags 1 to 3 and at most one with flag 4. |
+| Any | The list never loses its last admin key: at least one key with flag 1 remains after all of the entry's ops. After an entry whose ops (including inner ops applied by an `execute`) remove its own signer's device, the next entry must start a new epoch and be signed by a different device. The list holds at most 199 keys with flags 1 to 3 and at most one with flag 4. |
 
 The server only sees devices, so "a different device from the proposer" is all it checks for `cancel`. The author-level rule, that an admin cannot cancel a proposal made by any device of their own author, is checked by clients under the permission matrix.
 
@@ -996,7 +996,7 @@ The server accepts an entry only if all hold, and then applies it and its ops at
 4. `H(body)` equals field 10; field 11 is present iff `wraps_bytes` is not null, and then equals the wraps hash; wraps decode, are sorted and unique, and number at most 200.
 5. Body epoch is the current epoch with field 8 `false`, or the current epoch plus one with field 8 `true`.
 6. When field 8 is `false`, field 7 equals field 7 of the entry that started the current epoch.
-7. Every access op is allowed under section 5.4.1, including the `add` key rules (distinct content and log keys, no key id currently on the list), the list size caps, the rules for `propose`, `cancel` and `execute` (with the 72-hour delay), and never leaving the space without an admin key.
+7. Every access op is allowed under section 5.4.1, including the `add` key rules (valid prime-order keys, distinct content and log keys, no key id currently on the list), the list size caps, the rules for `propose`, `cancel` and `execute` (with the 72-hour delay), and never leaving the space without an admin key.
 8. If the previous entry's ops removed its own signer's device, this entry has field 8 `true` and a different signer.
 
 Clients apply the same checks, except the 72-hour delay, to classify forgeries (section 5.9).
@@ -1118,6 +1118,7 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Size limits** marked "new" in section 1.6, in particular the 4 MiB envelope limit, which the data model design keeps (its [envelope sizes](data-model.md#envelope-sizes) section explains how payloads stay within it and when the limit would be revisited).
 - **Recovery cancellation:** the cancel entry itself carries the removal and new epoch (type 14 with fields 3, 9, 10 and 11).
 - **Server-side document listing** (`ListDocuments`) and space-wide envelope cursors, needed by a new device and not described in the design.
+- **Server rule details fixed in chunk 7:** `add` keys must be valid prime-order Ed25519 keys (so clients' forgery test includes this check); the last-admin rule is judged after all of an entry's ops; the self-removal rule counts removals by an executed proposal's inner ops; keys added by an executed proposal are sponsored by the proposer.
 
 ## 16. Appendix: worked examples
 
