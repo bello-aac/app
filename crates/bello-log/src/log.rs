@@ -399,7 +399,9 @@ impl MembershipLog {
 
     /// Raises an alert unless the same alert was raised before through this
     /// method: the envelope layer's alerts, which every evaluation finds
-    /// again.
+    /// again. The alerts raised so far are kept in a `Vec` searched
+    /// linearly, which is fine for the handful a space sees; it can become
+    /// a set if that ever matters.
     pub fn raise_once(&mut self, alert: Alert) {
         if !self.raised.contains(&alert) {
             self.raised.push(alert.clone());
