@@ -5,6 +5,41 @@
  "description": "Encodings of the data model value types and rejected encodings. Valid cases give the value as JSON and its deterministic encoding; decoding the encoding must give the value back. In JSON values, Ids are 32 lowercase hex digits, Rect and Area are [4 integers], LocalText is an object from language tag to text, enumerated values are their names, and a null field is absent; an Id case's value is value_hex. Invalid cases give an encoding and the error a strict decoder reports for that type, in the order of section 9 of the data model wire format where a case has several faults. Error codes for the CBOR profile are those of cbor.json: truncated, trailing-bytes, non-shortest, indefinite-length, reserved, negative-integer, tag, float, simple-value, non-integer-key, duplicate-key, unsorted-keys, too-deep, invalid-utf8. Error codes for the structure: wrong-type, null, unknown-key, missing-key, wrong-length, wrong-size, empty-list, empty-structure, bad-enum, out-of-range, unsorted-collection, duplicate-collection-key, bad-text.",
  "cases": [
   {
+   "name": "calendar change from two sessions",
+   "type": "ChangePayload",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "doc_type": 2,
+     "sessions": [
+      0,
+      3
+     ],
+     "updates_hex": "aabb"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a401010202038200030442aabb"
+   }
+  },
+  {
+   "name": "media library change, large session number",
+   "type": "ChangePayload",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "doc_type": 5,
+     "sessions": [
+      4294967296
+     ],
+     "updates_hex": "6c6f726f"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a40101020503811b000000010000000004446c6f726f"
+   }
+  },
+  {
    "name": "pattern id",
    "type": "Id",
    "valid": true,
@@ -366,6 +401,123 @@
    "outputs": {
     "encoding_hex": "00"
    }
+  },
+  {
+   "name": "payload not a map",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "80"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "payload unknown key",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a5010102010381000441aa0500"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "payload missing updates",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a301010201038100"
+   },
+   "error": "missing-key"
+  },
+  {
+   "name": "payload version 2",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a4010202010381000441aa"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "payload document type 0",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a4010102000381000441aa"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "payload document type 6",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a4010102060381000441aa"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "payload no sessions",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40101020103800441aa"
+   },
+   "error": "empty-list"
+  },
+  {
+   "name": "payload sessions descending",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a401010201038202010441aa"
+   },
+   "error": "unsorted-collection"
+  },
+  {
+   "name": "payload session repeated",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a401010201038202020441aa"
+   },
+   "error": "duplicate-collection-key"
+  },
+  {
+   "name": "payload updates as text",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a401010201038100046161"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "payload null updates",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40101020103810004f6"
+   },
+   "error": "null"
+  },
+  {
+   "name": "payload with 257 sessions, over the item budget before the unknown key",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a50101020103990101000102030405060708090a0b0c0d0e0f101112131415161718181819181a181b181c181d181e181f1820182118221823182418251826182718281829182a182b182c182d182e182f1830183118321833183418351836183718381839183a183b183c183d183e183f1840184118421843184418451846184718481849184a184b184c184d184e184f1850185118521853185418551856185718581859185a185b185c185d185e185f1860186118621863186418651866186718681869186a186b186c186d186e186f1870187118721873187418751876187718781879187a187b187c187d187e187f1880188118821883188418851886188718881889188a188b188c188d188e188f1890189118921893189418951896189718981899189a189b189c189d189e189f18a018a118a218a318a418a518a618a718a818a918aa18ab18ac18ad18ae18af18b018b118b218b318b418b518b618b718b818b918ba18bb18bc18bd18be18bf18c018c118c218c318c418c518c618c718c818c918ca18cb18cc18cd18ce18cf18d018d118d218d318d418d518d618d718d818d918da18db18dc18dd18de18df18e018e118e218e318e418e518e618e718e818e918ea18eb18ec18ed18ee18ef18f018f118f218f318f418f518f618f718f818f918fa18fb18fc18fd18fe18ff1901000441aa0500"
+   },
+   "error": "too-many-items"
+  },
+  {
+   "name": "payload with 254 sessions and an unknown key, within the item budget",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a5010102010398fe000102030405060708090a0b0c0d0e0f101112131415161718181819181a181b181c181d181e181f1820182118221823182418251826182718281829182a182b182c182d182e182f1830183118321833183418351836183718381839183a183b183c183d183e183f1840184118421843184418451846184718481849184a184b184c184d184e184f1850185118521853185418551856185718581859185a185b185c185d185e185f1860186118621863186418651866186718681869186a186b186c186d186e186f1870187118721873187418751876187718781879187a187b187c187d187e187f1880188118821883188418851886188718881889188a188b188c188d188e188f1890189118921893189418951896189718981899189a189b189c189d189e189f18a018a118a218a318a418a518a618a718a818a918aa18ab18ac18ad18ae18af18b018b118b218b318b418b518b618b718b818b918ba18bb18bc18bd18be18bf18c018c118c218c318c418c518c618c718c818c918ca18cb18cc18cd18ce18cf18d018d118d218d318d418d518d618d718d818d918da18db18dc18dd18de18df18e018e118e218e318e418e518e618e718e818e918ea18eb18ec18ed18ee18ef18f018f118f218f318f418f518f618f718f818f918fa18fb18fc18fd0441aa0500"
+   },
+   "error": "unknown-key"
   },
   {
    "name": "non-minimal integer",

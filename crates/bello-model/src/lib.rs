@@ -3,7 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The Bello AAC data model: chunk D1 (types and encoding), chunk D2 (the
-//! vocabulary draft on Loro) and chunk D3 (the media library).
+//! vocabulary draft on Loro), chunk D3 (the media library) and chunk D4
+//! (change payloads, sealing and space creation; rebuilds follow in its
+//! second part).
 //!
 //! This crate implements `docs/design/data-model.md`; the byte-level rules
 //! are in `docs/design/data-model-wire-format.md`.
@@ -21,12 +23,16 @@
 //! | [`record`] | Action records, the commit message of every change |
 //! | [`vocab`] | The vocabulary draft: entities, the action API, invariants 2 to 10, layout confirmations |
 //! | [`media`] | The media library: media items, metadata stripping, renditions and thumbnails, AI approval from history, sealing behind a trait |
+//! | [`space`] | Space creation: the document directory, genesis settings, each document's initial change, routing envelopes by document id |
+//! | [`change`] | [`ChangePayload`], the plaintext of a change envelope |
+//! | [`outbox`] | Sealing a device's own commits into change envelopes, whole commits at a time |
 
 /// The wire format's deterministic CBOR profile. Re-exported because
 /// [`Encode`] and [`Decode`] work on its [`Value`](cbor::Value), and so that
 /// [`enumerated!`] can name it.
 pub use bello_cbor as cbor;
 
+pub mod change;
 pub mod codec;
 pub mod crdt;
 pub mod deep;
@@ -34,11 +40,14 @@ mod error;
 pub mod ids;
 pub mod invariants;
 pub mod media;
+pub mod outbox;
 pub mod peer;
 pub mod record;
+pub mod space;
 pub mod values;
 pub mod vocab;
 
+pub use change::ChangePayload;
 pub use codec::{Decode, Encode, Required, from_bytes, to_bytes};
 pub use deep::{DeepValue, DocumentRoots, DocumentType, StateHash, state_hash};
 pub use error::{DecodeError, EncodeError, StateError};

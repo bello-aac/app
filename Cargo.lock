@@ -336,8 +336,11 @@ version = "0.0.0"
 dependencies = [
  "bello-cbor",
  "bello-crypto",
+ "bello-envelope",
+ "bello-log",
  "crc32fast",
  "flate2",
+ "getrandom 0.4.4",
  "hex",
  "image",
  "loro",

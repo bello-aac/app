@@ -771,7 +771,7 @@ Each chunk is one pull request. The adversarial harness grows in every chunk fro
 8. **Pairing:** HPKE PSK mode over the mailbox, both QR directions, the PAKE code path, device-only members.
 9. **Invitations:** commit-then-reveal safety code, single use, expiry, re-adding a device for another admin.
 10. **Recovery and delayed actions:** kit format and printing, seed derivation and erasure, adding a space to a kit, recovery add device, pending admin, propose, cancel and execute, kit replacement, starting a new space from a local copy.
-11. **Local storage encryption:** choose SQLCipher or per-record AEAD, then implement.
+11. **Local storage encryption:** choose SQLCipher or per-record AEAD, then implement. The records it protects include the data model's queued sealing state (chunk D4): each document's sealed version vector stored atomically with the envelope plaintext and device seq, the device's own unaccepted and orphaned changes, and each replica's faults found on import (see the data model's chunk D12).
 
 Chunks 1 to 3 can start once this design is accepted. Chunks 4 onwards also depend on the data model design (checkpoint 2), which must adopt the snapshot, quarantine and publish constraints above.
 

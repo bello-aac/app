@@ -211,3 +211,108 @@ fn roots_are_created_on_access() {
     assert!(!upd.as_map().unwrap().contains_key("accessed_text"));
     assert_eq!(upd.as_map().unwrap().len(), 1);
 }
+
+/// The Lamport value of the operation `id` in `doc`.
+fn lamport_at(doc: &LoroDoc, id: ID) -> u32 {
+    let change = doc.get_change(id).unwrap();
+    change.lamport + (id.counter - change.id.counter) as u32
+}
+
+#[test]
+fn lamport_values_are_recomputed_on_import() {
+    // Chunk D4 (peer binding check 3): Loro ignores the Lamport value an
+    // update blob carries and recomputes it from the change's dependencies,
+    // whether the change applies at once or waits for a dependency first.
+    // A blob with an inflated value is made with export_pending_updates,
+    // which keeps a parked change's value as given.
+    let a = new_doc(PeerId::new(1).unwrap());
+    a.get_map("m").insert("a", 1).unwrap();
+    a.commit();
+    let first = a.export(ExportMode::all_updates()).unwrap();
+    let before = a.oplog_vv();
+    a.get_map("m").insert("b", 2).unwrap();
+    a.commit();
+    let mut json = a.export_json_updates(&before, &a.oplog_vv()).unwrap();
+    json.changes[0].lamport = 1_000_000;
+    let holder = new_doc(PeerId::new(2).unwrap());
+    holder.import_json_updates(json).unwrap();
+    let inflated = holder.export_pending_updates().unwrap().unwrap();
+
+    let direct = new_doc(PeerId::new(3).unwrap());
+    direct.import(&first).unwrap();
+    direct.import(&inflated).unwrap();
+    assert_eq!(lamport_at(&direct, ID::new(1, 1)), 1);
+
+    let parked = new_doc(PeerId::new(4).unwrap());
+    assert!(parked.import(&inflated).unwrap().pending.is_some());
+    parked.import(&first).unwrap();
+    assert_eq!(lamport_at(&parked, ID::new(1, 1)), 1);
+
+    // The batch imports, in either order.
+    for blobs in [
+        vec![first.clone(), inflated.clone()],
+        vec![inflated.clone(), first.clone()],
+    ] {
+        let batch = new_doc(PeerId::new(5).unwrap());
+        batch.import_batch(&blobs).unwrap();
+        assert_eq!(lamport_at(&batch, ID::new(1, 1)), 1);
+        let detailed = new_doc(PeerId::new(6).unwrap());
+        let d = detailed.import_batch_detailed(&blobs).unwrap();
+        assert!(d.rollback_error.is_none());
+        assert_eq!(lamport_at(&detailed, ID::new(1, 1)), 1);
+    }
+}
+
+#[test]
+fn blob_metadata_lists_spans_and_outside_dependencies() {
+    // Chunk D4 reads an envelope's spans and the changes it depends on
+    // outside itself from decode_import_blob_meta, before importing:
+    // partial_start_vv and partial_end_vv bound each peer's span, and
+    // start_frontiers lists every dependency outside those spans. A hole
+    // inside a peer's span is not listed; an import then leaves the rest
+    // pending.
+    let a = new_doc(PeerId::new(1).unwrap());
+    for i in 0..3 {
+        a.set_next_commit_message(&format!("m{i}"));
+        a.get_map("m").insert(&format!("k{i}"), i).unwrap();
+        a.commit();
+    }
+    let b = new_doc(PeerId::new(2).unwrap());
+    b.import(&a.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    b.get_map("m").insert("x", 1).unwrap();
+    b.commit();
+    let tail = a
+        .export(ExportMode::updates_in_range(vec![IdSpan::new(1, 1, 3)]))
+        .unwrap();
+    let meta = LoroDoc::decode_import_blob_meta(&tail, true).unwrap();
+    assert_eq!(meta.partial_start_vv.get(&1), Some(&1));
+    assert_eq!(meta.partial_end_vv.get(&1), Some(&3));
+    assert_eq!(
+        meta.start_frontiers.iter().collect::<Vec<_>>(),
+        vec![ID::new(1, 0)]
+    );
+    let cross = b
+        .export(ExportMode::updates_in_range(vec![IdSpan::new(2, 0, 1)]))
+        .unwrap();
+    let meta = LoroDoc::decode_import_blob_meta(&cross, true).unwrap();
+    assert_eq!(
+        meta.start_frontiers.iter().collect::<Vec<_>>(),
+        vec![ID::new(1, 2)]
+    );
+
+    let gap = a
+        .export(ExportMode::updates_in_range(vec![
+            IdSpan::new(1, 0, 1),
+            IdSpan::new(1, 2, 3),
+        ]))
+        .unwrap();
+    let meta = LoroDoc::decode_import_blob_meta(&gap, true).unwrap();
+    assert_eq!(meta.partial_start_vv.get(&1), Some(&0));
+    assert_eq!(meta.partial_end_vv.get(&1), Some(&3));
+    assert!(meta.start_frontiers.is_empty());
+    let c = new_doc(PeerId::new(3).unwrap());
+    let status = c.import(&gap).unwrap();
+    assert!(status.pending.is_some());
+    assert_eq!(c.oplog_vv().get(&1), Some(&1));
+}
