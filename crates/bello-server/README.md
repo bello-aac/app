@@ -1,0 +1,49 @@
+# bello-server
+
+The Bello AAC sync server core: chunk 7 of [the encryption design](../../docs/design/encryption.md), speaking the server protocol in section 11 of [the wire format](../../docs/design/encryption-wire-format.md). It is a relay and store for ciphertext. It orders each space's membership log, enforces the access list rules it can check from signed plaintext headers, and never has a key that opens user content.
+
+Nothing here is deployed anywhere. This change holds the storage and the rules; the message layer, the TLS WebSocket transport and the `bello-server` binary build on them in a stacked follow-up.
+
+## What it stores
+
+| Stored | Form |
+| --- | --- |
+| Membership log entries | Signed plaintext header, encrypted body and wraps as received, and the server's receive time |
+| Per-space state | Log head, current epoch number and its commitment, the access list (device ids, public signing keys, flags, sponsors, when added) and delayed-action proposals (every pending one, at most 64 from admin keys, and the 64 most recent resolved ones) |
+| Envelopes | The whole encoded envelope as received, with its document id, sender device id, device seq, space-wide cursor and receive time |
+| Media | Ciphertext blobs by content address (SHA-256 of the ciphertext), per space |
+| Mailboxes | Opaque messages in numbered slots, deleted when the mailbox is closed or expires (10 minutes for pairing, at most 7 days for invitations); nameplate numbers for pairing by code |
+| Push tokens | One per device per space, as registered. Nothing sends pushes yet |
+
+Storage sits behind the `Store` trait, with `MemoryStore` for tests and `SqliteStore` (bundled SQLite, WAL mode with `synchronous=FULL`, so an acknowledged append survives power loss) for real use. `SqliteStore` is one connection behind one mutex: every call is serialised, and the calls that take longest (hashing a large media blob when its upload completes, and the periodic purge) hold it for their whole run. That is fine for version 1; a connection pool is the upgrade path.
+
+## What it can and can't see
+
+It sees what the design lists under [what the server sees](../../docs/design/encryption.md#what-the-server-sees): random space and document ids, device public keys and their flags, which key sponsored which, when membership changes (but not who or why), envelope kinds, epochs, device sequence numbers, log positions, publish counters, sizes, times, and the IP addresses of connections.
+
+It can't see names, roles other than the admin flag, boards, calendars, recordings, photos, settings, invitation contents or pairing messages: every one of those is encrypted under keys only member devices hold. The server checks signatures and SHA-256 hashes over ciphertext, never decrypts anything, and logs only request types and outcomes, never ids, keys or message contents.
+
+## What it enforces
+
+- **Connection authentication** (wire format 11.3): a fresh 32-byte challenge per connection; the client signs the server origin, space id, challenge and TLS exporter value with a key on the space's access list. One attempt per connection.
+- **Log compare-and-swap and the access list rules** (11.5 and 5.4.1): sequence and previous hash, the signer's log key and `verify_strict`, body and wraps hashes, epoch numbering and commitment, every access operation against the signer's flag, delayed actions with the 72-hour delay on the server clock, lapsed proposals, the last-admin rule, the self-removal rule and the key caps. These are exactly the checks clients use to tell a forgery from an entry an honest server would accept, so each is covered by a test in `tests/rules.rs`.
+- **Envelopes**: the sender matches the connection and may write, the epoch and its commitment are current (stale epochs get status 2), the device seq only grows, the named log position exists on this log, the signature verifies, and sizes and quotas hold.
+- **Media**: parts in order, the content address checked on completion, quota.
+- **Mailboxes**: slots written once, lifetimes per purpose, closed ids not reusable until they expire, per-IP rate limits.
+- **Space creation**: genesis rules, per-IP rate limit, optional creation tokens.
+
+## Layout
+
+| Module | Role |
+| --- | --- |
+| `cbor` | Strict deterministic CBOR (wire format 1.2 and 1.3) |
+| `wire` | Server-visible structures: log headers, access operations, wraps, envelope headers, key ids and hashes |
+| `rules` | Genesis and append checks, as pure functions from state to state |
+| `state` | What the server tracks per space |
+| `store` | The storage trait and its two implementations |
+
+The `wire` types and the CBOR codec overlap with what the envelope and membership log chunks (4 and 5) define for clients. They are kept minimal and server-side here, and should move to one shared crate once those chunks land.
+
+## Tests
+
+`cargo test -p bello-server` runs unit tests for the codec, structures and both stores, and a test per server rule (`tests/rules.rs`).

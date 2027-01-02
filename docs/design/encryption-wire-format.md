@@ -358,10 +358,10 @@ ProposalRef = [seq: uint, entry_hash: hash32]   ; the entry holding the proposal
 
 | Op | Fields | Constraints |
 | --- | --- | --- |
-| `add` | Content signing key (alg 1); log signing key (alg 1) or `null`; flag | Log key required for flags 1 and 2; `null` for flags 3 and 4 (the recovery key's Ed25519 key is its content key and serves as its log key). The content key and log key MUST differ, and neither key id may equal any key id currently on the list. The device id is computed from the content key; the sponsor is the signer's device; the server records its receive time. |
+| `add` | Content signing key (alg 1); log signing key (alg 1) or `null`; flag | Log key required for flags 1 and 2; `null` for flags 3 and 4 (the recovery key's Ed25519 key is its content key and serves as its log key). Each key MUST be a valid Ed25519 public key: the canonical encoding (y < p, and the sign bit clear when x = 0) of a point in the prime-order subgroup (section 2.1). This is a decoding rule (section 1.3), so it applies to every `add`, including one inside a `propose`, when the header is decoded; an entry holding any other key is refused. The content key and log key MUST differ, and neither key id may equal any key id currently on the list. The device id is computed from the content key; the sponsor is the signer's device (for an `add` applied by `execute`, the proposer's device); the server records its receive time. |
 | `remove` | Device id | The device must be on the list after the preceding ops. |
-| `set-flag` | Device id, new flag | Flags 1 and 2 only, applied to an admin or member device. |
-| `propose` | Inner ops | At most one `propose` per entry. The proposal is identified by the containing entry's `[seq, entry hash]`; its **proposer** is the signer's device. Inner ops are checked when executed, not when proposed. |
+| `set-flag` | Device id, new flag | Flags 1 and 2 only. It changes the flag of an admin or member device: a `set-flag` to the flag the device already has is refused. |
+| `propose` | Inner ops | At most one `propose` per entry. The proposal is identified by the containing entry's `[seq, entry hash]`; its **proposer** is the signer's device. The inner ops' permissions and targets are checked when executed, not when proposed; their encoding, including key validity, is checked when the entry is decoded. |
 | `cancel` | Proposal ref | The proposal must be pending. |
 | `execute` | Proposal ref | The proposal must be pending and executable (section 5.4.1). The server applies the proposal's inner ops at this point. |
 | `delete-space` | None | Only inside `propose`. |
@@ -377,10 +377,10 @@ The server applies the ops of an entry in array order, atomically with the entry
 | Signer's flag | May |
 | --- | --- |
 | Admin (1) | `add` with flag 1, 2 or 3; `add` with flag 4 only when no recovery key is on the list; `remove` a device with flag 1, 2 or 3; `set-flag(d, 1)` on a member device; `propose` with any inner ops; `cancel` a pending proposal whose proposer is a different device from the signer; `execute` any pending, executable proposal, including a recovery activation. |
-| Member (2) | `add` with flag 2 (the signer becomes the sponsor); `remove` a device it sponsored, or itself; `execute` the recovery proposal of the type 12 entry that added the signer's own device. Nothing else: no `propose`, no `cancel`. |
+| Member (2) | `add` with flag 2 (the signer becomes the sponsor); `remove` itself, or a device with flag 1, 2 or 3 that it sponsored (whatever that device's flag is now, so including a sponsored device later set to admin, with the last-admin rule as the backstop; never the recovery key, which is removed only by an executed proposal); `execute` the recovery proposal of the type 12 entry that added the signer's own device. Nothing else: no `propose`, no `cancel`. |
 | Recovery (4) | Only an entry whose ops are exactly `[add(content, log, 2), propose([set-flag(that device id, 1)])]`, and only while no proposal whose proposer is the recovery key is pending. |
 | Device (3) | Nothing. Device keys connect and download only. |
-| Any | The list never loses its last admin key. After an entry whose ops remove its own signer's device, the next entry must start a new epoch and be signed by a different device. The list holds at most 199 keys with flags 1 to 3 and at most one with flag 4. |
+| Any | The list never loses its last admin key: at least one key with flag 1 remains after all of the entry's ops. After an entry whose ops (including inner ops applied by an `execute`) remove its own signer's device, the next entry must start a new epoch and be signed by a different device. The list holds at most 199 keys with flags 1 to 3 and at most one with flag 4. At most 64 proposals made by admin keys may be pending at once; a `propose` beyond that is refused. A recovery proposal doesn't count, so pending admin proposals never block a kit recovery. |
 
 The server only sees devices, so "a different device from the proposer" is all it checks for `cancel`. The author-level rule, that an admin cannot cancel a proposal made by any device of their own author, is checked by clients under the permission matrix.
 
@@ -392,7 +392,7 @@ The server only sees devices, so "a different device from the proposer" is all i
 4. The inner ops are authorised by the **proposer's** flag, not the executor's. An admin proposer may use any inner op, including those allowed only as `execute`: `set-flag(d, 2)` on an admin device, `remove` or `add` of a recovery key (replacing or removing it), and `delete-space`. A recovery proposer may use only `set-flag(d, 1)` on the device its type 12 entry added, which must still be on the list with flag 2.
 5. The inner ops' targets are judged against the list at execute time, in order, followed by the rest of the executing entry's ops. If any inner op fails, the whole entry is refused.
 
-**Lapsed proposals.** A pending proposal lapses, and can no longer be executed or cancelled, when its proposer is removed from the list or its flag changes, and, for a recovery proposal, when the device it would promote is removed. `ProposalState` shows it as lapsed (state 4).
+**Lapsed proposals.** A pending proposal lapses, and can no longer be executed or cancelled, when its proposer is removed from the list or its flag changes, and, for a recovery proposal, when the device it would promote is removed. A lapse takes effect as soon as the op that causes it is applied, including an inner op of an `execute` (the proposal being executed is not lapsed by its own inner ops), so later ops in the same entry see it, and re-adding or re-flagging the key afterwards doesn't revive the proposal. `ProposalState` shows it as lapsed (state 4).
 
 **Space deletion.** Executing `delete-space` makes the space read-only at once: the server refuses every append and upload, still serves fetches so members can copy their data out, and deletes everything 30 days later. Deletion cannot be undone after execution; the 72-hour proposal window is the time to cancel it. An undo operation would give a thief holding an admin device the same power, so none exists.
 
@@ -977,7 +977,7 @@ Genesis rules the server checks: the header's space id equals request field 2, s
 | 7 | `ListDocuments` | `{1: after cursor}` | `{1: [* [document-id, cursor]], 2: cursor}` | Documents with envelopes after the cursor, each with its latest cursor; field 2 is the space's latest cursor. |
 | 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Parts in order; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; quota. |
 | 9 | `GetMedia` | `{1: content address, 2: offset, 3: length}` | `{1: bstr, 2: total length}` | Length at most 1 MiB. |
-| 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. |
+| 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. Field 2 lists every pending proposal and at most the 64 most recent others (cancelled, executed or lapsed, by the seq of the proposing entry), in log order. |
 | 11 | `RegisterPush` | `{1: platform, ? 2: bstr}` | `{}` | Platform 1 APNs, 2 FCM, 3 other. Absent token unregisters. |
 
 ```cddl
@@ -1012,13 +1012,13 @@ Envelope cursors are assigned by the server, space-wide, strictly increasing fro
 
 The server accepts an entry only if all hold, and then applies it and its ops atomically:
 
-1. Decodes strictly (section 1.3); size at most 256 KiB; suite 1; space id matches the connection; the space is not deleted.
+1. Decodes strictly (section 1.3), including key validity (section 2.1); size at most 256 KiB; suite 1; space id matches the connection; the space is not deleted.
 2. `seq` is head seq + 1 and `prev hash` is the head's entry hash (else status 1).
 3. Header field 5 is the log signing key id of a device on the list, or the device id of the recovery key on the list; the signature verifies with `verify_strict`.
 4. `H(body)` equals field 10; field 11 is present iff `wraps_bytes` is not null, and then equals the wraps hash; wraps decode, are sorted and unique, and number at most 200.
 5. Body epoch is the current epoch with field 8 `false`, or the current epoch plus one with field 8 `true`.
 6. When field 8 is `false`, field 7 equals field 7 of the entry that started the current epoch.
-7. Every access op is allowed under section 5.4.1, including the `add` key rules (distinct content and log keys, no key id currently on the list), the list size caps, the rules for `propose`, `cancel` and `execute` (with the 72-hour delay), and never leaving the space without an admin key.
+7. Every access op is allowed under section 5.4.1, including the `add` key rules (distinct content and log keys, no key id currently on the list), the list size caps, the pending proposal cap, the rules for `propose`, `cancel` and `execute` (with the 72-hour delay and lapses applied after each op), and never leaving the space without an admin key.
 8. If the previous entry's ops removed its own signer's device, this entry has field 8 `true` and a different signer.
 
 Clients apply the same checks, except the 72-hour delay, to classify forgeries (section 5.9).
@@ -1143,8 +1143,9 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Size limits** marked "new" in section 1.6, in particular the 4 MiB envelope limit, which the data model design keeps (its [envelope sizes](data-model.md#envelope-sizes) section explains how payloads stay within it and when the limit would be revisited).
 - **Recovery cancellation:** the cancel entry itself carries the removal and new epoch (type 14 with fields 3, 9, 10 and 11).
 - **Server-side document listing** (`ListDocuments`) and space-wide envelope cursors, needed by a new device and not described in the design.
-- **Ed25519 key encoding:** only the canonical encoding of a point in the prime-order subgroup is accepted (section 2.1), stricter than `verify_strict`, so the server and every client accept the same keys and each key has one key id.
+- **Ed25519 key encoding:** only the canonical encoding of a point in the prime-order subgroup is accepted (section 2.1), stricter than `verify_strict`, so the server and every client accept the same keys and each key has one key id. It is a decoding rule, so it also covers `add` ops inside a `propose`, whose permissions and targets are checked only when executed (section 5.4).
 - **Envelope decoding and opening details** (sections 6.1 and 6.4): device seq 0 is rejected; the outer array and the header's first key are fixed across suites and the suite is read first; the header is decoded within 32 items; a reused device seq is resolved after decryption; publish ordering never rejects; the receiver confirms its epoch key against the header's commitment before decrypting.
+- **Server rule details fixed in chunk 7:** the last-admin rule is judged after all of an entry's ops; lapses take effect after each op; the self-removal rule counts removals by an executed proposal's inner ops; keys added by an executed proposal are sponsored by the proposer; members never remove the recovery key; at most 64 admin proposals pending; `set-flag` must change the flag.
 
 ## 16. Appendix: worked examples
 
