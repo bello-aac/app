@@ -1,6 +1,6 @@
 [package]
 name = "bello-log"
-description = "The membership log for Bello AAC: wire types and the server's rules, shared by the sync server and clients, and the client's verification (encryption chunk 5)."
+description = "The membership log for Bello AAC: wire types and the server's rules, shared by the sync server and clients, the client's verification, and envelope acceptance (encryption chunk 5)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -4,10 +4,11 @@
 
 //! In-memory implementations of the opening traits, for tests.
 //!
-//! They stand in for the membership log (encryption chunk 5) and the key
-//! hierarchy (chunk 6) until those land, and let the data model's tests
-//! (chunk D4) run real envelopes. They hold whatever the test tells them;
-//! none of the log's rules are applied here.
+//! They stand in for the membership log (`bello-log` implements the real
+//! `LogView` and `DeviceSeqs`) and the key hierarchy (chunk 6), so tests
+//! here and in the data model (chunk D4) can run real envelopes without a
+//! log. They hold whatever the test tells them; none of the log's rules are
+//! applied here.
 
 use std::collections::BTreeMap;
 
