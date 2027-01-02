@@ -253,3 +253,14 @@ fn snapshot_import_checks_container_kinds() {
         Err(LoadError::Unreadable(e)) if e.kind == ReadErrorKind::ContainerKind
     ));
 }
+
+#[test]
+fn state_hash_label_matches_bello_crypto() {
+    let s = Setup::new(56);
+    let roots = s.draft.document_roots().unwrap();
+    let encoding = bello_model::deep::encode(&roots.deep_value().unwrap()).unwrap();
+    assert_eq!(
+        s.draft.state_hash().unwrap().0,
+        bello_crypto::hash::state_hash(&encoding)
+    );
+}

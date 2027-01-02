@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 use crate::ids::{DeviceKeyId, DocumentId, SpaceId};
 
 /// The hash label for peer derivation (encryption wire format section 4.4).
-// TODO: use bello-crypto's typed hash-label module once it lands, as for the
-// state hash.
+/// `bello_crypto::hash::crdt_peer` computes the same value; a test checks
+/// that they agree.
 pub const CRDT_PEER_LABEL: &str = "bello/crdt-peer/v1";
 
 /// How many of the highest `u64` values are treated as reserved.
@@ -297,6 +297,22 @@ mod tests {
             derive_peer(&space, &doc, &device, 5),
             derive_peer(&space, &doc, &device, 6)
         );
+    }
+
+    #[test]
+    fn matches_bello_crypto() {
+        let (space, doc, device) = ids();
+        for session in [0, 1, 7, u64::MAX] {
+            assert_eq!(
+                derive_peer(&space, &doc, &device, session),
+                bello_crypto::hash::crdt_peer(
+                    &bello_crypto::SpaceId(space.0),
+                    &bello_crypto::DocumentId(doc.0),
+                    &bello_crypto::KeyId(device.0),
+                    session,
+                )
+            );
+        }
     }
 
     #[test]

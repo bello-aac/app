@@ -21,6 +21,9 @@ sha2 = { version = "=0.11.3", default-features = false }
 loro = "=1.21.4"
 
 [dev-dependencies]
+# Cross-checks peer derivation and the state hash label against bello-crypto's
+# typed hash helpers.
+bello-crypto = { path = "../bello-crypto" }
 hex = "=0.4.3"
 proptest = "=1.12.0"
 serde_json = "=1.0.158"

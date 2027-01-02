@@ -264,6 +264,7 @@ dependencies = [
 name = "bello-model"
 version = "0.0.0"
 dependencies = [
+ "bello-crypto",
  "hex",
  "loro",
  "proptest",
