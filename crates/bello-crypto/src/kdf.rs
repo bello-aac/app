@@ -16,6 +16,7 @@
 //! | `bello/content/v1` | epoch key | space id | document id, kind (u8), epoch (u64) | [`content_key`] |
 //! | `bello/log-body/v1` | epoch key | space id | epoch (u64) | [`log_body_key`] |
 //! | `bello/epoch-commit/v1` | epoch key | space id | epoch (u64) | [`epoch_key_id`] |
+//! | `bello/wrap-seed/v1` | epoch key | space id | log seq (u64), prev hash, epoch (u64), recipient key id | the X-Wing encapsulation seed of an epoch-key wrap, used inside [`crate::hpke::wrap_epoch_key`] |
 //! | `bello/pairing/pake/v1` | PAKE session key | empty | PAKE transcript hash | [`pairing_psk`] |
 //! | `bello/invite/id/v1` | invitation secret | empty | none | [`invitation_mailbox_id`] |
 //! | `bello/invite/a2t/v1` | invitation secret | empty | none | [`invitation_admin_to_invitee_key`] |
@@ -43,6 +44,7 @@ enum Label {
     Content,
     LogBody,
     EpochCommit,
+    WrapSeed,
     PairingPake,
     InviteId,
     InviteAdminToInvitee,
@@ -59,6 +61,7 @@ impl Label {
             Label::Content => "bello/content/v1",
             Label::LogBody => "bello/log-body/v1",
             Label::EpochCommit => "bello/epoch-commit/v1",
+            Label::WrapSeed => "bello/wrap-seed/v1",
             Label::PairingPake => "bello/pairing/pake/v1",
             Label::InviteId => "bello/invite/id/v1",
             Label::InviteAdminToInvitee => "bello/invite/a2t/v1",
@@ -79,6 +82,7 @@ pub(crate) fn registry_labels() -> Vec<&'static str> {
         Label::Content,
         Label::LogBody,
         Label::EpochCommit,
+        Label::WrapSeed,
         Label::PairingPake,
         Label::InviteId,
         Label::InviteAdminToInvitee,
@@ -237,6 +241,33 @@ pub fn epoch_key_id(epoch_key: &EpochKey, space_id: &SpaceId, epoch: u64) -> Epo
     EpochKeyId(*okm)
 }
 
+/// `bello/wrap-seed/v1`: the 64-byte X-Wing encapsulation seed (draft -11
+/// `eseed`) of the wrap of `epoch_key` to `recipient_key_id` in the entry at
+/// `log_seq` with previous hash `prev_hash`. Deriving the seed from the epoch
+/// key makes the wraps section a function of the key, the entry's position
+/// and the recipients' public keys, so every device holding the key can
+/// check every wrap (wire format section 5.3).
+pub(crate) fn wrap_seed(
+    epoch_key: &EpochKey,
+    space_id: &SpaceId,
+    log_seq: u64,
+    prev_hash: &[u8; 32],
+    epoch: u64,
+    recipient_key_id: &[u8; 16],
+) -> Zeroizing<[u8; 64]> {
+    derive(
+        Label::WrapSeed,
+        epoch_key.expose_secret(),
+        Some(space_id),
+        &[
+            &log_seq.to_be_bytes(),
+            prev_hash,
+            &epoch.to_be_bytes(),
+            recipient_key_id,
+        ],
+    )
+}
+
 /// `bello/pairing/pake/v1`: the HPKE PSK for pairing by code.
 pub fn pairing_psk(session_key: &PakeSessionKey, transcript_hash: &[u8; 32]) -> HpkePsk {
     HpkePsk::from_derived(derive(
@@ -357,6 +388,8 @@ mod tests {
         let local = LocalStorageKey::from_secret_bytes(&hex_array(&inputs["local_storage_key"]));
         let table_id = u16::try_from(inputs["table_id"].as_u64().unwrap()).unwrap();
         let record_id: [u8; 16] = hex_array(&inputs["record_id"]);
+        // The wrap seed's fields are the wrap info's.
+        let wrap = &file["hpke"]["wrap_info"];
 
         let derived: Vec<(&str, Vec<u8>)> = vec![
             (
@@ -380,6 +413,18 @@ mod tests {
             (
                 "bello/epoch-commit/v1",
                 epoch_key_id(&epoch_key, &space_id, epoch).0.to_vec(),
+            ),
+            (
+                "bello/wrap-seed/v1",
+                wrap_seed(
+                    &epoch_key,
+                    &space_id,
+                    wrap["log_seq"].as_u64().unwrap(),
+                    &hex_array(&wrap["prev_hash"]),
+                    epoch,
+                    &hex_array(&wrap["recipient_key_id"]),
+                )
+                .to_vec(),
             ),
             (
                 "bello/pairing/pake/v1",

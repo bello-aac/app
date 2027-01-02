@@ -4,7 +4,7 @@ Cryptographic primitives for Bello AAC, suite 1, as chosen in [the encryption de
 
 | Module | What it provides |
 | --- | --- |
-| `hpke` | HPKE (RFC 9180) with KEM X-Wing (draft-connolly-cfrg-xwing-kem-11, `0x647a`), KDF HKDF-SHA256 (`0x0001`) and AEAD ChaCha20-Poly1305 (`0x0003`), single-shot. Base mode only as `wrap_epoch_key` / `unwrap_epoch_key`; PSK mode only as `pairing_seal` / `pairing_open`, which also return the two exported channel keys. |
+| `hpke` | HPKE (RFC 9180) with KEM X-Wing (draft-connolly-cfrg-xwing-kem-11, `0x647a`), KDF HKDF-SHA256 (`0x0001`) and AEAD ChaCha20-Poly1305 (`0x0003`), single-shot. Base mode only as `wrap_epoch_key` / `unwrap_epoch_key`, with the encapsulation derandomized from the epoch key (`bello/wrap-seed/v1`) so `wrap_matches` lets any holder of the key check a wrap; PSK mode only as `pairing_seal` / `pairing_open`, which also return the two exported channel keys. |
 | `aead` | XChaCha20-Poly1305 with random 192-bit nonces that callers can't choose or reuse. |
 | `stream` | ChaCha20-Poly1305 STREAM for media: 64 KiB segments, 11-byte big-endian counter plus last-segment flag, the age payload layout. In-memory, segment-by-segment and `Read`/`Write` APIs. |
 | `sign` | Ed25519 signing, and verification with `verify_strict` only. Every signature is over `context || 0x00 || payload`, with the context and fixed-length payload given by a `SignedPayload` variant. Public keys must be the canonical encoding of a point in the prime-order subgroup. |

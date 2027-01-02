@@ -70,6 +70,9 @@ RECORD_ID = pattern(0x10, 16)
 KIND = 3  # publish
 EPOCH = 7
 TABLE_ID = 0x0102
+WRAP_LOG_SEQ = 42
+WRAP_PREV_HASH = bytes([0x11]) * 32
+WRAP_RECIPIENT_KEY_ID = bytes([0x22]) * 16
 
 
 def hkdf_vectors():
@@ -77,6 +80,13 @@ def hkdf_vectors():
         ("bello/content/v1", EPOCH_KEY, SPACE_ID, [DOCUMENT_ID, u8(KIND), u64(EPOCH)], 32),
         ("bello/log-body/v1", EPOCH_KEY, SPACE_ID, [u64(EPOCH)], 32),
         ("bello/epoch-commit/v1", EPOCH_KEY, SPACE_ID, [u64(EPOCH)], 32),
+        (
+            "bello/wrap-seed/v1",
+            EPOCH_KEY,
+            SPACE_ID,
+            [u64(WRAP_LOG_SEQ), WRAP_PREV_HASH, u64(EPOCH), WRAP_RECIPIENT_KEY_ID],
+            64,
+        ),
         ("bello/pairing/pake/v1", PAKE_SESSION_KEY, b"", [PAKE_TRANSCRIPT_HASH], 32),
         ("bello/invite/id/v1", INVITATION_SECRET, b"", [], 16),
         ("bello/invite/a2t/v1", INVITATION_SECRET, b"", [], 32),
@@ -109,10 +119,10 @@ def safety_code():
 
 def hpke_labels():
     epoch_key_id = hkdf(EPOCH_KEY, SPACE_ID, info("bello/epoch-commit/v1", u64(EPOCH)), 32)
-    prev_hash = bytes([0x11]) * 32
-    recipient_key_id = bytes([0x22]) * 16
+    prev_hash = WRAP_PREV_HASH
+    recipient_key_id = WRAP_RECIPIENT_KEY_ID
     rendezvous_id = bytes([0x33]) * 16
-    log_seq = 42
+    log_seq = WRAP_LOG_SEQ
     return {
         "wrap_info": {
             "space_id": SPACE_ID.hex(),

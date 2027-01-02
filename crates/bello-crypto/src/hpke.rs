@@ -16,7 +16,11 @@
 //!
 //! - **Epoch-key wraps** use base mode: [`wrap_epoch_key`] and
 //!   [`unwrap_epoch_key`] take a [`WrapInfo`] (`bello/wrap/v1`), use empty
-//!   associated data, and carry exactly one 32-byte [`EpochKey`].
+//!   associated data, and carry exactly one 32-byte [`EpochKey`]. The
+//!   encapsulation is derandomized: its seed is derived from the epoch key
+//!   (`bello/wrap-seed/v1`), so a wrap is a function of the key, the entry's
+//!   position and the recipient's public key, and [`wrap_matches`] lets any
+//!   holder of the key check a wrap addressed to someone else.
 //! - **Pairing** uses PSK mode: [`pairing_seal`] and [`pairing_open`] take a
 //!   [`PairingInfo`] (`bello/pairing/hpke/v1`) and an [`HpkePsk`], use the PSK
 //!   id `bello/pairing/psk/v1` and empty associated data, seal exactly one
@@ -53,6 +57,9 @@ pub const PRIVATE_KEY_LEN: usize = 32;
 pub const ENCAPSULATION_LEN: usize = 1120;
 /// Length of the ML-KEM-768 part at the start of an X-Wing public key.
 const ML_KEM_PUBLIC_KEY_LEN: usize = 1184;
+/// Length of the randomness of a derandomized X-Wing encapsulation (draft
+/// -11 `eseed`).
+pub const ENCAPSULATION_SEED_LEN: usize = 64;
 /// Length of a wrapped epoch key: 32 bytes of key and a 16-byte tag.
 pub const WRAPPED_KEY_LEN: usize = 48;
 /// Length of an exported channel key.
@@ -215,9 +222,17 @@ pub(crate) fn registry_labels() -> Vec<String> {
     ]
 }
 
-/// The base-mode `info` for an epoch-key wrap (`bello/wrap/v1`).
+/// The base-mode `info` for an epoch-key wrap (`bello/wrap/v1`), with the
+/// fields it was built from (the wrap seed uses them too).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WrapInfo(Vec<u8>);
+pub struct WrapInfo {
+    bytes: Vec<u8>,
+    space_id: SpaceId,
+    log_seq: u64,
+    prev_hash: [u8; 32],
+    epoch: u64,
+    recipient_key_id: [u8; 16],
+}
 
 impl WrapInfo {
     /// `label || 0x00 || space id || u64(log seq) || prev hash (32) ||
@@ -231,22 +246,41 @@ impl WrapInfo {
         epoch_key_id: &EpochKeyId,
         recipient_key_id: &[u8; 16],
     ) -> Self {
-        Self(build_info(
-            "bello/wrap/v1",
-            &[
-                &space_id.0,
-                &log_seq.to_be_bytes(),
-                prev_hash,
-                &epoch.to_be_bytes(),
-                &epoch_key_id.0,
-                recipient_key_id,
-            ],
-        ))
+        Self {
+            bytes: build_info(
+                "bello/wrap/v1",
+                &[
+                    &space_id.0,
+                    &log_seq.to_be_bytes(),
+                    prev_hash,
+                    &epoch.to_be_bytes(),
+                    &epoch_key_id.0,
+                    recipient_key_id,
+                ],
+            ),
+            space_id: *space_id,
+            log_seq,
+            prev_hash: *prev_hash,
+            epoch,
+            recipient_key_id: *recipient_key_id,
+        }
     }
 
     /// The exact `info` bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// `bello/wrap-seed/v1` for this wrap: the X-Wing encapsulation seed.
+    fn seed(&self, epoch_key: &EpochKey) -> Zeroizing<[u8; ENCAPSULATION_SEED_LEN]> {
+        crate::kdf::wrap_seed(
+            epoch_key,
+            &self.space_id,
+            self.log_seq,
+            &self.prev_hash,
+            self.epoch,
+            &self.recipient_key_id,
+        )
     }
 }
 
@@ -381,23 +415,97 @@ fn to_encapsulation(enc: &[u8]) -> Result<Encapsulation, Error> {
 
 /// Wraps an epoch key to a recipient's KEM key in base mode, with empty
 /// associated data.
+///
+/// The encapsulation is derandomized (draft -11 `EncapsulateDerand`) with the
+/// seed `bello/wrap-seed/v1` derives from the epoch key and the wrap's
+/// position and recipient, so the same inputs always give the same wrap.
+/// The seed is secret (only holders of the epoch key can compute it) and
+/// unique to each wrap; this is the encrypt-with-hash construction for a
+/// uniformly random plaintext (wire format section 5.3).
 pub fn wrap_epoch_key(
     public_key: &KemPublicKey,
     info: &WrapInfo,
     epoch_key: &EpochKey,
 ) -> Result<(Encapsulation, [u8; WRAPPED_KEY_LEN]), Error> {
-    let (enc, mut context) = setup_sender_raw(
-        XWING,
+    let seed = info.seed(epoch_key);
+    let (enc, sealed) = seal_base_derand(
         public_key.as_bytes(),
         info.as_bytes(),
-        Mode::Base,
-        None,
+        &[],
+        epoch_key.expose_secret(),
+        seed.as_slice(),
     )?;
-    let sealed = context
-        .seal(&[], epoch_key.expose_secret())
-        .map_err(|_| Error::Hpke)?;
     let wrapped: [u8; WRAPPED_KEY_LEN] = sealed.try_into().map_err(|_| Error::Hpke)?;
     Ok((to_encapsulation(&enc)?, wrapped))
+}
+
+/// Whether `(enc, wrapped)` is exactly the wrap [`wrap_epoch_key`] makes of
+/// `epoch_key` for `public_key` and `info`. Any holder of the epoch key can
+/// check a wrap addressed to someone else this way. Compared in constant
+/// time.
+pub fn wrap_matches(
+    public_key: &KemPublicKey,
+    info: &WrapInfo,
+    epoch_key: &EpochKey,
+    enc: &Encapsulation,
+    wrapped: &[u8; WRAPPED_KEY_LEN],
+) -> Result<bool, Error> {
+    let (expected_enc, expected_wrapped) = wrap_epoch_key(public_key, info, epoch_key)?;
+    let same_enc = expected_enc.as_bytes().ct_eq(enc.as_bytes());
+    let same_wrapped = expected_wrapped.ct_eq(wrapped);
+    Ok((same_enc & same_wrapped).into())
+}
+
+/// The wrap seed of `info` for `epoch_key`, for known-answer vectors only.
+#[cfg(feature = "known-answer-tests")]
+pub fn wrap_seed_for_known_answer_tests(
+    info: &WrapInfo,
+    epoch_key: &EpochKey,
+) -> [u8; ENCAPSULATION_SEED_LEN] {
+    *info.seed(epoch_key)
+}
+
+/// A wrap of `epoch_key` made with an arbitrary encapsulation seed instead
+/// of the derived one, for known-answer vectors of wraps that open but don't
+/// match their derivation.
+#[cfg(feature = "known-answer-tests")]
+pub fn wrap_with_seed_for_known_answer_tests(
+    public_key: &KemPublicKey,
+    info: &WrapInfo,
+    epoch_key: &EpochKey,
+    seed: &[u8; ENCAPSULATION_SEED_LEN],
+) -> Result<(Encapsulation, [u8; WRAPPED_KEY_LEN]), Error> {
+    let (enc, sealed) = seal_base_derand(
+        public_key.as_bytes(),
+        info.as_bytes(),
+        &[],
+        epoch_key.expose_secret(),
+        seed,
+    )?;
+    let wrapped: [u8; WRAPPED_KEY_LEN] = sealed.try_into().map_err(|_| Error::Hpke)?;
+    Ok((to_encapsulation(&enc)?, wrapped))
+}
+
+/// Single-shot base-mode seal with derandomized X-Wing encapsulation:
+/// `EncapsulateDerand(pkR, seed)`, then the RFC 9180 key schedule on the
+/// shared secret (X-Wing's shared secret is used directly, as in
+/// draft-ietf-hpke-pq), then one seal. Returns `(enc, ciphertext)`.
+fn seal_base_derand(
+    public_key: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    seed: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let (shared_secret, enc) =
+        Crypto::kem_encaps_derand(XWING, public_key, seed).map_err(|_| Error::Hpke)?;
+    let shared_secret = Zeroizing::new(shared_secret);
+    let hpke = Hpke::<Crypto>::try_new(Mode::Base, XWING, KDF, AEAD).map_err(|_| Error::Rng)?;
+    let mut context = hpke
+        .key_schedule(&shared_secret, info, &[], &[])
+        .map_err(|_| Error::Hpke)?;
+    let sealed = context.seal(aad, plaintext).map_err(|_| Error::Hpke)?;
+    Ok((enc, sealed))
 }
 
 /// Unwraps an epoch key. The caller must still check it against the
@@ -565,6 +673,84 @@ mod tests {
             sk.public_key().unwrap().as_bytes().to_vec(),
             hex(&v["pkRm"])
         );
+    }
+
+    /// The derandomized seal behind every wrap reproduces the
+    /// draft-ietf-hpke-pq X-Wing vector's `enc` and first ciphertext from its
+    /// encapsulation randomness `ikmE`, so the sender side runs the standard
+    /// key schedule, not only the receiver side.
+    #[test]
+    fn derandomized_seal_matches_the_xwing_hpke_vector() {
+        let file = load(include_str!(
+            "../tests/vectors/hpke-pq-xwing-sha256-chacha20poly1305.json"
+        ));
+        let v = &file["vectors"][0];
+        let e = &v["encryptions"][0];
+        let (enc, ct) = seal_base_derand(
+            &hex(&v["pkRm"]),
+            &hex(&v["info"]),
+            &hex(&e["aad"]),
+            &hex(&e["pt"]),
+            &hex(&v["ikmE"]),
+        )
+        .unwrap();
+        assert_eq!(enc, hex(&v["enc"]));
+        assert_eq!(ct, hex(&e["ct"]));
+    }
+
+    fn wrap_info(seq: u64, recipient: [u8; 16]) -> WrapInfo {
+        WrapInfo::new(
+            &SpaceId([7; 16]),
+            seq,
+            &[9; 32],
+            3,
+            &EpochKeyId([5; 32]),
+            &recipient,
+        )
+    }
+
+    #[test]
+    fn wraps_are_a_function_of_key_position_and_recipient() {
+        let (sk, pk) = generate_key_pair().unwrap();
+        let key = EpochKey::generate().unwrap();
+        let info = wrap_info(4, [1; 16]);
+        let (enc, ct) = wrap_epoch_key(&pk, &info, &key).unwrap();
+        let (enc2, ct2) = wrap_epoch_key(&pk, &info, &key).unwrap();
+        assert_eq!((enc.clone(), ct), (enc2, ct2));
+        assert!(wrap_matches(&pk, &info, &key, &enc, &ct).unwrap());
+        let opened = unwrap_epoch_key(&sk, &enc, &info, &ct).unwrap();
+        assert_eq!(opened.expose_secret(), key.expose_secret());
+
+        // Another position, recipient or key gives another encapsulation.
+        for other in [wrap_info(5, [1; 16]), wrap_info(4, [2; 16])] {
+            let (e, _) = wrap_epoch_key(&pk, &other, &key).unwrap();
+            assert_ne!(e, enc);
+            assert!(!wrap_matches(&pk, &other, &key, &enc, &ct).unwrap());
+        }
+        let other_key = EpochKey::generate().unwrap();
+        assert!(!wrap_matches(&pk, &info, &other_key, &enc, &ct).unwrap());
+    }
+
+    #[test]
+    fn a_changed_wrap_no_longer_matches_or_opens() {
+        let (sk, pk) = generate_key_pair().unwrap();
+        let key = EpochKey::generate().unwrap();
+        let info = wrap_info(4, [1; 16]);
+        let (enc, ct) = wrap_epoch_key(&pk, &info, &key).unwrap();
+        let mut bad_ct = ct;
+        bad_ct[0] ^= 1;
+        assert!(!wrap_matches(&pk, &info, &key, &enc, &bad_ct).unwrap());
+        assert_eq!(
+            unwrap_epoch_key(&sk, &enc, &info, &bad_ct).err(),
+            Some(Error::Decryption)
+        );
+        let mut bad_enc = *enc.as_bytes();
+        bad_enc[0] ^= 1;
+        let bad_enc = Encapsulation::from_bytes(&bad_enc).unwrap();
+        assert!(!wrap_matches(&pk, &info, &key, &bad_enc, &ct).unwrap());
+        assert!(unwrap_epoch_key(&sk, &bad_enc, &info, &ct).is_err());
+        // The right wrap under another position's info doesn't open.
+        assert!(unwrap_epoch_key(&sk, &enc, &wrap_info(5, [1; 16]), &ct).is_err());
     }
 
     #[test]

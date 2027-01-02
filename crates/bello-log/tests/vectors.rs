@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Generates `docs/design/vectors/log-entry.json` and checks the checked-in
-//! file matches, byte for byte.
+//! Generates `docs/design/vectors/log-entry.json` and `wraps.json` and
+//! checks the checked-in files match, byte for byte.
 //!
 //! To regenerate after a deliberate change:
 //!
@@ -15,14 +15,15 @@
 //! The Python script is an independent implementation (standard library
 //! only) that recomputes every output and error from the inputs.
 //!
-//! Wraps carry placeholder contents with real recipients: HPKE wraps get
-//! their own vectors (`wraps.json`) with encryption chunk 6.
+//! In `log-entry.json`, wraps carry placeholder contents with real
+//! recipients; none of its checks open them. `wraps.json` has real wraps.
 
 mod common;
 
 use bello_cbor::Value;
 use bello_crypto::aead::FreshNonce;
-use bello_crypto::hpke::KemPrivateKey;
+use bello_crypto::hash::key_id_xwing;
+use bello_crypto::hpke::{self, KemPrivateKey, KemPublicKey, WrapInfo};
 use bello_crypto::kdf::{self, EpochKey};
 use bello_crypto::sign::SigningKey;
 use bello_crypto::{SpaceId as CryptoSpaceId, Zeroizing, padding};
@@ -562,6 +563,343 @@ fn log_entry_vectors() {
             "file_format": 1,
             "name": "log-entry",
             "description": "Membership log entries (wire format section 5). build: a chain of entries (genesis, add device, remove with wraps, rotate, propose, execute) with every intermediate value, each of which decodes; wraps carry placeholder contents with real recipients (HPKE wraps are wraps.json). decode: LogEntry decoding, errors malformed, unsupported-suite, too-large. check: the stateless forgery checks against the signer's key, in the server's order (section 11.5 checks 3 and 4), errors bad-log-signature, body-hash, wraps-hash. open-body: decrypting and decoding a body, errors body-decrypt and body-decode (no-op cases).",
+            "cases": cases,
+        }),
+    );
+}
+
+/// The wrap seed, `enc` and ciphertext of `key` wrapped to the key seeded
+/// with `recipient_seed`, with the inputs and outputs of a `wrap` case.
+struct WrapCase {
+    inputs: Json,
+    info: WrapInfo,
+    public: KemPublicKey,
+    recipient: [u8; 16],
+    enc: Vec<u8>,
+    ct: [u8; 48],
+    outputs: Json,
+}
+
+fn wrap_case(seq: u64, prev_hash: [u8; 32], epoch: u64, key: [u8; 32], seed: u8) -> WrapCase {
+    let space = CryptoSpaceId(SPACE);
+    let epoch_key = EpochKey::from_secret_bytes(&key);
+    let private = KemPrivateKey::from_secret_bytes(&[seed; 32]);
+    let public = private.public_key().unwrap();
+    let recipient = key_id_xwing(&public).0;
+    let commitment = kdf::epoch_key_id(&epoch_key, &space, epoch);
+    let info = WrapInfo::new(&space, seq, &prev_hash, epoch, &commitment, &recipient);
+    let wrap_seed = hpke::wrap_seed_for_known_answer_tests(&info, &epoch_key);
+    let (enc, ct) = hpke::wrap_epoch_key(&public, &info, &epoch_key).unwrap();
+    WrapCase {
+        inputs: json!({
+            "space_id_hex": hx(SPACE),
+            "seq": seq,
+            "prev_hash_hex": hx(prev_hash),
+            "epoch": epoch,
+            "epoch_key_hex": hx(key),
+            "recipient_seed_hex": hx([seed; 32]),
+        }),
+        outputs: json!({
+            "recipient_public_key_hex": hx(public.as_bytes()),
+            "recipient_key_id_hex": hx(recipient),
+            "epoch_key_id_hex": hx(commitment.0),
+            "info_hex": hx(info.as_bytes()),
+            "seed_hex": hx(wrap_seed),
+            "enc_hex": hx(enc.as_bytes()),
+            "ct_hex": hx(ct),
+        }),
+        info,
+        public,
+        recipient,
+        enc: enc.as_bytes().to_vec(),
+        ct,
+    }
+}
+
+/// What a recipient finds opening `(enc, ct)` with the key seeded by
+/// `seed`, under `info`, against the commitment `commitment`.
+fn open_outcome(
+    seed: u8,
+    info: &WrapInfo,
+    commitment: &[u8; 32],
+    epoch: u64,
+    enc: &[u8],
+    ct: &[u8; 48],
+) -> Result<[u8; 32], &'static str> {
+    let private = KemPrivateKey::from_secret_bytes(&[seed; 32]);
+    let enc = bello_crypto::hpke::Encapsulation::from_bytes(enc).unwrap();
+    let key = hpke::unwrap_epoch_key(&private, &enc, info, ct).map_err(|_| "wrap-open")?;
+    if kdf::epoch_key_id(&key, &CryptoSpaceId(SPACE), epoch).0 != *commitment {
+        return Err("wrap-commitment");
+    }
+    Ok(*key.expose_secret())
+}
+
+/// An `open` case: name, the seq its info names, the info, `enc` and the
+/// ciphertext.
+type OpenCase<'a> = (&'a str, u64, &'a WrapInfo, Vec<u8>, [u8; 48]);
+
+#[test]
+fn wrap_vectors() {
+    let mut cases = Vec::new();
+    let space = CryptoSpaceId(SPACE);
+
+    // Wraps: every intermediate value.
+    let genesis = wrap_case(0, [0; 32], 0, [0x10; 32], 0x41);
+    let device = wrap_case(7, [0x77; 32], 3, [0x13; 32], 0x42);
+    let recovery = wrap_case(7, [0x77; 32], 3, [0x13; 32], 0x43);
+    for (name, c) in [
+        ("genesis: epoch 0 to the creator's device", &genesis),
+        ("new epoch 3 to an author device", &device),
+        ("new epoch 3 to the recovery key", &recovery),
+    ] {
+        cases.push(json!({
+            "name": name,
+            "type": "wrap",
+            "valid": true,
+            "inputs": c.inputs,
+            "outputs": c.outputs,
+        }));
+    }
+
+    // A wraps section: sorted by recipient, and its hash.
+    let section = encode_wraps(
+        [&device, &recovery]
+            .iter()
+            .map(|c| Wrap {
+                recipient: c.recipient,
+                enc: c.enc.clone(),
+                ct: c.ct,
+            })
+            .collect(),
+    )
+    .unwrap();
+    cases.push(json!({
+        "name": "the wraps section of epoch 3",
+        "type": "section",
+        "valid": true,
+        "inputs": {
+            "space_id_hex": hx(SPACE),
+            "seq": 7,
+            "prev_hash_hex": hx([0x77; 32]),
+            "epoch": 3,
+            "epoch_key_hex": hx([0x13; 32]),
+            "recipient_seeds_hex": [hx([0x42; 32]), hx([0x43; 32])],
+        },
+        "outputs": { "wraps_hex": hx(&section), "wraps_hash_hex": hx(wraps_hash(&section)) },
+    }));
+
+    // Opening, as the recipient does (wire format section 5.3, step 2).
+    let commitment = kdf::epoch_key_id(&EpochKey::from_secret_bytes(&[0x13; 32]), &space, 3).0;
+    let next_seq_info = WrapInfo::new(
+        &space,
+        8,
+        &[0x77; 32],
+        3,
+        &bello_crypto::kdf::EpochKeyId(commitment),
+        &device.recipient,
+    );
+    let mut bad_ct = device.ct;
+    bad_ct[47] ^= 1;
+    let mut bad_enc = device.enc.clone();
+    bad_enc[0] ^= 1;
+    // A wrap of another key under this entry's info: it opens, but the key
+    // fails the commitment.
+    let (other_enc, other_ct) = hpke::wrap_epoch_key(
+        &device.public,
+        &device.info,
+        &EpochKey::from_secret_bytes(&[0x66; 32]),
+    )
+    .unwrap();
+    let open_cases: Vec<OpenCase> = vec![
+        (
+            "the author device opens its wrap",
+            7,
+            &device.info,
+            device.enc.clone(),
+            device.ct,
+        ),
+        (
+            "a changed ciphertext",
+            7,
+            &device.info,
+            device.enc.clone(),
+            bad_ct,
+        ),
+        (
+            "a changed encapsulation",
+            7,
+            &device.info,
+            bad_enc.clone(),
+            device.ct,
+        ),
+        (
+            "opened as if carried by the next entry",
+            8,
+            &next_seq_info,
+            device.enc.clone(),
+            device.ct,
+        ),
+        (
+            "another key wrapped under this commitment",
+            7,
+            &device.info,
+            other_enc.as_bytes().to_vec(),
+            other_ct,
+        ),
+    ];
+    for (name, seq, info, enc, ct) in open_cases {
+        let outcome = open_outcome(0x42, info, &commitment, 3, &enc, &ct);
+        let mut case = json!({
+            "name": name,
+            "type": "open",
+            "valid": outcome.is_ok(),
+            "inputs": {
+                "space_id_hex": hx(SPACE),
+                "seq": seq,
+                "prev_hash_hex": hx([0x77; 32]),
+                "epoch": 3,
+                "epoch_key_id_hex": hx(commitment),
+                "recipient_seed_hex": hx([0x42; 32]),
+                "enc_hex": hx(&enc),
+                "ct_hex": hx(ct),
+            },
+        });
+        match outcome {
+            Ok(key) => case["outputs"] = json!({ "epoch_key_hex": hx(key) }),
+            Err(e) => case["error"] = json!(e),
+        }
+        cases.push(case);
+    }
+
+    // Checking, as every holder of the key does (section 5.3, step 1).
+    let (reseeded_enc, reseeded_ct) = hpke::wrap_with_seed_for_known_answer_tests(
+        &device.public,
+        &device.info,
+        &EpochKey::from_secret_bytes(&[0x13; 32]),
+        &[0x5e; 64],
+    )
+    .unwrap();
+    assert_eq!(
+        open_outcome(
+            0x42,
+            &device.info,
+            &commitment,
+            3,
+            reseeded_enc.as_bytes(),
+            &reseeded_ct
+        ),
+        Ok([0x13; 32]),
+        "a reseeded wrap opens, so only the derivation check finds it"
+    );
+    let check_cases: Vec<(&str, Vec<u8>, [u8; 48])> = vec![
+        ("the derived wrap", device.enc.clone(), device.ct),
+        (
+            "a wrap that opens but uses another encapsulation seed",
+            reseeded_enc.as_bytes().to_vec(),
+            reseeded_ct,
+        ),
+        (
+            "the recovery key's wrap in the author device's place",
+            recovery.enc.clone(),
+            recovery.ct,
+        ),
+        ("a changed ciphertext", device.enc.clone(), bad_ct),
+    ];
+    for (name, enc, ct) in check_cases {
+        let matches = hpke::wrap_matches(
+            &device.public,
+            &device.info,
+            &EpochKey::from_secret_bytes(&[0x13; 32]),
+            &bello_crypto::hpke::Encapsulation::from_bytes(&enc).unwrap(),
+            &ct,
+        )
+        .unwrap();
+        let mut case = json!({
+            "name": name,
+            "type": "check",
+            "valid": matches,
+            "inputs": {
+                "space_id_hex": hx(SPACE),
+                "seq": 7,
+                "prev_hash_hex": hx([0x77; 32]),
+                "epoch": 3,
+                "epoch_key_hex": hx([0x13; 32]),
+                "recipient_seed_hex": hx([0x42; 32]),
+                "enc_hex": hx(&enc),
+                "ct_hex": hx(ct),
+            },
+        });
+        if !matches {
+            case["error"] = json!("wrap-mismatch");
+        }
+        cases.push(case);
+    }
+
+    // The key history chain: a rotate starting epoch 3 carries epoch 2's key.
+    let signer = Fixed::new(1);
+    let mut rotate = LogBody::new(EntryType::Rotate);
+    rotate.key_link = Some(KeyHistoryLink {
+        epoch: 2,
+        key: Zeroizing::new([0x12; 32]),
+    });
+    let draft = EntryDraft {
+        space_id: SPACE,
+        seq: 7,
+        prev_hash: [0x77; 32],
+        body_epoch: 3,
+        new_epoch: true,
+        ops: Vec::new(),
+        body: rotate,
+        wraps: Some(section.clone()),
+    };
+    let entry = draft
+        .seal_with_nonce(
+            &EpochKey::from_secret_bytes(&[0x13; 32]),
+            &signer.log,
+            FreshNonce::fixed_for_known_answer_tests([0x24; 24]),
+        )
+        .unwrap();
+    let link_commitment = kdf::epoch_key_id(&EpochKey::from_secret_bytes(&[0x12; 32]), &space, 2).0;
+    let wrong_commitment =
+        kdf::epoch_key_id(&EpochKey::from_secret_bytes(&[0x99; 32]), &space, 2).0;
+    for (name, link, valid) in [
+        ("walk back from epoch 3 to epoch 2", link_commitment, true),
+        (
+            "a link that fails the linked epoch's commitment",
+            wrong_commitment,
+            false,
+        ),
+    ] {
+        let mut case = json!({
+            "name": name,
+            "type": "key-history",
+            "valid": valid,
+            "inputs": {
+                "entry_hex": hx(entry.encode()),
+                "recipient_seed_hex": hx([0x43; 32]),
+                "link_epoch_key_id_hex": hx(link),
+            },
+        });
+        if valid {
+            case["outputs"] = json!({
+                "epoch_key_hex": hx([0x13; 32]),
+                "link_epoch": 2,
+                "link_key_hex": hx([0x12; 32]),
+            });
+        } else {
+            case["error"] = json!("key-history");
+        }
+        cases.push(case);
+    }
+
+    write_or_check(
+        "wraps.json",
+        &json!({
+            "spec": "encryption-wire-format",
+            "file_format": 1,
+            "name": "wraps",
+            "description": "Epoch-key wraps (wire format section 5.3). wrap: the recipient's X-Wing public key and key id from its 32-byte seed, the commitment, the bello/wrap/v1 info, the bello/wrap-seed/v1 seed, and the derandomized HPKE base-mode enc and ciphertext. section: a wraps section sorted by recipient, and its hash. open: what the recipient finds, errors wrap-open (HPKE open fails) and wrap-commitment (the key fails epoch_key_id). check: whether a wrap equals its derivation, as every holder of the key checks, error wrap-mismatch. key-history: open the recipient's wrap in a new-epoch entry, decrypt its body and check the key history link against the linked epoch's epoch_key_id, error key-history.",
             "cases": cases,
         }),
     );

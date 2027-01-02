@@ -220,6 +220,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/content/v1` | Epoch key | Space id | document id (16) \|\| u8(kind) \|\| u64(epoch) | 32 | Envelope content key |
 | `bello/log-body/v1` | Epoch key | Space id | u64(epoch) | 32 | Log body key |
 | `bello/epoch-commit/v1` | Epoch key | Space id | u64(epoch) | 32 | `epoch_key_id` |
+| `bello/wrap-seed/v1` | Epoch key | Space id | u64(seq) \|\| prev hash (32) \|\| u64(body epoch) \|\| recipient key id (16) | 64 | X-Wing `eseed` of an epoch-key wrap (section 5.3); new |
 | `bello/pairing/pake/v1` | PAKE session key | Empty | PAKE transcript hash (32) | 32 | HPKE PSK for pairing by code |
 | `bello/invite/id/v1` | Invitation secret `k` (32) | Empty | none | 16 | Invitation mailbox id |
 | `bello/invite/a2t/v1` | `k` | Empty | none | 32 | AEAD key, admin to invitee |
@@ -257,6 +258,8 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/crdt-peer/v1` | `H(label \|\| 0x00 \|\| space id \|\| document id \|\| device id \|\| u64(session))[0..8]`, read as a big-endian u64 CRDT peer id | new; [data model](data-model.md#peer-binding-and-attribution) |
 | `bello/render/v1` | `H(label \|\| 0x00 \|\| enc([VoiceChoice, lang, speech text]))`, the render key of rendered speech | new; [data model](data-model.md#voice-document) |
 | `bello/link-id/v1` | `H(label \|\| 0x00 \|\| link id \|\| library id)[0..16]`, the local id of an item adopted from a library space | new; [data model](data-model.md#link-library-spaces) |
+| `bello/verdicts/v1` | `H(label \|\| 0x00 \|\| space id \|\| u64(head seq) \|\| head entry hash \|\| v(0) \|\| ... \|\| v(head seq))`, where `v(s)` is one byte for the entry at seq `s`: 1 valid, 2 no-op by a non-member signer, 3 no-op invalid by a member. The verdict digest two devices compare to confirm a join whose key history chain passed over an epoch (encryption.md, receiving epoch keys, rule 7); compared in full, through the "check this device is up to date" scan | new |
+| `bello/kit-record/v1` | `H(label \|\| 0x00 \|\| space id \|\| u64(head seq) \|\| verdict digest)[0..2]` | 10.3; new |
 | `bello/state/v1` | `H(label \|\| 0x00 \|\| enc(document deep value))`, the document state hash | new; [data model](data-model.md#encoding-published-states-and-hashes) |
 
 ### 4.5 AEAD associated data
@@ -339,7 +342,25 @@ Wrap = {
 wraps_hash = H("bello/wraps/v1" || 0x00 || wraps_bytes)
 ```
 
-Each wrap is `SealBase(pkR = recipient X-Wing key, info = bello/wrap/v1 info (section 4.3), aad = empty, pt = body epoch key)`. The `seq` and `prev hash` in the info are those of the entry carrying the wrap. Every wrap in an entry carries the body epoch key. The recovery key's recipient key id is the key id of its X-Wing key.
+Each wrap is RFC 9180 base mode with a derandomized encapsulation:
+
+```
+seed            = HKDF(body epoch key, space id,
+                       "bello/wrap-seed/v1" || 0x00 || u64(seq) || prev hash || u64(body epoch) || recipient key id, 64)
+(ss, enc)       = X-Wing EncapsulateDerand(pkR = recipient X-Wing key, eseed = seed)     ; draft -11
+context         = KeySchedule(mode_base, ss, info = bello/wrap/v1 info (section 4.3), psk = "", psk_id = "")
+ciphertext      = context.Seal(aad = empty, pt = body epoch key)                         ; sequence number 0
+```
+
+As everywhere in HPKE with X-Wing (draft-ietf-hpke-pq), the KEM's shared secret goes into the key schedule unchanged, and the receiver runs the ordinary `SetupBaseR` and `Open`. The `seq` and `prev hash` in the seed and the info are those of the entry carrying the wrap. Every wrap in an entry carries the body epoch key. The recovery key's recipient key id is the key id of its X-Wing key.
+
+**Checking wraps (clients).** Because the seed comes from the epoch key, a wraps section is a function of the key, the entry's position and the recipients' public keys. A client classifying an entry (after the forgery test, which checks only the wraps hash):
+
+1. If it holds a key whose commitment equals header field 7, it recomputes every wrap from that key and the recipient's X-Wing public key in the valid log just after the entry (the new device's key from the body's `DeviceRecord`, a new recovery key from the `RecoveryRecord`), and requires `enc` and the ciphertext of each to equal the recomputed ones. Any difference makes the entry invalid by a member (`wraps`).
+2. Otherwise, if the section has a wrap addressed to the client's own KEM key id, it opens it (`SetupBaseR` with its X-Wing private key and the info, then `Open`) and checks the key's commitment against field 7. A wrap that doesn't open, or whose key fails the commitment, makes the entry invalid by a member (`wraps`) on this client without its body being read: every client holding the key finds in step 1 that the same wrap differs, because a wrap equal to the derivation always opens to the key.
+3. Otherwise the client holds no key for the entry. If the entry starts an epoch that the key history chain the client walked passes over (section 5.7), the entry is a no-op (`unreadable` on this client; clients holding the key report the actual reason). This is the one verdict the client can't check; it confirms its view through the verdict digest before acting (section 4.4). If not, the client stops at the entry until it has the key; for a client that is a member on the server's list and not removed by the entry, the recipient check (encryption.md's rule on wraps addressed to every remaining device) already made it invalid.
+
+The verdict, valid or no-op, is the same on every client that holds the keys involved, or whose key history chain is honest; only the reason can differ (section 15).
 
 ### 5.4 Access operations
 
@@ -481,6 +502,8 @@ PublishRules = {
 
 **Key history link.** Field 11 carries the epoch number and key of the last **valid** epoch before this entry. A device checks that `HKDF(key, space id, "bello/epoch-commit/v1" || 0x00 || u64(epoch), 32)` equals header field 7 of the valid entry that started that epoch, and that no valid entry started an epoch between them.
 
+**Walking the chain.** Epoch numbers count every entry with header field 8 `true`, so exactly one entry in the chain started each epoch. To walk back from the key of epoch e, a device decrypts the body of the entry that started epoch e (section 5.5), takes its link (field 11 of the body, or of the field 15 action in an execute), and checks the linked key against field 7 of the entry that started the linked epoch, as above. It repeats down to epoch 0, whose genesis entry has no link. Epochs strictly between a link's epoch and the epoch of the entry carrying it were started by no-op entries.
+
 ### 5.8 Entry types
 
 R = required, O = optional, blank = absent. "Epoch" is header field 8. Access ops show the mapping that invariant 8 requires: header ops MUST equal exactly the ops derived from the body, in this order.
@@ -533,7 +556,7 @@ Execute MUST carry an action equal to the proposal's action in every field excep
 A client classifies each entry in the served chain against its server view (the access list rebuilt from every header's ops, including no-op entries):
 
 - The entry is a **forgery** exactly when an honest server running the checks of section 11.5 (steps 1 to 8) would have refused it, leaving out only the 72-hour timing rule of section 5.4.1 (rule 2), which clients cannot check.
-- Every other failure (a non-member signer in the valid log, a breach of the permission matrix or an invariant, a body that matches its hash but does not decrypt or decode, header ops that do not match the body) makes the entry a **no-op**, with the consequences in encryption.md's [forged and invalid entries](encryption.md#forged-and-invalid-entries).
+- Every other failure (a non-member signer in the valid log, a breach of the permission matrix or an invariant, a body that matches its hash but does not decrypt or decode, header ops that do not match the body, a wrap that does not match its derivation, section 5.3) makes the entry a **no-op**, with the consequences in encryption.md's [forged and invalid entries](encryption.md#forged-and-invalid-entries).
 - One effect of a no-op on the server's list does reach the valid log: a proposal the server view no longer has pending (cancelled, executed or lapsed there, possibly by a no-op entry's ops) can never be executed or cancelled, so clients stop treating it as pending. This is a deliberate exception to "a no-op has no effect"; it changes no membership, roles, cuts or settings.
 
 ## 6. Content envelopes
@@ -625,12 +648,23 @@ A decryptor rejects a blob whose length does not match field 3, a segment that f
 All QR codes that Bello reads use byte mode and hold one CBOR item:
 
 ```cddl
-QrPayload = PairingQr / KitQr / InviteConfirmQr
+QrPayload = PairingQr / KitQr / InviteConfirmQr / UpToDateQr
 PairingQr       = [1, PairingQrBody]
 KitQr           = [2, kit_bytes: bstr, checksum: bstr .size 4]      ; section 10.1
 InviteConfirmQr = [3, InviteConfirmBody]                            ; section 9.6
-; 4 is reserved for the "check this device is up to date" scan
+UpToDateQr      = [4, UpToDateBody]                                 ; "check this device is up to date"
+
+UpToDateBody = {
+  1: space-id,
+  2: device-id,              ; the displaying device
+  3: uint,                   ; its verified head seq
+  4: hash32,                 ; its verified head entry hash
+  5: hash32,                 ; its verdict digest at that head (section 4.4)
+  6: 1 / 2,                  ; its join state: 1 joined (passed over no epoch, or confirmed), 2 needs confirmation
+}
 ```
+
+The scanning device compares heads and digests (encryption.md, receiving epoch keys, rule 7). It uses a body to confirm its own join only if field 6 is 1 and fields 3 and 4 equal its own verified head. The fields are not authenticated beyond the in-person scan, which is the channel. Chunk 8 (pairing) builds and reads this QR.
 
 ```cddl
 PairingQrBody = {
@@ -870,7 +904,9 @@ Kit = {
 KitSpace = {
   1: space-id,
   2: hash32,                 ; genesis entry hash
+  3: JoinRecord,             ; the printing device's verdict digest, for confirming joins (encryption.md, receiving epoch keys, rule 7)
 }
+JoinRecord = [head_seq: uint, verdict_digest: hash32]   ; section 4.4, at the head the printing device had verified
 
 kit_bytes = enc(Kit)
 checksum  = H("bello/kit/v1" || 0x00 || kit_bytes)[0..4]
@@ -899,7 +935,14 @@ c    = H("bello/kit-space/v1" || 0x00 || space id || genesis hash[0..16])[0..2]
 line = base32(space id || genesis hash[0..16] || c)     ; 34 bytes, 55 characters
 ```
 
-Base32 is the RFC 4648 section 6 alphabet, uppercase, without padding, printed in groups of five separated by spaces. Readers ignore spaces and hyphens and accept lowercase. A kit rebuilt from words, the printed server origin and space lines has only a 16-byte genesis prefix per space; the device accepts a genesis entry whose hash starts with that prefix.
+Each space line is followed by its record line:
+
+```
+r       = H("bello/kit-record/v1" || 0x00 || space id || u64(head seq) || verdict digest)[0..2]
+record  = base32(u64(head seq) || verdict digest || r)   ; 42 bytes, 68 characters
+```
+
+Base32 is the RFC 4648 section 6 alphabet, uppercase, without padding, printed in groups of five separated by spaces. Readers ignore spaces and hyphens and accept lowercase. A kit rebuilt from words, the printed server origin and space lines has only a 16-byte genesis prefix per space; the device accepts a genesis entry whose hash starts with that prefix. The record lines restore each space's `JoinRecord` in full. Chunk 10 (the kit) prints and reads both lines.
 
 ### 10.4 Recovery keys
 
@@ -1106,8 +1149,8 @@ Files marked "yes" exist; the rest are planned.
 | `key-id.json` | yes | Typed keys and key ids for Ed25519 and X-Wing keys, including section 16.2 |
 | `ed25519-keys.json` | yes | Ed25519 public keys accepted and rejected under section 2.1: the RFC 8032 keys, the ed25519-speccheck keys (small-order and mixed-order), the small-order points and the non-canonical encodings `y = p + k`, each rejection with the first rule it breaks |
 | `hkdf.json` | | Every HKDF label in section 4.2 with fixed inputs |
-| `log-entry.json` | yes | Genesis, add device, remove with wraps, rotate, propose, execute; header bytes, body plaintext and ciphertext, signature, entry hash, wraps hash; decoding refusals; the stateless forgery checks (signature, body hash, wraps hash); the body no-op cases (doesn't decrypt, doesn't decode). Wraps carry placeholder contents until `wraps.json`. Not yet independently checked: the body-to-ops mapping and classification that needs log state (the server rules and the permission matrix), which are tested in the Rust crates; vectors for them are planned before the external audit |
-| `wraps.json` | | HPKE base-mode wraps with fixed encapsulation seeds and their `info` bytes |
+| `log-entry.json` | yes | Genesis, add device, remove with wraps, rotate, propose, execute; header bytes, body plaintext and ciphertext, signature, entry hash, wraps hash; decoding refusals; the stateless forgery checks (signature, body hash, wraps hash); the body no-op cases (doesn't decrypt, doesn't decode). Its wraps carry placeholder contents, which none of its checks open; `wraps.json` has real ones. Not yet independently checked: the body-to-ops mapping and classification that needs log state (the server rules and the permission matrix), which are tested in the Rust crates; vectors for them are planned before the external audit |
+| `wraps.json` | yes | Wraps with their `info` bytes, derived seeds, `enc` and ciphertexts, from fixed recipient key seeds and epoch keys; a wraps section and its hash; opening refusals (a changed ciphertext or `enc`, the wrong position, a key that fails the commitment) and wraps that don't match their derivation; a key history walk through a new-epoch body |
 | `access-ops.json` | | Encodings of every access op and the body-to-ops mapping of section 5.8 |
 | `envelope.json` | yes | Section 16.4 header; change, snapshot and publish envelopes with every intermediate value (commitment, sender id, content key, header, padded length, ciphertext, signature, envelope hash); an `open` case for each check that can fail without membership state; publish ordering |
 | `media.json` | | STREAM encryption of small, exact-multiple and multi-segment files; content addresses |
@@ -1117,7 +1160,7 @@ Files marked "yes" exist; the rest are planned.
 | `kit.json` | | Kit bytes, checksum, QR payload, seed words (once the list is chosen), space lines, recovery key derivation |
 | `server.json` | | Frame encodings for every request and response in section 11 |
 
-Encryption chunk 4 (envelopes) added the first vector files, chunk 5 (the membership log) added `log-entry.json`, and chunks 6 to 10 extend them as each protocol is implemented. Chunk 1's upstream RFC 9180 and X-Wing draft -11 vectors, and the known answers for the HKDF, HPKE, signature-context and hash labels, are in `crates/bello-crypto/tests/vectors`. The examples in section 16 were computed by hand from the formulas here with an independent script; `key-id.json` and `envelope.json` reproduce 16.2 and 16.4, and `check_vectors.py` checks 16.1 to 16.4 as well.
+Encryption chunk 4 (envelopes) added the first vector files, chunk 5 (the membership log) added `log-entry.json`, chunk 6 (epochs) added `wraps.json`, and chunks 7 to 10 extend them as each protocol is implemented. Chunk 1's upstream RFC 9180 and X-Wing draft -11 vectors, and the known answers for the HKDF, HPKE, signature-context and hash labels, are in `crates/bello-crypto/tests/vectors`. The examples in section 16 were computed by hand from the formulas here with an independent script; `key-id.json` and `envelope.json` reproduce 16.2 and 16.4, and `check_vectors.py` checks 16.1 to 16.4 as well.
 
 ## 14. Discrepancies with encryption.md
 
@@ -1168,18 +1211,26 @@ The design is silent on these. They are choices made here, for review; none chan
   - A repair entry (type 6) may also list in field 9 keys that are on the server view but not members of the valid log (keys a no-op entry added), with cuts, so the repair removes them too; only an admin may. The reverse case: a member device that a no-op took off the server's list (for example a member's own dishonest self-removal) is removed from the valid log by a field 9 entry with its cut and no op (section 5.8), and a repair plan never restores the device it removes. A repair cannot undo a `set-flag` a no-op entry applied (only an executed proposal can demote on the server); clients report it as an access list difference, and the remedy is to remove the device and pair it again.
   - The permission matrix's specific rows take precedence over the sponsorship row: a non-admin signer removes (in type 6, or besides itself in type 7) only devices of its own author that it sponsored. Device-only members and other authors' devices are removed by admins, whoever sponsored them, so a demoted admin can't remove the communicator's device it paired or a device it invited. The server's coarser sponsorship rule still accepts such an entry; clients treat it as invalid by a member.
   - An admin targeted by a delayed demotion or removal can stall it by adding a device, because the execute's ops must still match the proposal's. The counter is immediate: device removals are never delayed, so other admins remove the added devices (or all of the target's devices) and propose again.
-  - Who the wraps are addressed to is checked with the entry: the new device for the add types, the recovery key for type 10, and every device remaining after the entry (the recovery key included) for an entry that starts an epoch. A device that knows its own id decides the case that concerns it from the plaintext recipient ids, without the key it lacks: an entry starting an epoch while this device is a member on the server's list, whose ops don't remove it and whose wraps name no wrap for it, is invalid, as every other device also finds. So a member can't stall one device by leaving it out. Wrap contents, including a wrap addressed to the device that doesn't decrypt, are chunk 6.
+  - Who the wraps are addressed to is checked with the entry: the new device for the add types, the recovery key for type 10, and every device remaining after the entry (the recovery key included) for an entry that starts an epoch. A device that knows its own id decides the case that concerns it from the plaintext recipient ids, without the key it lacks: an entry starting an epoch while this device is a member on the server's list, whose ops don't remove it and whose wraps name no wrap for it, is invalid, as every other device also finds. So a member can't stall one device by leaving it out. Wrap contents are checked in chunk 6 (below).
   - The key history link (field 11) is checked in chunk 5: its epoch is the last valid epoch, and its key's commitment equals that epoch's field 7.
   - An entry not starting an epoch whose body epoch has no trusted key (after a no-op started the epoch, or after a self-removal) is invalid by a member, since no device seals under such an epoch.
   - A type 7 entry with field 3 (the author leaves) must list every device of the author, each the signer or sponsored by it; otherwise the author leaves device by device, or an admin removes the rest.
   - When an execute of a kit replacement (type 11) finds a kit recovery pending, top-level fields 3, 9 and 10 are required (section 5.8).
-  - A device that holds no key for an entry's body epoch stops verifying at that entry until it gets the key. Chunk 6, which unwraps keys, classifies a missing or undecryptable wrap for a device that should have one.
+  - A device that holds no key for an entry's body epoch stops verifying at that entry until it gets the key. Chunk 6 decides every case in which that wait could be forever (below).
   - Envelope acceptance is evaluated as a whole, as a pure function of the envelope set and the verified log, so re-evaluation after a new cut is evaluating again. Reused device seqs are compared among the envelopes that pass checks 1 to 6 and decrypt; a copy that fails an earlier check is quarantined for that reason. When more than two copies share a seq and any differs in kind, document id or plaintext, every copy is quarantined.
   - A role change's cut applies to envelopes naming a position before that change, and only when the change lowers what the role may send (publish, write drafts, nothing): above the cut they are judged with the lower role. A promotion never applies to an envelope naming an earlier position, so a pending admin's waiting period gates its writes. An envelope naming a position at or after a change is judged by the role at that position.
   - "A log position older than a removal" (stale devices) is read as older than the latest entry in the verified log that removed a device, judged by each device's newest accepted envelope (highest device seq), so a device that has caught up is no longer listed.
   - Fork and equivocation alerts from envelopes are raised once per log, however often the envelopes are evaluated again.
   - Invalidity reasons are per-device diagnostics. Only the verdict (valid or no-op) and what follows from it (membership, history and repair plans) are the same on every device; the reason can differ, for example a device left out of the wraps reports `wraps` where others report `ops-mismatch`.
   - The clocks for the 7-day hold warning, gaps and stale devices are kept by the app; the log layer says which envelopes count.
+- **Client epoch details fixed in chunk 6** (epochs, in `bello-crypto` and `bello-log`):
+  - Wraps are derandomized with the new label `bello/wrap-seed/v1` (section 5.3), so every holder of the epoch key checks every wrap. This is what makes a corrupted wrap decidable alike on every device: the design said nothing about wrap contents, and with random encapsulations only the recipient can tell that its wrap is bad, so a member could stall one device, or every device at once by corrupting all the wraps of an entry starting an epoch, and no rule could classify the entry the same way everywhere.
+  - A wrap is checked against its derivation whenever the device holds the body epoch key; a device that had to open its own wrap and found it bad classifies the entry as invalid by a member without reading the body (section 5.3). Invalidity reason `wraps` in both cases.
+  - A joining device walks the chain from its first wrap before replaying, and treats an entry starting an epoch the chain passes over, for which it holds no key, as a no-op with reason `unreadable`. Without this, every device joining after an invalid entry that started an epoch would stop at that entry for good: the chain links only valid epochs, so the entry's key reaches no later member. The device can't check a passed-over entry, and a valid first wrap doesn't make the chain trustworthy: a member able to start an epoch and add a device can sign a rotate whose link skips a valid epoch and add the device under it, and then the new device judges the log differently from every other device. No rule inside the protocol can catch this, since the device holds no key for the skipped entry. So a device whose chain passed over any epoch alerts, acts on nothing until a user confirms its verdict digest (section 4.4) against another member's, and the threat model states the limitation (encryption.md's [receiving epoch keys](encryption.md#receiving-epoch-keys), rule 7). Stopping at the entry instead would let the same member stall every later joiner for good.
+  - Confirming a join that passed over epochs (encryption.md, receiving epoch keys, rule 7) has three sources, all checked the same way: a record `[head seq, verdict digest]` confirms if this device's own verdict digest at that seq is equal and the seq is at or above every entry that started a passed-over epoch. The sources are a scan from a joined device at the same head (section 8.1), the kit's `JoinRecord` (section 10.1) and the device's own stored record after a restart. A scan from a device that isn't joined is refused, so two misled devices can't confirm each other; a scan at another head is reported separately from a differing digest, so the app asks both devices to sync and scan again.
+  - Keys are held by `(epoch, epoch_key_id)`, never by epoch alone, so a key taken from an entry that later proves a forgery can only ever decrypt what its commitment names. A key is offered for envelopes only under rule 5 (provisional keys); the wait for the anchored head is the app's, through `MembershipLog::anchored_head_reached`.
+  - The signer of an entry starting an epoch keeps the new key only inside the entry; it reads the key back from its own wrap once the entry is verified. Rebuilding after a lost compare-and-swap builds from the body again with a fresh key and a key history link as of the new head; an automatic rotate is dropped as moot once an epoch with a trusted key is in effect.
+  - A device removed by an entry has no wrap in it and stops at that entry: it holds no key for anything sealed afterwards.
 - **Server protocol details fixed in chunk 7:** unreadable frames are answered with request id 0 and end the connection; a failed `Auth` or `CreateSpace` ends the connection, `Auth` does not reveal whether a space exists, and unauthenticated connections time out; status 12 for server failures; log appends past quota plus a margin are limited to bounded kinds that keep removal, cancelling and kit recovery possible; mailbox caps answer status 11; device-only connections cannot append, and only admin and member connections upload media; a complete blob is not stored twice; closed mailbox ids stay taken until they expire.
 
 ## 16. Appendix: worked examples
