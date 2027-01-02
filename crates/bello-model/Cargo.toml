@@ -1,0 +1,23 @@
+[package]
+name = "bello-model"
+description = "Data model for Bello AAC: identifiers and value types, the deterministic published-state encoding, the state hash and the invariant framework."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Versions are pinned exactly: the encoding and the state hash must not change
+# silently, so upgrades are deliberate and re-run the vector tests.
+[dependencies]
+# The same version bello-crypto pins. Used only for the state hash until
+# bello-crypto exposes its typed hash labels.
+sha2 = { version = "=0.11.3", default-features = false }
+
+[dev-dependencies]
+hex = "=0.4.3"
+proptest = "=1.12.0"
+serde_json = "=1.0.158"

@@ -130,11 +130,15 @@ TypedKey = [alg: uint, key: bstr]
 
 Every field below that holds a signing key requires `alg` 1; every field that holds a KEM key requires `alg` 2. A `TypedKey` whose `key` length does not match its `alg` is rejected.
 
+An Ed25519 public key MUST be the canonical encoding (y < p, and the sign bit clear when x = 0) of a point in the prime-order subgroup. Decoders, the server included, reject every other 32-byte value: values that are not a curve point, small-order points, non-canonical encodings and points with a small-order component. So the server's access list and every client accept exactly the same keys, and each key has exactly one encoding and one key id (section 2.2). The cases are in `ed25519-keys.json` (section 13). An X-Wing public key MUST pass the ML-KEM-768 encapsulation key check (FIPS 203 section 7.2) on its first 1184 bytes.
+
 ### 2.2 Key ids and device ids
 
 ```
 key_id = first 16 bytes of H("bello/key-id/v1" || 0x00 || u16(alg) || key)
 ```
+
+Keys are hashed exactly as encoded. Because only the canonical encoding of an Ed25519 key is accepted (section 2.1), one key cannot have two key ids.
 
 A **device id** is the key id of a device's content signing key. It identifies the device in the access list, in access operations, removals and cuts, and in connection authentication. A device's log signing key id and KEM key id are computed the same way from those keys. For the recovery key, its device id is the key id of its Ed25519 key, which serves as both its content and log signing key (encryption.md, [recovery kit](encryption.md#recovery-kit)). All key ids in a space are unique (invariant 4).
 
@@ -166,7 +170,7 @@ The mailbox origin of an invitation link (section 9.1) is formed from the link's
 
 | Primitive | Parameters in suite 1 |
 | --- | --- |
-| Ed25519 | RFC 8032 pure Ed25519 (no prehash, no context string at the RFC level). Signatures are 64 bytes `R \|\| S`. Verification uses the `verify_strict` semantics of `ed25519-dalek` 3.x: reject non-canonical `S`, and small-order public keys and `R` values. The edge cases are pinned by test vectors. Private keys are 32-byte RFC 8032 seeds. |
+| Ed25519 | RFC 8032 pure Ed25519 (no prehash, no context string at the RFC level). Signatures are 64 bytes `R \|\| S`. Verification uses the `verify_strict` semantics of `ed25519-dalek` 3.x: reject non-canonical `S`, and small-order public keys and `R` values. Public keys MUST also be the canonical encoding of a point in the prime-order subgroup (section 2.1), which `verify_strict` alone does not require: it accepts non-canonical `y` and points with a small-order component. The edge cases are pinned by test vectors (`ed25519-keys.json`, section 13). Private keys are 32-byte RFC 8032 seeds. |
 | HPKE | RFC 9180, `kem_id` `0x647a` (X-Wing draft -11), `kdf_id` `0x0001` (HKDF-SHA256), `aead_id` `0x0003` (ChaCha20-Poly1305). Single-shot APIs. Base mode for wraps, PSK mode for pairing. `enc` is 1120 bytes. |
 | X-Wing keys | Private keys are 32-byte seeds expanded as in draft -11. Deterministic derivation from a seed (recovery, section 10.4) uses the draft's seed expansion directly. |
 | XChaCha20-Poly1305 | draft-irtf-cfrg-xchacha, 32-byte key, 24-byte random nonce, 16-byte tag appended to the ciphertext. |
@@ -554,6 +558,8 @@ EnvelopeHeader = {
 }
 ```
 
+Decoders reject a device seq of 0, a kind other than 1 to 3, a publish counter outside 1 to 2^53, field 12 in a kind 1 or 2 header, and a kind 3 header without it. Two things are fixed across suites: the envelope is a 3-element array of byte strings, and its header is a map whose first key is 1, the suite as an unsigned integer (so no suite uses key 0). Decoders read the suite before anything else in the header, so a header from a later suite is reported as an unsupported suite (held, with an update notice, section 12) and not as malformed, whatever else it contains.
+
 ### 6.2 Sealing
 
 ```
@@ -572,6 +578,22 @@ envelope_hash  = H("bello/envelope-hash/v1" || 0x00 || envelope_bytes)
 ```
 
 Publish counters and ordering are per document id. A publishing device sets field 12 to one more than the highest counter it has seen among publishes of the same document naming the same log position, or 1 if there are none. Publishes of one document are ordered by the tuple `(field 9 as uint, field 12 as uint, field 7 bytewise, envelope_hash bytewise)`, compared left to right, lower first; publishes of different documents are never compared. The envelope hash is also what receivers compare to detect duplicates.
+
+### 6.4 Opening
+
+Receivers run the checks in encryption.md's [opening](encryption.md#content-envelopes) list in order and stop at the first failure. At the byte level:
+
+1. Decoding checks, in this order: the encoded size (at most 4 MiB); the outer array, read item by item as `[bstr, bstr, bstr .size 64]` with nothing after it (a well-formed item of the wrong type or length is a shape error, anything else a CBOR profile error); that `header_bytes` holds a map; the suite, if the map's first key is 1 holding an unsigned integer; then the whole header under the CBOR profile, within 32 data items (map keys count), and each field. The item budget and the item-by-item reading keep decoding from allocating much more than the input, whatever it claims. The header's space id must equal the space the envelope was fetched for.
+2. Log position: the envelope is judged at the membership state just after the entry at field 9. If field 9 is beyond the receiver's verified head, the envelope is held; if the receiver's entry hash at that seq differs from field 10, the envelope is refused. Fields 9 and 10 are not yet authenticated at this check, so a mismatch is not by itself fork evidence; the membership log layer (encryption chunk 5) decides whether it is.
+3. The sender is looked up by field 7 in the membership at that position.
+4. The signature is verified over `"bello/envelope/v1" || 0x00 || H(header_bytes) || H(ciphertext)`, with the bytes as received.
+5. Cuts, then the permission for the kind.
+6. The epoch in effect at that position must equal field 5, and its commitment must equal field 6. No epoch with a trusted key is in effect when a no-op entry started the current one, or after a removal whose new epoch hasn't started yet (invariant 5, for example just after a self-removal); envelopes naming such a position are rejected.
+7. An envelope whose hash equals one already accepted at the same sender and device seq is a duplicate and is dropped. A different envelope at the same sender and device seq continues through decryption, because telling an honest re-seal from equivocation needs both plaintexts; the comparison happens after check 9.
+8. Publish ordering decides which publish a communicator device shows. It never rejects a publish, because lower-ordered publishes are still kept for version history.
+9. The receiver derives the content key from its own copy of the epoch key. A receiver that holds no key for the epoch cannot open the envelope yet. Before decrypting it confirms that the key's commitment equals field 6. Decryption uses nonce field 11 and associated data `header_bytes`; unpadding follows section 3.1.
+
+`envelope.json` (section 13) has a case for each check that can fail without membership state, with a stable error code for each.
 
 ## 7. Media
 
@@ -1018,7 +1040,7 @@ All mailbox requests are rate-limited per IP address. Expired mailboxes are dele
 
 | Item | Where | Value in this document | Rule for an unknown value |
 | --- | --- | --- | --- |
-| Suite | `LogHeader` 1, `EnvelopeHeader` 1, `PairingKey` 1, `CodeOffer` 1, `M1` 1, `Kit` 2, `PairingQrBody` 2 | 1 (encodes as the single byte `0x01`) | Reject. For a log entry, stop processing the space and tell the user to update; never skip the entry. For an envelope, hold it and show an update notice. |
+| Suite | `LogHeader` 1, `EnvelopeHeader` 1, `PairingKey` 1, `CodeOffer` 1, `M1` 1, `Kit` 2, `PairingQrBody` 2 | 1 (encodes as the single byte `0x01`) | Reject. For a log entry, stop processing the space and tell the user to update; never skip the entry. For an envelope, hold it and show an update notice; the envelope's outer array and the header's first key (1, the suite) stay the same in every suite so the suite can always be read (section 6.1). |
 | Structure formats | `PairingQrBody` 1, `Kit` 1, invitation link prefix `1.`, `QrPayload` type | 1 | Reject and tell the user to update. |
 | Server protocol | `ServerHello` 1, `Auth` and `CreateSpace` 1 | 1 | The client picks the highest version both support; status 8 if none. |
 | Labels | `/v1` suffix | v1 | A change to a label's inputs or layout makes a new label (`/v2`); labels are never reinterpreted. |
@@ -1030,7 +1052,7 @@ Structures inside headers (bodies, wraps, access ops, records) take their versio
 
 ### 13.1 Location and format
 
-Vector files live in `docs/design/vectors/`, next to this specification, so implementations in any language can use them. The Rust crates read them from there in their tests. Each file is UTF-8 JSON:
+Vector files live in `docs/design/vectors/`, next to this specification, so implementations in any language can use them. The Rust crates generate them in their tests and fail if a checked-in file differs from what they produce; `BELLO_WRITE_VECTORS=1 cargo test --workspace` rewrites them. `docs/design/vectors/check_vectors.py` is an independent implementation (Python standard library only, sharing no code with the Rust crates) that recomputes every output and error code from the inputs; CI runs it. Each file is UTF-8 JSON:
 
 ```json
 {
@@ -1061,26 +1083,29 @@ Vector files live in `docs/design/vectors/`, next to this specification, so impl
 - Randomness (nonces, HPKE encapsulation randomness, epoch keys, seeds) is an explicit input in each case. HPKE cases give the X-Wing encapsulation seed so `enc` is reproducible through the draft's derandomised encapsulation.
 - `valid: false` cases give a stable `error` code, listed in each file's description, that decoders in every language report.
 
-### 13.2 Planned files
+### 13.2 Files
 
-| File | Contents |
-| --- | --- |
-| `cbor.json` | Accepted and rejected encodings for the section 1.2 rules (non-shortest integers, indefinite lengths, unsorted and duplicate keys, floats, tags, trailing bytes, deep nesting) |
-| `padding.json` | `padded_len` and `pad` outputs, including the boundaries 255, 256, powers of two, and unpad rejections |
-| `key-id.json` | Key ids for Ed25519 and X-Wing keys |
-| `hkdf.json` | Every HKDF label in section 4.2 with fixed inputs |
-| `log-entry.json` | Genesis, add device, remove with wraps, rotate, propose, execute; header bytes, body plaintext and ciphertext, signature, entry hash, wraps hash; forgery and no-op cases |
-| `wraps.json` | HPKE base-mode wraps with fixed encapsulation seeds and their `info` bytes |
-| `access-ops.json` | Encodings of every access op and the body-to-ops mapping of section 5.8 |
-| `envelope.json` | Change, snapshot and publish envelopes; content keys; envelope hash; publish ordering |
-| `media.json` | STREAM encryption of small, exact-multiple and multi-segment files; content addresses |
-| `conn-auth.json` | Connection signature payloads and signatures from fixed challenges and exporter values |
-| `pairing.json` | QR payloads, slot contents, HPKE PSK first message, exporter keys, channel messages, transcript hash, signatures |
-| `invitation.json` | Link parsing, mailbox id and keys, associated data, M1 to M3, signature payload, transcript, safety code, confirm QR |
-| `kit.json` | Kit bytes, checksum, QR payload, seed words (once the list is chosen), space lines, recovery key derivation |
-| `server.json` | Frame encodings for every request and response in section 11 |
+Files marked "yes" exist; the rest are planned.
 
-Concrete vector files are generated in encryption chunk 4 (envelopes), once encoding code exists, and extended in chunks 5 to 10 as each protocol is implemented. They are produced by the Rust implementation and cross-checked by an independent script before being checked in. Chunk 1 adds the upstream RFC 9180 and X-Wing draft -11 vectors. The examples in section 16 were computed by hand from the formulas here with an independent script and are not a substitute for the vector files.
+| File | Exists | Contents |
+| --- | --- | --- |
+| `cbor.json` | yes | Accepted and rejected encodings for the section 1.2 rules (non-shortest integers, indefinite lengths, reserved additional information, unsorted and duplicate keys, floats, tags, trailing bytes, deep nesting) |
+| `padding.json` | | `padded_len` and `pad` outputs, including the boundaries 255, 256, powers of two, and unpad rejections |
+| `key-id.json` | yes | Typed keys and key ids for Ed25519 and X-Wing keys, including section 16.2 |
+| `ed25519-keys.json` | yes | Ed25519 public keys accepted and rejected under section 2.1: the RFC 8032 keys, the ed25519-speccheck keys (small-order and mixed-order), the small-order points and the non-canonical encodings `y = p + k`, each rejection with the first rule it breaks |
+| `hkdf.json` | | Every HKDF label in section 4.2 with fixed inputs |
+| `log-entry.json` | | Genesis, add device, remove with wraps, rotate, propose, execute; header bytes, body plaintext and ciphertext, signature, entry hash, wraps hash; forgery and no-op cases |
+| `wraps.json` | | HPKE base-mode wraps with fixed encapsulation seeds and their `info` bytes |
+| `access-ops.json` | | Encodings of every access op and the body-to-ops mapping of section 5.8 |
+| `envelope.json` | yes | Section 16.4 header; change, snapshot and publish envelopes with every intermediate value (commitment, sender id, content key, header, padded length, ciphertext, signature, envelope hash); an `open` case for each check that can fail without membership state; publish ordering |
+| `media.json` | | STREAM encryption of small, exact-multiple and multi-segment files; content addresses |
+| `conn-auth.json` | | Connection signature payloads and signatures from fixed challenges and exporter values |
+| `pairing.json` | | QR payloads, slot contents, HPKE PSK first message, exporter keys, channel messages, transcript hash, signatures |
+| `invitation.json` | | Link parsing, mailbox id and keys, associated data, M1 to M3, signature payload, transcript, safety code, confirm QR |
+| `kit.json` | | Kit bytes, checksum, QR payload, seed words (once the list is chosen), space lines, recovery key derivation |
+| `server.json` | | Frame encodings for every request and response in section 11 |
+
+Encryption chunk 4 (envelopes) added the first vector files, and chunks 5 to 10 extend them as each protocol is implemented. Chunk 1's upstream RFC 9180 and X-Wing draft -11 vectors, and the known answers for the HKDF, HPKE, signature-context and hash labels, are in `crates/bello-crypto/tests/vectors`. The examples in section 16 were computed by hand from the formulas here with an independent script; `key-id.json` and `envelope.json` reproduce 16.2 and 16.4, and `check_vectors.py` checks 16.1 to 16.4 as well.
 
 ## 14. Discrepancies with encryption.md
 
@@ -1118,7 +1143,9 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Size limits** marked "new" in section 1.6, in particular the 4 MiB envelope limit, which the data model design keeps (its [envelope sizes](data-model.md#envelope-sizes) section explains how payloads stay within it and when the limit would be revisited).
 - **Recovery cancellation:** the cancel entry itself carries the removal and new epoch (type 14 with fields 3, 9, 10 and 11).
 - **Server-side document listing** (`ListDocuments`) and space-wide envelope cursors, needed by a new device and not described in the design.
-- **Server rule details fixed in chunk 7:** `add` keys must be valid Ed25519 keys under section 2.1, checked at decoding, so also inside a `propose`; the last-admin rule is judged after all of an entry's ops; lapses take effect after each op; the self-removal rule counts removals by an executed proposal's inner ops; keys added by an executed proposal are sponsored by the proposer; members never remove the recovery key; at most 64 admin proposals pending; `set-flag` must change the flag.
+- **Ed25519 key encoding:** only the canonical encoding of a point in the prime-order subgroup is accepted (section 2.1), stricter than `verify_strict`, so the server and every client accept the same keys and each key has one key id. It is a decoding rule, so it also covers `add` ops inside a `propose`, whose permissions and targets are checked only when executed (section 5.4).
+- **Envelope decoding and opening details** (sections 6.1 and 6.4): device seq 0 is rejected; the outer array and the header's first key are fixed across suites and the suite is read first; the header is decoded within 32 items; a reused device seq is resolved after decryption; publish ordering never rejects; the receiver confirms its epoch key against the header's commitment before decrypting.
+- **Server rule details fixed in chunk 7:** the last-admin rule is judged after all of an entry's ops; lapses take effect after each op; the self-removal rule counts removals by an executed proposal's inner ops; keys added by an executed proposal are sponsored by the proposer; members never remove the recovery key; at most 64 admin proposals pending; `set-flag` must change the flag.
 
 ## 16. Appendix: worked examples
 

@@ -30,7 +30,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - name: Insecure test key wrappers stay out of the app library
+      - name: Test vectors match an independent implementation
+        run: python3 -I docs/design/vectors/check_vectors.py
+      - name: Test-only features stay out of the app library
         run: |
           # Print each package with the features it ends up with, however they
           # were enabled (a dependency edge or the command line).
@@ -41,6 +43,10 @@ jobs:
           fi
           if grep -q 'insecure-test-key-wrappers' <<<"$tree"; then
             echo "::error::bello-ffi's normal build enables bello-core's insecure-test-key-wrappers feature"
+            exit 1
+          fi
+          if grep -q 'known-answer-tests' <<<"$tree"; then
+            echo "::error::bello-ffi's normal build enables bello-crypto's known-answer-tests feature (fixed nonces)"
             exit 1
           fi
 

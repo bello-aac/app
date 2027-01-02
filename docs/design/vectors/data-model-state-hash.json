@@ -1,0 +1,833 @@
+{
+ "spec": "data-model-wire-format",
+ "file_format": 1,
+ "name": "state-hash",
+ "description": "Loro deep values, their encodings and state hashes, SHA-256('bello/state/v1' || 0x00 || encoding). A deep value is JSON with one key naming its type: map (an object), list, string, binary_hex, bool, null, i64 (i64_dec for values above 2^53 - 1), double, or container (a container type Bello doesn't use). Document cases give a document type and its root containers by name; their outputs give the root map the state hash covers (exactly the type's schema roots, absent ones as empty maps). Invalid deep values and documents give the reason the document is invalid: negative-integer, float, unsupported-container, too-deep, unknown-root or root-kind. Invalid encodings give the error a strict decoder of the deep value encoding reports, with the codes of data-model-values.json.",
+ "cases": [
+  {
+   "name": "empty document",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "map": {}
+    }
+   },
+   "outputs": {
+    "encoding_hex": "8101",
+    "depth": 1,
+    "state_hash_hex": "567c7704087b82b8adf71a16377e4c021394fd2a1c20015af56970f989729963"
+   }
+  },
+  {
+   "name": "empty list",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "list": []
+    }
+   },
+   "outputs": {
+    "encoding_hex": "8102",
+    "depth": 1,
+    "state_hash_hex": "934ef55197907ab7662b03ac0f3114b301752f115929d2d98a32727d5ada1a1e"
+   }
+  },
+  {
+   "name": "every scalar",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "list": [
+      {
+       "null": null
+      },
+      {
+       "bool": false
+      },
+      {
+       "bool": true
+      },
+      {
+       "i64": 0
+      },
+      {
+       "i64": 23
+      },
+      {
+       "i64": 24
+      },
+      {
+       "i64_dec": "9223372036854775807"
+      },
+      {
+       "string": ""
+      },
+      {
+       "string": "más"
+      },
+      {
+       "binary_hex": ""
+      },
+      {
+       "binary_hex": "00ff"
+      }
+     ]
+    }
+   },
+   "outputs": {
+    "encoding_hex": "8c02f6f4f5001718181b7fffffffffffffff60646dc3a173404200ff",
+    "depth": 1,
+    "state_hash_hex": "eb3184400f2bc4b188a97a1a956906140e6e33a4e750fcef1a3b8947c4bbba51"
+   }
+  },
+  {
+   "name": "map keys sorted by UTF-8 bytes",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "map": {
+      "😀": {
+       "i64": 8
+      },
+      "": {
+       "i64": 7
+      },
+      "é": {
+       "i64": 6
+      },
+      "b": {
+       "i64": 5
+      },
+      "aa": {
+       "i64": 4
+      },
+      "a": {
+       "i64": 3
+      },
+      "B": {
+       "i64": 2
+      },
+      "": {
+       "i64": 1
+      }
+     }
+    }
+   },
+   "outputs": {
+    "encoding_hex": "910160016142026161036261610461620562c3a90663ee80810764f09f988008",
+    "depth": 1,
+    "state_hash_hex": "25c3ff23d55e7dfe1f520a159e42acf27bfae1caa033103e42d41a288fcf48a5"
+   }
+  },
+  {
+   "name": "map and list of pairs differ: map",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "map": {
+      "a": {
+       "i64": 1
+      }
+     }
+    }
+   },
+   "outputs": {
+    "encoding_hex": "8301616101",
+    "depth": 1,
+    "state_hash_hex": "00bace057abc471864252a365d4a467133c32bffac9c75bd8425dab5da658f36"
+   }
+  },
+  {
+   "name": "map and list of pairs differ: list",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "list": [
+      {
+       "list": [
+        {
+         "string": "a"
+        },
+        {
+         "i64": 1
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "outputs": {
+    "encoding_hex": "82028302616101",
+    "depth": 2,
+    "state_hash_hex": "ee0c558cb98722e97944b7751e0e85779326ef3af7945547a86f90d8feb5fdce"
+   }
+  },
+  {
+   "name": "vocabulary draft",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "map": {
+      "meta": {
+       "map": {
+        "type": {
+         "i64": 1
+        },
+        "schema": {
+         "list": [
+          {
+           "i64": 1
+          },
+          {
+           "i64": 0
+          }
+         ]
+        }
+       }
+      },
+      "board": {
+       "map": {
+        "home_page": {
+         "string": "caireeyuculbogazdinryhi6d4"
+        },
+        "keyboard_page": {
+         "null": null
+        },
+        "colour_scheme": {
+         "string": "fitzgerald"
+        },
+        "auto_return": {
+         "string": "home"
+        },
+        "page_order": {
+         "list": [
+          {
+           "string": "caireeyuculbogazdinryhi6d4"
+          }
+         ]
+        },
+        "schemes": {
+         "map": {}
+        }
+       }
+      },
+      "pages": {
+       "map": {
+        "caireeyuculbogazdinryhi6d4": {
+         "map": {
+          "name": {
+           "map": {
+            "en-GB": {
+             "string": "Home"
+            }
+           }
+          },
+          "kind": {
+           "string": "grid"
+          },
+          "grid": {
+           "list": [
+            {
+             "i64": 4
+            },
+            {
+             "i64": 6
+            }
+           ]
+          },
+          "auto_return": {
+           "string": "inherit"
+          },
+          "colour_scheme": {
+           "string": "inherit"
+          },
+          "cells": {
+           "map": {
+            "ucq2fi5euwtkpkfjvkv2zlnov4": {
+             "map": {
+              "rect": {
+               "list": [
+                {
+                 "i64": 0
+                },
+                {
+                 "i64": 0
+                },
+                {
+                 "i64": 1
+                },
+                {
+                 "i64": 1
+                }
+               ]
+              },
+              "state": {
+               "string": "visible"
+              },
+              "explore": {
+               "bool": false
+              },
+              "label": {
+               "map": {
+                "en-GB": {
+                 "string": "more"
+                },
+                "es": {
+                 "string": "más"
+                }
+               }
+              },
+              "image": {
+               "map": {
+                "media": {
+                 "string": "ypcmlrwhzde4vs6mzxhm7ugr2i"
+                },
+                "crop": {
+                 "null": null
+                },
+                "fit": {
+                 "string": "contain"
+                },
+                "bg": {
+                 "null": null
+                },
+                "pad": {
+                 "i64": 50
+                },
+                "animate": {
+                 "bool": false
+                }
+               }
+              },
+              "actions": {
+               "list": []
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      },
+      "zones": {
+       "map": {}
+      },
+      "links": {
+       "map": {}
+      },
+      "used_by": {
+       "map": {}
+      }
+     }
+    }
+   },
+   "outputs": {
+    "encoding_hex": "8d0165626f6172648d016b6175746f5f72657475726e64686f6d656d636f6c6f75725f736368656d656a6669747a676572616c6469686f6d655f70616765781a636169726565797563756c626f67617a64696e727968693664346d6b6579626f6172645f70616765f66a706167655f6f726465728202781a636169726565797563756c626f67617a64696e7279686936643467736368656d65738101656c696e6b738101646d657461850166736368656d61830201006474797065016570616765738301781a636169726565797563756c626f67617a64696e727968693664348d016b6175746f5f72657475726e67696e68657269746563656c6c738301781a75637132666935657577746b706b666a766b76327a6c6e6f76348d0167616374696f6e738102676578706c6f7265f465696d6167658d0167616e696d617465f4626267f66463726f70f66366697467636f6e7461696e656d65646961781a7970636d6c7277687a6465347673366d7a78686d377567723269637061641832656c6162656c850165656e2d4742646d6f7265626573646dc3a17364726563748502000001016573746174656776697369626c656d636f6c6f75725f736368656d6567696e6865726974646772696483020406646b696e646467726964646e616d65830165656e2d474264486f6d6567757365645f62798101657a6f6e65738101",
+    "depth": 6,
+    "state_hash_hex": "b22f7ab873431dc0e3a91528e458a8858b0da796c06e3573c4773080c4808fb9"
+   }
+  },
+  {
+   "name": "calendar draft, deepest path",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "map": {
+      "templates": {
+       "map": {
+        "caireeyuculbogazdinryhi6d4": {
+         "map": {
+          "name": {
+           "map": {
+            "en-GB": {
+             "string": "School week"
+            }
+           }
+          },
+          "items": {
+           "map": {
+            "ucq2fi5euwtkpkfjvkv2zlnov4": {
+             "map": {
+              "weekday": {
+               "i64": 1
+              },
+              "start": {
+               "string": "09:00"
+              },
+              "words": {
+               "list": [
+                {
+                 "map": {
+                  "label": {
+                   "map": {
+                    "en-GB": {
+                     "string": "swim"
+                    }
+                   }
+                  },
+                  "image": {
+                   "map": {
+                    "media": {
+                     "string": "ypcmlrwhzde4vs6mzxhm7ugr2i"
+                    },
+                    "crop": {
+                     "list": [
+                      {
+                       "i64": 0
+                      },
+                      {
+                       "i64": 0
+                      },
+                      {
+                       "i64": 5000
+                      },
+                      {
+                       "i64": 5000
+                      }
+                     ]
+                    },
+                    "fit": {
+                     "string": "cover"
+                    },
+                    "pad": {
+                     "i64": 0
+                    },
+                    "animate": {
+                     "bool": false
+                    }
+                   }
+                  }
+                 }
+                }
+               ]
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "outputs": {
+    "encoding_hex": "83016974656d706c617465738301781a636169726565797563756c626f67617a64696e727968693664348501656974656d738301781a75637132666935657577746b706b666a766b76327a6c6e6f763487016573746172746530393a3030677765656b6461790165776f7264738202850165696d6167658b0167616e696d617465f46463726f70850200001913881913886366697465636f766572656d65646961781a7970636d6c7277687a6465347673366d7a78686d3775677232696370616400656c6162656c830165656e2d4742647377696d646e616d65830165656e2d47426b5363686f6f6c207765656b",
+    "depth": 9,
+    "state_hash_hex": "57d0dec5e8e4fd452204d4d3776f5314f3ec1765b9f0412a92fbb1719e0df917"
+   }
+  },
+  {
+   "name": "16 levels",
+   "valid": true,
+   "inputs": {
+    "deep_value": {
+     "list": [
+      {
+       "list": [
+        {
+         "list": [
+          {
+           "list": [
+            {
+             "list": [
+              {
+               "list": [
+                {
+                 "list": [
+                  {
+                   "list": [
+                    {
+                     "list": [
+                      {
+                       "list": [
+                        {
+                         "list": [
+                          {
+                           "list": [
+                            {
+                             "list": [
+                              {
+                               "list": [
+                                {
+                                 "list": [
+                                  {
+                                   "list": [
+                                    {
+                                     "null": null
+                                    }
+                                   ]
+                                  }
+                                 ]
+                                }
+                               ]
+                              }
+                             ]
+                            }
+                           ]
+                          }
+                         ]
+                        }
+                       ]
+                      }
+                     ]
+                    }
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "outputs": {
+    "encoding_hex": "8202820282028202820282028202820282028202820282028202820282028202f6",
+    "depth": 16,
+    "state_hash_hex": "b5c1811a1f02a06bb74692290eb97561fdd0240e3c80f80593b0a607761fb224"
+   }
+  },
+  {
+   "name": "negative integer",
+   "valid": false,
+   "inputs": {
+    "deep_value": {
+     "map": {
+      "x": {
+       "i64": -1
+      }
+     }
+    }
+   },
+   "error": "negative-integer"
+  },
+  {
+   "name": "double",
+   "valid": false,
+   "inputs": {
+    "deep_value": {
+     "list": [
+      {
+       "double": 0.5
+      }
+     ]
+    }
+   },
+   "error": "float"
+  },
+  {
+   "name": "text container",
+   "valid": false,
+   "inputs": {
+    "deep_value": {
+     "map": {
+      "note": {
+       "container": "text"
+      }
+     }
+    }
+   },
+   "error": "unsupported-container"
+  },
+  {
+   "name": "17 levels",
+   "valid": false,
+   "inputs": {
+    "deep_value": {
+     "list": [
+      {
+       "list": [
+        {
+         "list": [
+          {
+           "list": [
+            {
+             "list": [
+              {
+               "list": [
+                {
+                 "list": [
+                  {
+                   "list": [
+                    {
+                     "list": [
+                      {
+                       "list": [
+                        {
+                         "list": [
+                          {
+                           "list": [
+                            {
+                             "list": [
+                              {
+                               "list": [
+                                {
+                                 "list": [
+                                  {
+                                   "list": [
+                                    {
+                                     "list": [
+                                      {
+                                       "null": null
+                                      }
+                                     ]
+                                    }
+                                   ]
+                                  }
+                                 ]
+                                }
+                               ]
+                              }
+                             ]
+                            }
+                           ]
+                          }
+                         ]
+                        }
+                       ]
+                      }
+                     ]
+                    }
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "error": "too-deep"
+  },
+  {
+   "name": "media library: absent meta is an empty map, an empty extra root is ignored",
+   "valid": true,
+   "inputs": {
+    "document_type": "media_library",
+    "roots": {
+     "items": {
+      "map": {
+       "ypcmlrwhzde4vs6mzxhm7ugr2i": {
+        "map": {
+         "kind": {
+          "string": "image"
+         }
+        }
+       }
+      }
+     },
+     "accessed": {
+      "list": []
+     }
+    }
+   },
+   "outputs": {
+    "deep_value": {
+     "map": {
+      "meta": {
+       "map": {}
+      },
+      "items": {
+       "map": {
+        "ypcmlrwhzde4vs6mzxhm7ugr2i": {
+         "map": {
+          "kind": {
+           "string": "image"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "encoding_hex": "8501656974656d738301781a7970636d6c7277687a6465347673366d7a78686d3775677232698301646b696e6465696d616765646d6574618101",
+    "depth": 3,
+    "state_hash_hex": "cc44f7ec4a29c0619d1ba58c5f6696a3a2a843ec42be1cd8b92d6c95956637be"
+   }
+  },
+  {
+   "name": "voice: no roots at all",
+   "valid": true,
+   "inputs": {
+    "document_type": "voice",
+    "roots": {}
+   },
+   "outputs": {
+    "deep_value": {
+     "map": {
+      "meta": {
+       "map": {}
+      },
+      "voices": {
+       "map": {}
+      },
+      "pronunciations": {
+       "map": {}
+      },
+      "renders": {
+       "map": {}
+      }
+     }
+    },
+    "encoding_hex": "8901646d65746181016e70726f6e756e63696174696f6e7381016772656e64657273810166766f696365738101",
+    "depth": 2,
+    "state_hash_hex": "50bc90884846483d97230ea12092f45ebf9f05b7f6fe7a43662648f815ad1894"
+   }
+  },
+  {
+   "name": "extra root with content",
+   "valid": false,
+   "inputs": {
+    "document_type": "settings",
+    "roots": {
+     "profile": {
+      "map": {}
+     },
+     "scratch": {
+      "map": {
+       "x": {
+        "bool": true
+       }
+      }
+     }
+    }
+   },
+   "error": "unknown-root"
+  },
+  {
+   "name": "schema root that is a list",
+   "valid": false,
+   "inputs": {
+    "document_type": "calendar",
+    "roots": {
+     "events": {
+      "list": []
+     }
+    }
+   },
+   "error": "root-kind"
+  },
+  {
+   "name": "map keys unsorted",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8501616201616102"
+   },
+   "error": "unsorted-collection"
+  },
+  {
+   "name": "map key duplicated",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8501616101616102"
+   },
+   "error": "duplicate-collection-key"
+  },
+  {
+   "name": "map key not text",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8301416101"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "map with odd length",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "82016161"
+   },
+   "error": "wrong-length"
+  },
+  {
+   "name": "array without marker",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "80"
+   },
+   "error": "wrong-length"
+  },
+  {
+   "name": "unknown marker",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8103"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "marker not an integer",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "82616101"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "CBOR map",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a0"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "integer above i64",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "1b8000000000000000"
+   },
+   "error": "out-of-range"
+  },
+  {
+   "name": "non-minimal integer",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "1817"
+   },
+   "error": "non-minimal"
+  },
+  {
+   "name": "indefinite-length list",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "9f02ff"
+   },
+   "error": "indefinite-length"
+  },
+  {
+   "name": "float",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "fa3f000000"
+   },
+   "error": "forbidden-type"
+  },
+  {
+   "name": "17 levels",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "82028202820282028202820282028202820282028202820282028202820282028202f6"
+   },
+   "error": "too-deep"
+  }
+ ]
+}

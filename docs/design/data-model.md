@@ -182,10 +182,10 @@ A genesis entry that breaks rule 1 makes the whole log invalid: nobody else coul
 | `Id` | 16 random bytes. In Loro documents, the map key or value is 26 characters of lowercase RFC 4648 base32 without padding. In published states, a 16-byte byte string. |
 | `AuthorId` | The author id from the author record in the membership log (16 bytes). |
 | `DeviceKeyId` | A device's content signing key id in that space (16 bytes, the wire format's `device-id`). |
-| `Lang` | BCP 47 language tag, for example `en-GB` or `es`. |
+| `Lang` | BCP 47 language tag, for example `en-GB` or `es`: RFC 5646's `langtag` or `privateuse` form, in canonical case (RFC 5646 section 2.1.1), with no repeated variant or singleton. The core refuses any other tag when a change is made, so each language has one spelling ([exact grammar](data-model-wire-format.md#94-language-tags)). |
 | `LocalText` | A map from `Lang` to a string. In Loro, a nested map, so different languages can be edited concurrently. |
 | `Rect` | `[row, col, rows, cols]`, unsigned integers, zero-based from the top-left cell. One atomic value. |
-| `Area` | `[x, y, w, h]` in units of 1/10,000 of the page or image, for scene hotspots and crops. |
+| `Area` | `[x, y, w, h]` in units of 1/10,000 of the page or image, for scene hotspots and crops. Width and height are at least 1, and the area lies within the page or image: x + w and y + h are at most 10,000. |
 | `Colour` | Unsigned 32-bit `0xRRGGBBAA`. |
 | `ImageRef` | `{media: Id, crop: Area or null, fit: "contain" or "cover", bg: Colour or null, pad: 0 to 200 (per mille of the cell), animate: bool}`. One atomic value. The original image is never altered. `animate` plays an animated image; false shows its first frame. |
 | `CivilDate` | `YYYY-MM-DD`, in the communicator's time zone. |
@@ -197,11 +197,12 @@ In the field tables below, **Map** means a nested Loro map container, **MList** 
 
 ### Encoding published states and hashes
 
-Published states, change, snapshot and publish payloads, and the state hash all use the wire format's deterministic CBOR profile (section 1.2) unchanged: unsigned integer map keys only, no negative integers, no floats, no tags, optional fields omitted, lists non-empty. The data model maps its structures onto that profile as follows.
+Published states, change, snapshot and publish payloads, and the state hash all use the wire format's deterministic CBOR profile (section 1.2) unchanged: unsigned integer map keys only, no negative integers, no floats, no tags, optional fields omitted, lists non-empty. The data model maps its structures onto that profile as follows. The [data model wire format](data-model-wire-format.md) gives the normative CDDL for every published state and the deep value, the decoder rules and the test vectors.
 
 | Data model structure | CBOR encoding |
 | --- | --- |
 | Entity with a field table (page, cell, event, preset group and so on) | Map with the **#** column as keys |
+| Root of a published state, and the named maps in it (`board`, `view`, `profile`, `partner`) | Map keyed by position: containers or fields in the order written in this document, numbered from 1 after leaving out `meta`. `meta` is not published: the publish payload carries the type and schema |
 | Small value structure (Rect, Area, ImageRef, Licence, Provenance, Change, WordRef, WordForm, Step, Preview, place, audio, style, suggestion) | Map keyed by each field's 1-based position in the order written in this document, as for presets and VoiceChoice. Rect and Area stay four-element arrays |
 | Enumerated string value (for example `state`, `kind`, `fit`) | Unsigned integer: the 1-based position of the value in its list in this document ("visible" = 1, "hidden" = 2, "reserved" = 3). A field that holds either an enumerated string or an Id (such as `colour_scheme`) encodes the string as an integer and the Id as a 16-byte byte string |
 | Collection keyed by Id (pages, cells, zones, events, templates, presets, pronunciations) | Array of `[Id as bstr .size 16, value]` pairs, sorted by the key bytes, no duplicate keys |
@@ -209,10 +210,11 @@ Published states, change, snapshot and publish payloads, and the state hash all 
 | Collection keyed by a 16-byte id (`devices`, `team`) | Array of `[bstr .size 16, value]` pairs, sorted by key bytes |
 | Empty collection | Field omitted |
 | Null | Always omitted; an absent field means null |
+| Nullable small value structure with every field null (Licence, style, place, override patch) | Omitted, as null; never an empty map |
 
-**Loro deep value to CBOR**, used for the state hash: a Loro map becomes an array of `[tstr key, value]` pairs sorted by key bytes (so Ids appear as base32 text, as stored); a list or movable list becomes an array; a string becomes `tstr`; binary becomes `bstr`; a bool, a bool; null, `null`; a non-negative `I64` becomes an unsigned integer. A negative `I64`, a `Double`, or a container type Bello doesn't use (text, tree, counter) makes the document invalid. Empty Loro maps and lists encode as empty arrays here: the non-empty rule applies to schema fields in published states, not to the state hash. The **state hash** is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`.
+**Loro deep value to CBOR**, used for the state hash: a Loro map becomes the array `[1, key, value, key, value, ...]`, with text keys sorted by their bytes (so Ids appear as base32 text, as stored); a list or movable list becomes `[2, item, item, ...]`; a string becomes `tstr`; binary becomes `bstr`; a bool, a bool; null, `null`; a non-negative `I64` becomes an unsigned integer. The leading 1 or 2 keeps maps and lists apart, so two different deep values never share an encoding (a plain array of pairs would let the map `{"a": 1}` and the list `[["a", 1]]` collide), and an empty map or list is `[1]` or `[2]`, never an empty array. The deep value doesn't record container kinds: a list and a movable list, or a map container and a plain map value, with the same contents hash alike, so snapshot import (chunks D2 and D10) also checks each container's kind against the schema. The root map holds exactly the document type's schema roots, each present (an absent one as an empty map), so a root Loro created only because a device accessed it doesn't change the hash; another root with content makes the document invalid ([root map](data-model-wire-format.md#71-root-map)). A negative `I64`, a `Double`, a container type Bello doesn't use (text, tree, counter), or nesting deeper than 16 levels also makes the document invalid. The **state hash** is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`.
 
-**Nesting depth.** Pair arrays add a level for every keyed collection. The deepest published path (calendar, overrides, patch, words, WordRef, image, crop) reaches about 15 of the wire format's 16 levels, so chunk D1 tests the maximum depth of every published state and of the state hash input, and keeps new structures within it.
+**Nesting depth.** Pair arrays add a level for every keyed collection in a published state. The deepest published paths (vocabulary pages, cells, forms; calendar templates, items, words, WordRef, image, crop) reach 11 of the wire format's 16 levels, and the deepest state hash input path 9; the [data model wire format](data-model-wire-format.md#8-nesting-depth) lists each. Chunk D1 tests the maximum depth of every published state and of the state hash input, and new structures keep within the limit.
 
 ## Entities
 
@@ -234,7 +236,7 @@ Root containers:
 | Container | Type | Contents |
 | --- | --- | --- |
 | `meta` | Map | `type` = 1, `schema` = `[major, minor]` |
-| `board` | Map | `home_page` (Id), `keyboard_page` (Id or null), `colour_scheme` ("none", "fitzgerald", "goossens" or a custom scheme Id), `auto_return` ("home" or "stay"), `page_order` (MList of page Ids, the authors' page list; not shown to the communicator), `schemes` (Map of Id to value `{name: LocalText, colours: [[pos, Colour]]}`: custom colour schemes mapping a part of speech to a colour) |
+| `board` | Map | `home_page` (Id), `keyboard_page` (Id or null), `colour_scheme` ("none", "fitzgerald", "goossens" or a custom scheme Id), `auto_return` ("home" or "stay"), `page_order` (MList of page Ids, the authors' page list; not shown to the communicator), `schemes` (Map of Id to value `{name: LocalText, colours: {pos: Colour}}`: custom colour schemes mapping each part of speech to a colour) |
 | `pages` | Map of Id to Page | |
 | `zones` | Map of Id to Zone | |
 | `links` | Map of Id to LibraryLink | See [link](#link-library-spaces) |
@@ -397,7 +399,7 @@ Root containers:
 
 **Occurrence key**: `"<template item Id in base32>@<CivilDate>"`.
 
-**Override**: `cancelled` (key 1, bool), `patch` (key 2, a Map holding any of the Event fields 2 to 16 under their field names, so concurrent edits to different fields both survive; published with the Event **#** keys), `change` (key 3, Change or null). Moving one occurrence to another date is a cancel override plus a one-off event on the new date, with change flags on both.
+**Override**: `cancelled` (key 1, bool), `patch` (key 2, a Map holding any of the Event fields 2 to 16 except `change` (13) under their field names, so concurrent edits to different fields both survive; published with the Event **#** keys), `change` (key 3, Change or null). The override's own `change` is the one place for an occurrence's change flag; a patch never carries one. Because null is never encoded, a patch entry that sets a field to null or empty for the occurrence (no picture, no words) is published in key 4, the ascending list of cleared Event field numbers, which never repeats a key of the published patch. Moving one occurrence to another date is a cancel override plus a one-off event on the new date, with change flags on both.
 
 **View settings** (`view`): `default_view` ("now_next", "strip", "day" or "week"), `strip_len` (3 to 5), `look_ahead_days` (0 to 60), `locked` (the communicator can't widen the view), `show_maybe`, `done_display` ("tray" or "in_place"), `announce_days` (default for changes, 0 to 60), `near_minutes` (changes starting within this window need confirmation at publish, 0 to 1,440), `publish_at` (CivilTime or null: the default time for scheduled calendar publishes), `change_card_seconds` (how long a change card shows before the new item replaces Now, 0 to 600). Defaults are set by the product in chunk D8.
 
@@ -887,6 +889,7 @@ Nothing in the model blocks OBF: every OBF board, button, image, sound, link, ac
 | 20 | No unresolved conflict touches a published item | P |
 | 21 | Live-added events are shown only if they pass the live-eligibility rules (including the author's `live` choice) and the display filters | R |
 | 22 | Renders in a voice publish come from devices of authors who could publish | P, and R on author devices |
+| 23 | Required fields that a draft may leave empty are non-empty in a publish: an inline WordRef's `label`, the profile's `languages`, a library link's `pages` ([list](data-model-wire-format.md#92-required-and-optional-fields)) | P |
 
 ### UI open questions: what the model settles and what it leaves
 
