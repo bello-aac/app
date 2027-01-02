@@ -45,6 +45,13 @@ flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backe
 # time on the input, so the cleaner sets its own depth and count limits. No
 # default features (no encoding conversion: the cleaner accepts UTF-8 only).
 quick-xml = { version = "=0.43.0", default-features = false }
+# zstd for the published state in a publish payload (MIT). Pure Rust, so the
+# decoder that reads other devices' publishes is memory safe and needs no C
+# library. Its encoder offers the fastest level (about zstd level 1) and
+# uncompressed frames; the design's level 3 is not implemented, and the
+# output needn't be deterministic, so the fastest level is used (data model,
+# "Publish payload"). The default features keep the frame checksum.
+ruzstd = "=0.9.1"
 # Media keys inside MediaRef zeroize on drop.
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 

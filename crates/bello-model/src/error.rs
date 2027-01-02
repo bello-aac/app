@@ -53,6 +53,15 @@ pub enum DecodeError {
     /// Two fields that exclude each other are both present, such as a field
     /// that an override both patches and clears.
     ConflictingFields,
+
+    // Publish payloads: field 13, the compressed published state.
+    /// Field 13 isn't exactly one zstd frame (RFC 8878) that decodes
+    /// cleanly: a bad frame or block, a dictionary, a skippable frame, a
+    /// checksum that doesn't match, or bytes after the frame.
+    Compression,
+    /// Field 13 decompresses to more than the published state's size bound
+    /// (`publish::MAX_STATE_BYTES`).
+    StateTooLarge,
 }
 
 impl DecodeError {
@@ -74,6 +83,8 @@ impl DecodeError {
             DecodeError::DuplicateCollectionKey => "duplicate-collection-key",
             DecodeError::BadText => "bad-text",
             DecodeError::ConflictingFields => "conflicting-fields",
+            DecodeError::Compression => "bad-compression",
+            DecodeError::StateTooLarge => "state-too-large",
         }
     }
 }

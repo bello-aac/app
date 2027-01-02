@@ -4,7 +4,7 @@
 
 //! The Bello AAC data model: chunk D1 (types and encoding), chunk D2 (the
 //! vocabulary draft on Loro), chunk D3 (the media library) and chunk D4
-//! (change payloads, rebuilds and space creation).
+//! (change payloads, rebuilds and space creation) and chunk D5 (publishing).
 //!
 //! This crate implements `docs/design/data-model.md`; the byte-level rules
 //! are in `docs/design/data-model-wire-format.md`.
@@ -28,6 +28,7 @@
 //! | [`replica`] | Building a document from accepted change envelopes: peer binding checks, holds, quarantine, dependent quarantine, rebuilds |
 //! | [`reapply`] | "Re-apply my changes" for an author's quarantined work |
 //! | [`accepted`] | Routing `bello-log`'s accepted set to each document's replica |
+//! | [`publish`] | Publishing: publish payloads, the published vocabulary state, building and sealing publishes, and choosing which publish a communicator device shows |
 
 /// The wire format's deterministic CBOR profile. Re-exported because
 /// [`Encode`] and [`Decode`] work on its [`Value`](cbor::Value), and so that
@@ -45,6 +46,7 @@ pub mod invariants;
 pub mod media;
 pub mod outbox;
 pub mod peer;
+pub mod publish;
 pub mod reapply;
 pub mod record;
 pub mod replica;

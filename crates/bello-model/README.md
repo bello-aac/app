@@ -14,8 +14,9 @@ The Bello AAC data model, as designed in [the data model](../../docs/design/data
 | `peer` | Peer id derivation (`bello/crdt-peer/v1`), reserved peers, sessions, and `SpaceStore`, the single-writer lock and session records of a space's local store. |
 | `record` | Action records: the compact JSON commit message of every change. |
 | `vocab` | The vocabulary draft: pages, cells, zones, actions and word forms; `VocabularyDraft` with the action API, commit splitting and layout confirmations; invariants 2 to 10; a generated fixture. |
+| `publish` | Publishing (chunk D5): `PublishPayload` with its media records and summary items; zstd for the published state, decompressed within 8 MiB and decoded within 2^20 items (wire format section 9.5); `VocabularyState`, the published vocabulary state, and its projection from the draft. |
 
-`loro` is pinned to exactly 1.21.4 (MIT).
+`loro` is pinned to exactly 1.21.4 (MIT), and `ruzstd` to exactly 0.9.1 (MIT), a pure-Rust zstd.
 
 Peer derivation and the state hash use `bello-crypto`'s typed labelled hashes (`hash::crdt_peer`, `hash::state_hash`).
 
@@ -25,6 +26,7 @@ Peer derivation and the state hash use `bello-crypto`'s typed labelled hashes (`
 - `tests/roundtrip.rs` has property tests: encode and decode are inverse for every type, and any accepted input, including mutated encodings, is the encoding the encoder would write.
 - `tests/depth.rs` builds the deepest path of every published state and checks the 16-level limit and one level beyond, for published states and the state hash input.
 - `tests/vocab_actions.rs` covers each action, its record, and each write-time invariant refusing a change; `tests/vocab_layout.rs` the layout confirmations; `tests/vocab_merge.rs` concurrent edits from two peers; `tests/vocab_split.rs` commit splitting on the 5,000-cell fixture; `tests/vocab_proptest.rs` random action sequences and merges.
+- `tests/publish_vectors.rs` checks the published vocabulary state and publish payloads against `data-model-publish.json`; `tests/publish_state.rs` measures the fixture's published state against the receivers' bounds.
 - `tests/walker.rs` checks the walker (depth limit, unsupported containers, rebuild against snapshot), and `tests/loro_confirmations.rs` the Loro behaviour the design relies on.
 
 ## Benchmarks
