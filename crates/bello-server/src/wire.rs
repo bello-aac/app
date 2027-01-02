@@ -87,13 +87,13 @@ impl From<ShapeError> for WireError {
 
 /// Envelope decode errors keep the statuses the server has always given
 /// them: too large, unsupported suite, and malformed for everything else.
-impl From<EnvelopeDecodeError> for WireError {
-    fn from(e: EnvelopeDecodeError) -> Self {
-        match e {
-            EnvelopeDecodeError::TooLarge => WireError::TooLarge,
-            EnvelopeDecodeError::UnsupportedSuite(_) => WireError::Unsupported,
-            e => WireError::Malformed(e.code()),
-        }
+/// A function rather than a `From` impl, so [`WireError`] can move to a
+/// shared crate without it.
+fn envelope_error(e: EnvelopeDecodeError) -> WireError {
+    match e {
+        EnvelopeDecodeError::TooLarge => WireError::TooLarge,
+        EnvelopeDecodeError::UnsupportedSuite(_) => WireError::Unsupported,
+        e => WireError::Malformed(e.code()),
     }
 }
 
@@ -449,9 +449,22 @@ pub struct LogHeader {
 }
 
 impl LogHeader {
-    /// Decodes `header_bytes` strictly.
+    /// Decodes `header_bytes` strictly, in the order of section 5.2, the
+    /// same as for envelope headers (section 6.4): the suite, if the map's
+    /// first key is 1 holding an unsigned integer, so a later suite is
+    /// reported as unsupported whatever else the header contains; then the
+    /// whole header under the CBOR profile within [`CLIENT_LIMITS`]; then
+    /// unknown keys; then each field in key order.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut d = Decoder::new(bytes);
+        if let Ok(1..) = d.map_len()
+            && let (Ok(1), Ok(suite)) = (d.map_key(None), d.uint())
+            && suite != SUITE
+        {
+            return Err(WireError::Unsupported);
+        }
         let mut m = bello_cbor::decode_with_limits(bytes, CLIENT_LIMITS)?.into_map()?;
+        m.only(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])?;
         if m.required(1)?.into_uint()? != SUITE {
             return Err(WireError::Unsupported);
         }
@@ -664,10 +677,17 @@ pub fn check_wraps(wraps_bytes: &[u8]) -> Result<(), WireError> {
 /// Decodes an `Envelope` (section 6.1) that arrived as a nested item, with
 /// `bello-envelope`'s keyless decoder: the decoding half of the clients'
 /// opening check 1, size limit and suite included. Accepted encodings are
-/// canonical, so re-encoding the item gives exactly the bytes received.
-pub fn decode_envelope(v: &Value) -> Result<Envelope, WireError> {
-    let bytes = bello_cbor::encode(v)?;
-    Ok(Envelope::decode(&bytes)?)
+/// canonical, so re-encoding the item gives exactly the bytes received. The
+/// item is dropped once encoded, and the envelope keeps that encoding
+/// without copying it again.
+pub fn decode_envelope(v: Value) -> Result<Envelope, WireError> {
+    // Checked before encoding, so an oversized item is never copied.
+    if bello_cbor::encoded_len(&v) > MAX_ENVELOPE {
+        return Err(WireError::TooLarge);
+    }
+    let bytes = bello_cbor::encode(&v)?;
+    drop(v);
+    Envelope::decode_vec(bytes).map_err(envelope_error)
 }
 
 #[cfg(test)]
@@ -712,7 +732,7 @@ mod tests {
         bytes.extend([0u8; 24]);
         bytes.extend(h("0c01"));
         assert_eq!(bytes.len(), 164);
-        let env = decode_envelope(&envelope_value(bytes)).unwrap();
+        let env = decode_envelope(envelope_value(bytes)).unwrap();
         let header = env.header();
         assert_eq!(header.kind.publish_counter(), Some(1));
         assert_eq!(header.log_position.seq, 5);
@@ -798,6 +818,34 @@ mod tests {
         assert_eq!(
             LogHeader::decode(&bello_cbor::encode(&v).unwrap()),
             Err(WireError::Unsupported)
+        );
+
+        // The suite is read first: a later suite is unsupported even if the
+        // rest of the header is broken or followed by other bytes.
+        let mut suite2 = bello_cbor::decode(&header().encode()).unwrap();
+        if let Value::Map(ref mut fields) = suite2 {
+            fields[0].1 = Value::Uint(2);
+        }
+        let suite2 = bello_cbor::encode(&suite2).unwrap();
+        let mut broken = suite2.clone();
+        broken[4] = 0xff; // a break byte where field 2's value starts
+        for bytes in [[&suite2[..], &[0x00]].concat(), broken] {
+            assert_eq!(LogHeader::decode(&bytes), Err(WireError::Unsupported));
+        }
+        // The map head itself must fit the input, as for any map.
+        assert_eq!(
+            LogHeader::decode(&[0xa2, 0x01, 0x02]),
+            Err(WireError::Malformed("truncated"))
+        );
+        // But only when key 1 comes first: a key 0 before suite 2 is an
+        // unknown key, whatever the suite.
+        let mut v = bello_cbor::decode(&suite2).unwrap();
+        if let Value::Map(ref mut fields) = v {
+            fields.insert(0, (0, Value::Uint(0)));
+        }
+        assert_eq!(
+            LogHeader::decode(&bello_cbor::encode(&v).unwrap()),
+            Err(WireError::Malformed("unknown-key"))
         );
 
         // An unknown field.
@@ -919,7 +967,7 @@ mod tests {
             if let Some(c) = counter {
                 f.push((12, Value::Uint(c)));
             }
-            decode_envelope(&envelope_value(encode(&Value::Map(f))))
+            decode_envelope(envelope_value(encode(&Value::Map(f))))
         };
         assert!(base(1, None).is_ok());
         assert!(base(3, Some(1)).is_ok());
@@ -950,17 +998,36 @@ mod tests {
                 (11, Value::Bytes(vec![0; 24])),
             ]))
         };
-        assert!(decode_envelope(&envelope_value(header(1))).is_ok());
+        assert!(decode_envelope(envelope_value(header(1))).is_ok());
         assert_eq!(
-            decode_envelope(&envelope_value(header(2))),
+            decode_envelope(envelope_value(header(2))),
             Err(WireError::Unsupported)
         );
+        // The suite is read first (section 6.4): a header starting with
+        // suite 2 is unsupported even if the rest is broken or followed by
+        // other bytes.
+        let mut broken = header(2);
+        broken[4] = 0xff; // a break byte as the kind
+        for bytes in [[header(2), vec![0x00]].concat(), broken] {
+            assert_eq!(
+                decode_envelope(envelope_value(bytes)),
+                Err(WireError::Unsupported)
+            );
+        }
+        // A key 0 before suite 2 is malformed: the suite is only read first
+        // when key 1 comes first.
+        let mut key0 = vec![0xac, 0x00, 0x00];
+        key0.extend_from_slice(&header(2)[1..]);
+        assert!(matches!(
+            decode_envelope(envelope_value(key0)),
+            Err(WireError::Malformed(_))
+        ));
         let big = Value::Array(vec![
             Value::Bytes(header(1)),
             Value::Bytes(vec![0; MAX_ENVELOPE]),
             Value::Bytes(vec![0; 64]),
         ]);
-        assert_eq!(decode_envelope(&big), Err(WireError::TooLarge));
+        assert_eq!(decode_envelope(big), Err(WireError::TooLarge));
         for bad in [
             Value::Uint(1),
             Value::Array(vec![Value::Bytes(header(1)), Value::Bytes(vec![])]),
@@ -973,7 +1040,7 @@ mod tests {
             envelope_value(vec![0x18]),
         ] {
             assert!(
-                matches!(decode_envelope(&bad), Err(WireError::Malformed(_))),
+                matches!(decode_envelope(bad.clone()), Err(WireError::Malformed(_))),
                 "{bad:?}"
             );
         }

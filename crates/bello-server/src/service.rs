@@ -641,7 +641,7 @@ impl Service {
         // Decoded by bello-envelope, as clients decode it (opening check 1);
         // the checks after it are the honest server's extra ones (wire
         // format 11.4, type 5).
-        let env = decode_envelope(&body.required(1)?)?;
+        let env = decode_envelope(body.required(1)?)?;
         body.finish()?;
         let h = env.header();
         if h.space_id.0 != s.space {

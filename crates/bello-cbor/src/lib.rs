@@ -24,8 +24,9 @@
 //! already encoded, and [`encoded_len`] gives a value's encoded length without
 //! encoding it. Schema checks (which keys a map may hold, fixed sizes, enum
 //! values) belong to the structure being decoded; [`Fields`] and
-//! [`MapReader`] help with the map part, and the owned accessors
-//! ([`Value::into_uint`] and the others) with the rest.
+//! [`MapReader`] help with the map part (they differ in where an unknown key
+//! is reported, which sets a structure's check order), and the owned
+//! accessors ([`Value::into_uint`] and the others) with the rest.
 //!
 //! Untrusted input: a [`Value`] tree can take about 40 times the size of its
 //! encoding, so [`decode_with_limits`] bounds the number of items (failing
@@ -739,8 +740,13 @@ impl Writer {
         self
     }
 
-    /// A whole value, checked as [`encode`] checks it, at the top level of
-    /// nesting. On failure nothing is written.
+    /// A whole value, checked as [`encode`] checks it. On failure nothing is
+    /// written.
+    ///
+    /// The depth check counts from 1 at this value, not from the containers
+    /// already opened around it with [`Writer::array`] or [`Writer::map`]: a
+    /// caller writing it inside open containers must keep the value's depth
+    /// ([`Value::depth`]) plus their number within 16 levels.
     pub fn value(&mut self, value: &Value) -> Result<&mut Self, Error> {
         let start = self.out.len();
         if let Err(e) = self.item(value, 1) {
@@ -812,7 +818,9 @@ pub enum FieldError {
 /// Ask for each key the schema defines, in ascending order, with
 /// [`Fields::required`] or [`Fields::optional`], then call
 /// [`Fields::finish`]. Any key the caller didn't ask for is reported as
-/// [`FieldError::Unknown`].
+/// [`FieldError::Unknown`]: by the first request for a larger key, so
+/// interleaved with the caller's own checks on the fields before it, or by
+/// `finish` if it is above every key asked for.
 pub struct Fields<'a> {
     entries: &'a [(u64, Value)],
     next: usize,
@@ -949,31 +957,59 @@ impl Value {
     /// A [`MapReader`] over the map's entries.
     pub fn into_map(self) -> Result<MapReader, ShapeError> {
         match self {
-            Value::Map(entries) => Ok(MapReader { entries }),
+            Value::Map(entries) => Ok(MapReader::new(entries)),
             _ => Err(ShapeError::UnexpectedType),
         }
     }
 }
 
-/// Takes a map's values by key, in any order, moving them out, and refuses
-/// the keys nobody took when finished.
+/// Takes a map's values by key, in any order, moving them out.
 ///
-/// It differs from [`Fields`] in when an unknown key is reported. `Fields`
-/// is asked in ascending key order and fails as soon as it passes a key it
-/// wasn't asked for, which suits a design that puts the unknown-key check
-/// first. `MapReader` reports unknown keys only at [`MapReader::finish`], so
-/// the checks a structure makes on the fields it knows (a suite number, a
-/// size limit) run first, whatever other keys are present.
+/// Where an unknown key is reported is the caller's choice, which sets the
+/// structure's check order:
+///
+/// - [`MapReader::only`], called before reading any field, reports an
+///   unknown key before any field check (the order the sync server uses
+///   for log headers, and the data model's published states require);
+/// - otherwise [`MapReader::finish`] reports it after every check the
+///   structure makes on the fields it knows (a size limit, say), whatever
+///   other keys are present.
+///
+/// [`Fields`], by contrast, reports an unknown key when a larger key is asked
+/// for. The data model crate keeps its own schema reader for now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapReader {
-    entries: Vec<(u64, Value)>,
+    /// In ascending key order; `None` once taken.
+    entries: Vec<(u64, Option<Value>)>,
 }
 
 impl MapReader {
+    /// A reader over `entries`. Decoded maps are already in ascending key
+    /// order; others are sorted (stably) so lookups can bisect.
+    fn new(mut entries: Vec<(u64, Value)>) -> Self {
+        entries.sort_by_key(|&(k, _)| k);
+        Self {
+            entries: entries.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+        }
+    }
+
+    /// Fails with the smallest key not yet taken that is not in `known`.
+    /// Call it first to check for unknown keys before any field.
+    pub fn only(&self, known: &[u64]) -> Result<(), ShapeError> {
+        match self
+            .entries
+            .iter()
+            .find(|(k, v)| v.is_some() && !known.contains(k))
+        {
+            Some((k, _)) => Err(ShapeError::UnknownKey(*k)),
+            None => Ok(()),
+        }
+    }
+
     /// Removes and returns the value of `key`, or `None` if it is absent.
     pub fn optional(&mut self, key: u64) -> Option<Value> {
-        let i = self.entries.iter().position(|(k, _)| *k == key)?;
-        Some(self.entries.remove(i).1)
+        let i = self.entries.binary_search_by_key(&key, |&(k, _)| k).ok()?;
+        self.entries[i].1.take()
     }
 
     /// Removes and returns the value of `key`, which must be present.
@@ -983,10 +1019,7 @@ impl MapReader {
 
     /// Fails with the smallest key not taken, if any.
     pub fn finish(self) -> Result<(), ShapeError> {
-        match self.entries.iter().map(|(k, _)| *k).min() {
-            Some(k) => Err(ShapeError::UnknownKey(k)),
-            None => Ok(()),
-        }
+        self.only(&[])
     }
 }
 
@@ -1260,6 +1293,33 @@ mod tests {
             .unwrap();
         assert_eq!(m.required(5), Ok(Value::Uint(5)));
         assert_eq!(m.finish(), Err(ShapeError::UnknownKey(0)));
+    }
+
+    #[test]
+    fn map_reader_only_checks_unknown_keys_up_front() {
+        let map = Value::Map(vec![(1, Value::Null), (4, Value::Null), (7, Value::Null)]);
+        let mut m = map.into_map().unwrap();
+        assert_eq!(m.only(&[1, 4, 7]), Ok(()));
+        assert_eq!(m.only(&[7, 1, 4, 9]), Ok(()));
+        assert_eq!(m.only(&[1, 7]), Err(ShapeError::UnknownKey(4)));
+        assert_eq!(m.only(&[]), Err(ShapeError::UnknownKey(1)));
+        // Keys already taken don't count.
+        m.required(1).unwrap();
+        assert_eq!(m.only(&[4, 7]), Ok(()));
+        assert_eq!(m.only(&[7]), Err(ShapeError::UnknownKey(4)));
+    }
+
+    #[test]
+    fn map_reader_sorts_a_map_that_was_not_decoded() {
+        let map = Value::Map(vec![
+            (9, Value::Uint(9)),
+            (2, Value::Uint(2)),
+            (5, Value::Uint(5)),
+        ]);
+        let mut m = map.into_map().unwrap();
+        assert_eq!(m.required(2), Ok(Value::Uint(2)));
+        assert_eq!(m.required(9), Ok(Value::Uint(9)));
+        assert_eq!(m.finish(), Err(ShapeError::UnknownKey(5)));
     }
 
     #[test]

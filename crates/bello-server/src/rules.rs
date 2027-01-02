@@ -31,7 +31,9 @@ pub const PROPOSAL_DELAY: u64 = 259_200;
 /// block a kit recovery.
 pub const MAX_PENDING_PROPOSALS: usize = 64;
 /// Most cancelled, executed or lapsed proposals the server keeps, the
-/// latest by proposing seq. Older ones are dropped: no rule needs them.
+/// latest by proposing seq, besides the latest recovery proposal (kept for
+/// the over-quota recovery limit). Older ones are dropped: no rule needs
+/// them.
 pub const KEPT_RESOLVED_PROPOSALS: usize = 64;
 
 /// Limits an operator may tighten.
@@ -567,9 +569,10 @@ fn lapse_proposals(state: &mut SpaceState, executing: Option<usize>) {
     }
 }
 
-/// Keeps every pending proposal and the [`KEPT_RESOLVED_PROPOSALS`] latest
-/// resolved ones, so the state stays bounded. Proposals are held in log
-/// order, so the latest are at the end.
+/// Keeps every pending proposal, the latest recovery proposal whatever its
+/// state, and the [`KEPT_RESOLVED_PROPOSALS`] latest other resolved ones, so
+/// the state stays bounded. Proposals are held in log order, so the latest
+/// are at the end.
 fn prune_proposals(state: &mut SpaceState) {
     // The latest recovery proposal is always kept: the server uses its
     // receive time to limit kit recoveries on a space over quota.

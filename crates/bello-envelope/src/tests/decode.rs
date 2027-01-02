@@ -35,8 +35,12 @@ fn set(map: &mut [(u64, Value)], key: u64, value: Value) {
     map.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
 }
 
+/// The error from [`Envelope::decode`], checking that
+/// [`Envelope::decode_vec`] gives the same one.
 fn decode_err(bytes: &[u8]) -> DecodeError {
-    Envelope::decode(bytes).expect_err("must not decode")
+    let e = Envelope::decode(bytes).expect_err("must not decode");
+    assert_eq!(Envelope::decode_vec(bytes.to_vec()), Err(e));
+    e
 }
 
 /// Wire format section 16.4: a publish header with suite 1, kind 3, the
@@ -105,6 +109,17 @@ fn decode_round_trips_exact_bytes() {
     let decoded = Envelope::decode(&bytes).unwrap();
     assert_eq!(decoded, envelope);
     assert_eq!(decoded.to_bytes(), bytes);
+}
+
+#[test]
+fn decode_vec_keeps_the_callers_bytes() {
+    let bytes = sample().to_bytes();
+    let pointer = bytes.as_ptr();
+    let decoded = Envelope::decode_vec(bytes.clone()).unwrap();
+    assert_eq!(decoded, Envelope::decode(&bytes).unwrap());
+    let owned = bytes;
+    let decoded = Envelope::decode_vec(owned).unwrap();
+    assert!(core::ptr::eq(decoded.as_bytes().as_ptr(), pointer));
 }
 
 #[test]
