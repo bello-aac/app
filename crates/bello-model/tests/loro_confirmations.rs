@@ -247,6 +247,20 @@ fn lamport_values_are_recomputed_on_import() {
     assert!(parked.import(&inflated).unwrap().pending.is_some());
     parked.import(&first).unwrap();
     assert_eq!(lamport_at(&parked, ID::new(1, 1)), 1);
+
+    // The batch imports, in either order.
+    for blobs in [
+        vec![first.clone(), inflated.clone()],
+        vec![inflated.clone(), first.clone()],
+    ] {
+        let batch = new_doc(PeerId::new(5).unwrap());
+        batch.import_batch(&blobs).unwrap();
+        assert_eq!(lamport_at(&batch, ID::new(1, 1)), 1);
+        let detailed = new_doc(PeerId::new(6).unwrap());
+        let d = detailed.import_batch_detailed(&blobs).unwrap();
+        assert!(d.rollback_error.is_none());
+        assert_eq!(lamport_at(&detailed, ID::new(1, 1)), 1);
+    }
 }
 
 #[test]
