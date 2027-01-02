@@ -12,6 +12,11 @@
 //! only the server can check). This module adds what is the server's own:
 //! the `CreateSpace` connection signature and the mapping of each refusal to
 //! a status and detail code.
+//!
+//! The server must append only through this module's [`check_append`],
+//! which enforces the 72-hour delay (`Delay::Enforced`). Calling
+//! `bello_log::rules::check_append` directly with `Delay::Unchecked`, the
+//! clients' mode, would let a proposal execute early.
 
 use bello_crypto::SpaceId as CryptoSpaceId;
 use bello_crypto::sign::SignedPayload;
@@ -74,9 +79,6 @@ impl From<RuleError> for Refusal {
             RuleError::RecoveryShape => Detail::RecoveryShape,
             RuleError::RecoveryPending => Detail::RecoveryPending,
             RuleError::TooManyProposals => Detail::TooManyProposals,
-            // RuleError is non-exhaustive: a rule added there must be mapped
-            // here, and until then is reported as malformed.
-            _ => Detail::Malformed,
         };
         let status = match e.kind() {
             RuleErrorKind::Conflict => Status::Conflict,

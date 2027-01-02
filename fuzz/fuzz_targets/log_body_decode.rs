@@ -12,6 +12,6 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(body) = LogBody::decode(data) {
-        assert_eq!(body.encode().unwrap(), data);
+        assert_eq!(&body.encode().unwrap()[..], data);
     }
 });

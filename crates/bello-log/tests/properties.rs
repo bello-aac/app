@@ -265,6 +265,14 @@ fn check_invariants(w: &World) {
     }
 }
 
+/// `PROPTEST_CASES` overrides the default case count.
+fn cases(default: u32) -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 fn run(steps: Vec<(u8, u8, u8, u8)>) {
     let admin = Dev::author();
     let a = random();
@@ -312,6 +320,12 @@ fn run(steps: Vec<(u8, u8, u8, u8)>) {
                 let mut d = w.draft(new_epoch, body.clone());
                 if new_epoch {
                     d.body.key_link = Some(w.link());
+                }
+                // Sometimes the garbage entry's header also removes its
+                // own signer from the server's list (the valid log keeps
+                // it, and must still be able to remove it later).
+                if garbage && step.2 % 2 == 0 {
+                    d.ops = vec![AccessOp::Remove(signer_dev.id())];
                 }
                 let key = w.key(d.body_epoch);
                 let signer_key = signer_dev.signer();
@@ -375,7 +389,7 @@ fn run(steps: Vec<(u8, u8, u8, u8)>) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 48, failure_persistence: None, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(48), failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
     fn any_sequence_gives_one_membership(steps in proptest::collection::vec(any::<(u8, u8, u8, u8)>(), 1..24)) {

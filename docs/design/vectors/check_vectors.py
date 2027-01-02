@@ -12,6 +12,12 @@ encryption-wire-format.md, RFC 8949 (CBOR), RFC 8032 (Ed25519), RFC 8439
 XChaCha20-Poly1305) and RFC 5869 (HKDF). It shares no code with the Rust
 crates, so a mistake in either shows up as a mismatch.
 
+Not yet checked independently: the mapping from a log body to the access
+operations its header must carry, and the classification of entries that
+needs log state (the server rules, the permission matrix). log-entry.json
+covers only what needs no state; the rest is tested in the Rust crates until
+vectors for it are added before the external audit.
+
 One thing is mirrored rather than derived independently: which error code
 is reported when an input breaks several rules at once. The specification
 fixes the order of the envelope checks, but the order in which a CBOR decoder

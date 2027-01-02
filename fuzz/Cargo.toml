@@ -55,3 +55,10 @@ path = "fuzz_targets/log_body_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "log_append"
+path = "fuzz_targets/log_append.rs"
+test = false
+doc = false
+bench = false
