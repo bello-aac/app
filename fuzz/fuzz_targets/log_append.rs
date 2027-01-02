@@ -20,7 +20,7 @@ use bello_log::body::{
     AuthorRecord, DeviceRecord, EntryType, LogBody, PublishRules, Role, SpaceKind,
     SpaceSettings, Transcript, TranscriptKind,
 };
-use bello_log::entry::{EntryDraft, Wrap, encode_wraps};
+use bello_log::entry::{EntryDraft, build_wraps};
 use bello_log::wire::LogEntry;
 use bello_log::{Arrival, MembershipLog};
 use libfuzzer_sys::fuzz_target;
@@ -50,17 +50,10 @@ fn append(log: &mut MembershipLog, signer: &(SigningKey, DeviceRecord), body: Lo
     let (signer, record) = signer;
     let id = record.device_id();
     let p = log.prepare(id, &body).unwrap();
-    let wraps = p.wrap_recipients.map(|r| {
-        encode_wraps(
-            r.into_iter()
-                .map(|recipient| Wrap {
-                    recipient,
-                    enc: vec![0; 1120],
-                    ct: [0; 48],
-                })
-                .collect(),
-        )
-        .unwrap()
+    let key = EpochKey::from_secret_bytes(&[0x10 + p.body_epoch as u8; 32]);
+    let wraps = p.wrap_keys.as_ref().map(|keys| {
+        let recipients: Vec<_> = keys.iter().map(|(id, k)| (*id, &**k)).collect();
+        build_wraps(&SPACE, p.seq, &p.prev_hash, p.body_epoch, &key, &recipients).unwrap()
     });
     let draft = EntryDraft {
         space_id: SPACE,
@@ -72,7 +65,6 @@ fn append(log: &mut MembershipLog, signer: &(SigningKey, DeviceRecord), body: Lo
         body,
         wraps,
     };
-    let key = EpochKey::from_secret_bytes(&[0x10 + p.body_epoch as u8; 32]);
     let entry = draft.seal(&key, signer).unwrap();
     log.append(entry.clone(), Arrival::default(), &keys()).unwrap();
     entry

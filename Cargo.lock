@@ -322,6 +322,7 @@ name = "bello-log"
 version = "0.0.0"
 dependencies = [
  "bello-cbor",
+ "bello-core",
  "bello-crypto",
  "bello-envelope",
  "hex",

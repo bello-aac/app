@@ -24,12 +24,15 @@
 //! member can freeze the log. Acceptance depends only on the entries, so
 //! every device that verifies the same log reaches the same membership.
 
+use std::sync::Arc;
+
 use bello_crypto::SpaceId as CryptoSpaceId;
+use bello_crypto::hpke::KemPublicKey;
 use bello_crypto::kdf::{self, EpochKeyId};
-use bello_envelope::EpochKeys;
 
 use crate::body::LogBody;
-use crate::entry::{open_body, wrap_recipients};
+use crate::entry::{open_body, wrap_recipients, wraps_match};
+use crate::epochs::LogKeys;
 use crate::membership::{DeviceHistory, History, Membership};
 use crate::rules::{self, Delay, KeyLimits, PROPOSAL_DELAY, RuleError};
 use crate::state::SpaceState;
@@ -213,9 +216,10 @@ pub enum Rejection {
         /// The seq expected next.
         expected: u64,
     },
-    /// This device holds no key for the entry's body epoch yet. Try again
-    /// once it does (encryption chunk 6 unwraps keys). A device removed by
-    /// the entry never will.
+    /// This device holds no key for the entry's body epoch yet: a joining
+    /// device that hasn't walked the key history chain from its first wrap
+    /// (`Keyring::join`), or a device removed by the entry, which never
+    /// will. A member's own wrap, good or bad, always decides the entry.
     NeedKey {
         /// The body epoch.
         epoch: u64,
@@ -434,7 +438,7 @@ impl MembershipLog {
         &mut self,
         bytes: &[u8],
         arrival: Arrival,
-        keys: &dyn EpochKeys,
+        keys: &dyn LogKeys,
     ) -> Result<EntryStatus, Rejection> {
         match LogEntry::decode(bytes) {
             Ok(entry) => self.append(entry, arrival, keys),
@@ -453,13 +457,15 @@ impl MembershipLog {
     }
 
     /// Appends the next served entry: the forgery test, then the valid
-    /// log's membership, then the body. `keys` supplies the body epoch's
-    /// key; it is checked against the header's commitment before use.
+    /// log's membership, then the wraps and the body. `keys` supplies the
+    /// body epoch's key, checked against the header's commitment before use,
+    /// and what this device found in its own wrap (a device appends through
+    /// [`crate::epochs::Keyring::append`], which opens the wrap first).
     pub fn append(
         &mut self,
         entry: LogEntry,
         arrival: Arrival,
-        keys: &dyn EpochKeys,
+        keys: &dyn LogKeys,
     ) -> Result<EntryStatus, Rejection> {
         if self.refused {
             return Err(Rejection::Refused);
@@ -560,7 +566,7 @@ impl MembershipLog {
         &self,
         entry: &LogEntry,
         hash: Hash32,
-        keys: &dyn EpochKeys,
+        keys: &dyn LogKeys,
     ) -> Result<Classified, Rejection> {
         let h = &entry.header;
         let genesis = h.seq == 0;
@@ -587,9 +593,21 @@ impl MembershipLog {
         if !genesis && self.omits_own_wrap(entry, wraps.as_deref()) {
             return invalid(Invalid::Wraps);
         }
-        let key = keys.epoch_key(h.body_epoch).ok_or(Rejection::NeedKey {
-            epoch: h.body_epoch,
-        })?;
+        // The body epoch key (wire format section 5.3): held, or opened from
+        // this device's own wrap. A bad own wrap, or an entry starting an
+        // epoch that the chain walked when joining passes over, decides the
+        // entry without its body, exactly as devices holding the key find.
+        let Some(key) = keys.body_key(h.body_epoch, &h.epoch_key_id) else {
+            if keys.wrap_fault(&hash).is_some() {
+                return invalid(Invalid::Wraps);
+            }
+            if h.new_epoch && keys.skipped(h.body_epoch) {
+                return invalid(Invalid::Unreadable);
+            }
+            return Err(Rejection::NeedKey {
+                epoch: h.body_epoch,
+            });
+        };
         let space = CryptoSpaceId(self.space_id);
         if kdf::epoch_key_id(&key, &space, h.body_epoch).0 != h.epoch_key_id {
             return Err(Rejection::KeyMismatch {
@@ -620,7 +638,12 @@ impl MembershipLog {
             validate::validate(&self.membership, &ctx, &body)
         };
         match result {
-            Ok(outcome) => Ok(Classified::Valid(Box::new(outcome))),
+            // Every wrap must be its derivation from the key, which every
+            // holder of the key checks alike (wire format section 5.3).
+            Ok(outcome) => match &outcome.wrap_keys {
+                Some(wrap_keys) if !wraps_match(entry, &key, wrap_keys) => invalid(Invalid::Wraps),
+                _ => Ok(Classified::Valid(Box::new(outcome))),
+            },
             Err(reason) => invalid(reason),
         }
     }
@@ -832,6 +855,7 @@ impl MembershipLog {
             new_epoch: outcome.new_epoch,
             ops: outcome.ops,
             wrap_recipients: outcome.wraps.map(|w| w.into_iter().collect()),
+            wrap_keys: outcome.wrap_keys,
         })
     }
 
@@ -932,6 +956,9 @@ pub struct Prepared {
     pub ops: Vec<crate::wire::AccessOp>,
     /// Who the wraps must be addressed to, in order, or `None` for no wraps.
     pub wrap_recipients: Option<Vec<KeyId>>,
+    /// The same recipients with their KEM public keys, which the wraps are
+    /// made for.
+    pub wrap_keys: Option<Vec<(KeyId, Arc<KemPublicKey>)>>,
 }
 
 static EMPTY_VIEW: SpaceState = SpaceState {

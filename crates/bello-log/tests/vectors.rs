@@ -15,8 +15,8 @@
 //! The Python script is an independent implementation (standard library
 //! only) that recomputes every output and error from the inputs.
 //!
-//! In `log-entry.json`, wraps carry placeholder contents with real
-//! recipients; none of its checks open them. `wraps.json` has real wraps.
+//! Entries carry real wraps, derived from the epoch key; `wraps.json` has
+//! every intermediate value of a wrap.
 
 mod common;
 
@@ -31,7 +31,7 @@ use bello_envelope::memory::MemoryEpochKeys;
 use bello_log::body::{
     Cut, DeviceRecord, EntryType, KeyHistoryLink, LogBody, Role, TranscriptKind,
 };
-use bello_log::entry::{EntryDraft, Wrap, encode_wraps, open_body};
+use bello_log::entry::{EntryDraft, Wrap, build_wraps, encode_wraps, open_body};
 use bello_log::wire::{LogEntry, ProposalRef, WireError, sha256, wraps_hash};
 use bello_log::{Arrival, EntryStatus, MembershipLog};
 use common::{author_record, placeholder_wraps};
@@ -93,6 +93,15 @@ impl Fixed {
     }
 }
 
+/// The KEM key seed of the `Fixed` device whose KEM key id is `id`.
+fn kem_seed_of(id: &[u8; 16]) -> [u8; 32] {
+    (1..=8)
+        .map(Fixed::new)
+        .find(|f| key_id_xwing(&f.kem.public_key().unwrap()).0 == *id)
+        .map(|f| *f.kem.to_secret_bytes())
+        .expect("a fixed device")
+}
+
 fn error_code(e: WireError) -> &'static str {
     match e {
         WireError::Malformed(_) => "malformed",
@@ -129,19 +138,22 @@ fn build(
         }
     };
     let epoch_key = EpochKey::from_secret_bytes(&epoch_key_bytes);
-    let wraps = p.wrap_recipients.as_ref().map(|r| {
-        encode_wraps(
-            r.iter()
-                .enumerate()
-                .map(|(i, recipient)| Wrap {
-                    recipient: *recipient,
-                    enc: vec![0xe0 | i as u8; 1120],
-                    ct: [0xc0 | i as u8; 48],
-                })
-                .collect(),
+    let wraps = p.wrap_keys.as_ref().map(|keys| {
+        let recipients: Vec<_> = keys.iter().map(|(id, k)| (*id, &**k)).collect();
+        build_wraps(
+            &SPACE,
+            p.seq,
+            &p.prev_hash,
+            p.body_epoch,
+            &epoch_key,
+            &recipients,
         )
         .unwrap()
     });
+    let recipient_seeds: Json = match &p.wrap_recipients {
+        None => Json::Null,
+        Some(r) => r.iter().map(|id| hx(kem_seed_of(id))).collect(),
+    };
     let draft = EntryDraft {
         space_id: SPACE,
         seq: p.seq,
@@ -208,6 +220,7 @@ fn build(
             "ops_hex": ops_hex,
             "body_hex": hx(&body_bytes),
             "wraps_hex": wraps.as_ref().map_or(Json::Null, hx),
+            "wrap_recipient_seeds_hex": recipient_seeds,
         },
         "outputs": outputs,
     });
@@ -562,7 +575,7 @@ fn log_entry_vectors() {
             "spec": "encryption-wire-format",
             "file_format": 1,
             "name": "log-entry",
-            "description": "Membership log entries (wire format section 5). build: a chain of entries (genesis, add device, remove with wraps, rotate, propose, execute) with every intermediate value, each of which decodes; wraps carry placeholder contents with real recipients (HPKE wraps are wraps.json). decode: LogEntry decoding, errors malformed, unsupported-suite, too-large. check: the stateless forgery checks against the signer's key, in the server's order (section 11.5 checks 3 and 4), errors bad-log-signature, body-hash, wraps-hash. open-body: decrypting and decoding a body, errors body-decrypt and body-decode (no-op cases).",
+            "description": "Membership log entries (wire format section 5). build: a chain of entries (genesis, add device, remove with wraps, rotate, propose, execute) with every intermediate value, each of which decodes; wraps are derived from the epoch key for the recipients whose X-Wing key seeds are given (every intermediate value of a wrap is in wraps.json). decode: LogEntry decoding, errors malformed, unsupported-suite, too-large. check: the stateless forgery checks against the signer's key, in the server's order (section 11.5 checks 3 and 4), errors bad-log-signature, body-hash, wraps-hash. open-body: decrypting and decoding a body, errors body-decrypt and body-decode (no-op cases).",
             "cases": cases,
         }),
     );

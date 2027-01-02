@@ -3,15 +3,17 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Building and opening log entries: body encryption, the signature, and
-//! the wraps section's encoding (wire format sections 5.1, 5.3 and 5.5).
+//! the wraps section (wire format sections 5.1, 5.3 and 5.5).
 //!
-//! What goes inside a wrap (the HPKE encryption of the epoch key) is
-//! encryption chunk 6; here wraps are carried as recipient, `enc` and
-//! ciphertext bytes, so the log can check who they are addressed to.
+//! A wrap is the HPKE encryption of the body epoch key to one recipient,
+//! derandomized from the key (`bello/wrap-seed/v1`), so [`build_wraps`] and
+//! [`wraps_match`] agree byte for byte: every holder of the key can check
+//! every wrap.
 
 use bello_cbor::{Decoder, Writer};
 use bello_crypto::aead::FreshNonce;
-use bello_crypto::kdf::{self, EpochKey};
+use bello_crypto::hpke::{self, Encapsulation, KemPublicKey, WrapInfo};
+use bello_crypto::kdf::{self, EpochKey, EpochKeyId};
 use bello_crypto::sign::{SignedPayload, SigningKey};
 use bello_crypto::{SpaceId as CryptoSpaceId, Zeroizing, padding};
 
@@ -45,8 +47,7 @@ pub fn open_body(entry: &LogEntry, epoch_key: &EpochKey) -> Option<Zeroizing<Vec
     Some(padded)
 }
 
-/// One wrap: an epoch key encrypted to a recipient's KEM key. Its contents
-/// are produced and opened by encryption chunk 6.
+/// One wrap: an epoch key encrypted to a recipient's KEM key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wrap {
     /// The recipient's KEM key id.
@@ -97,6 +98,110 @@ pub fn wrap_recipients(wraps_bytes: &[u8]) -> Result<Vec<KeyId>, WireError> {
         d.bytes()?;
     }
     Ok(out)
+}
+
+/// The wraps of a section, in order. The section's shape is checked first.
+pub fn decode_wraps(wraps_bytes: &[u8]) -> Result<Vec<Wrap>, WireError> {
+    check_wraps(wraps_bytes)?;
+    let mut d = Decoder::new(wraps_bytes);
+    let count = d.array_len()?;
+    let mut out = Vec::with_capacity(count.min(MAX_WRAPS));
+    for _ in 0..count {
+        d.map_len()?;
+        d.map_key(None)?;
+        let recipient = d.bytes()?.try_into().map_err(|_| WireError::TooLarge)?;
+        d.map_key(Some(1))?;
+        let enc = d.bytes()?.to_vec();
+        d.map_key(Some(2))?;
+        let ct = d.bytes()?.try_into().map_err(|_| WireError::TooLarge)?;
+        out.push(Wrap { recipient, enc, ct });
+    }
+    Ok(out)
+}
+
+/// The `bello/wrap/v1` info of the wrap to `recipient` in the entry at
+/// `seq` with previous hash `prev_hash`, for the body epoch key committed
+/// to by `epoch_key_id`.
+pub fn wrap_info(
+    space_id: &SpaceId,
+    seq: u64,
+    prev_hash: &Hash32,
+    epoch: u64,
+    epoch_key_id: &Hash32,
+    recipient: &KeyId,
+) -> WrapInfo {
+    WrapInfo::new(
+        &CryptoSpaceId(*space_id),
+        seq,
+        prev_hash,
+        epoch,
+        &EpochKeyId(*epoch_key_id),
+        recipient,
+    )
+}
+
+/// Builds the wraps section of the entry at `seq` (previous hash
+/// `prev_hash`, body epoch `epoch`): `epoch_key` wrapped to each recipient,
+/// derandomized from the key (wire format section 5.3).
+pub fn build_wraps(
+    space_id: &SpaceId,
+    seq: u64,
+    prev_hash: &Hash32,
+    epoch: u64,
+    epoch_key: &EpochKey,
+    recipients: &[(KeyId, &KemPublicKey)],
+) -> Result<Vec<u8>, BuildError> {
+    let commitment = kdf::epoch_key_id(epoch_key, &CryptoSpaceId(*space_id), epoch).0;
+    let wraps = recipients
+        .iter()
+        .map(|(recipient, public)| {
+            let info = wrap_info(space_id, seq, prev_hash, epoch, &commitment, recipient);
+            let (enc, ct) =
+                hpke::wrap_epoch_key(public, &info, epoch_key).map_err(BuildError::Crypto)?;
+            Ok(Wrap {
+                recipient: *recipient,
+                enc: enc.as_bytes().to_vec(),
+                ct,
+            })
+        })
+        .collect::<Result<Vec<_>, BuildError>>()?;
+    encode_wraps(wraps).map_err(BuildError::Body)
+}
+
+/// Whether every wrap in `entry` is exactly its derivation from
+/// `epoch_key`, which the caller has checked against header field 7, with
+/// the recipient's public key from `keys`. A wrap to a recipient missing from
+/// `keys` doesn't match. The recipient set itself is checked by the
+/// validation of the entry.
+pub fn wraps_match(
+    entry: &LogEntry,
+    epoch_key: &EpochKey,
+    keys: &[(KeyId, std::sync::Arc<KemPublicKey>)],
+) -> bool {
+    let h = &entry.header;
+    let Some(bytes) = &entry.wraps_bytes else {
+        return true;
+    };
+    let Ok(wraps) = decode_wraps(bytes) else {
+        return false;
+    };
+    wraps.iter().all(|w| {
+        let Some((_, public)) = keys.iter().find(|(id, _)| *id == w.recipient) else {
+            return false;
+        };
+        let Ok(enc) = Encapsulation::from_bytes(&w.enc) else {
+            return false;
+        };
+        let info = wrap_info(
+            &h.space_id,
+            h.seq,
+            &h.prev_hash,
+            h.body_epoch,
+            &h.epoch_key_id,
+            &w.recipient,
+        );
+        hpke::wrap_matches(public, &info, epoch_key, &enc, &w.ct).unwrap_or(false)
+    })
 }
 
 /// Why an entry couldn't be built.

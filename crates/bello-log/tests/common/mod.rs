@@ -6,15 +6,16 @@
 //! space with an honest server (the shared rules with the 72-hour delay
 //! enforced) and a reference client log that verifies every accepted entry.
 //!
-//! Wraps carry the right recipients but placeholder contents: what goes
-//! inside a wrap is encryption chunk 6. Epoch keys are handed to devices
-//! directly instead.
+//! Entries carry real wraps, derived from the epoch key (wire format
+//! section 5.3), so every client checks them. The reference client is
+//! handed every epoch key directly; the harness's devices open their own
+//! wraps (`harness`).
 
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
 
-use bello_crypto::hpke::{KemPublicKey, generate_key_pair};
+use bello_crypto::hpke::{KemPrivateKey, KemPublicKey, generate_key_pair};
 use bello_crypto::kdf::EpochKey;
 use bello_crypto::sign::SigningKey;
 use bello_crypto::{SpaceId as CryptoSpaceId, Zeroizing};
@@ -23,7 +24,7 @@ use bello_log::body::{
     AuthorId, AuthorRecord, Cut, DeviceRecord, EntryType, KeyHistoryLink, LogBody, PublishRules,
     RecoveryRecord, Role, SpaceKind, SpaceSettings, Transcript, TranscriptKind,
 };
-use bello_log::entry::{EntryDraft, Wrap, encode_wraps};
+use bello_log::entry::{EntryDraft, Wrap, build_wraps, encode_wraps};
 use bello_log::rules::{self, Delay, KeyLimits, PROPOSAL_DELAY, RuleError};
 use bello_log::state::SpaceState;
 use bello_log::wire::{DeviceId, Hash32, KeyId, LogEntry, ProposalRef, SpaceId, ed25519_key_id};
@@ -43,6 +44,7 @@ pub fn random<const N: usize>() -> [u8; N] {
 pub struct Dev {
     pub content: SigningKey,
     pub log: Option<SigningKey>,
+    pub kem_private: KemPrivateKey,
     pub kem: KemPublicKey,
     pub label: Option<String>,
 }
@@ -50,22 +52,31 @@ pub struct Dev {
 impl Dev {
     /// An author device.
     pub fn author() -> Self {
+        let (kem_private, kem) = generate_key_pair().unwrap();
         Self {
             content: SigningKey::generate().unwrap(),
             log: Some(SigningKey::generate().unwrap()),
-            kem: generate_key_pair().unwrap().1,
+            kem_private,
+            kem,
             label: None,
         }
     }
 
     /// A device-only member.
     pub fn device_only() -> Self {
+        let (kem_private, kem) = generate_key_pair().unwrap();
         Self {
             content: SigningKey::generate().unwrap(),
             log: None,
-            kem: generate_key_pair().unwrap().1,
+            kem_private,
+            kem,
             label: Some("Wall panel".into()),
         }
+    }
+
+    /// The KEM key id wraps to it name.
+    pub fn kem_id(&self) -> KeyId {
+        bello_crypto::hash::key_id_xwing(&self.kem).0
     }
 
     pub fn id(&self) -> DeviceId {
@@ -90,14 +101,17 @@ impl Dev {
 /// The recovery key of a kit.
 pub struct Kit {
     pub sign: SigningKey,
+    pub kem_private: KemPrivateKey,
     pub kem: KemPublicKey,
 }
 
 impl Kit {
     pub fn new() -> Self {
+        let (kem_private, kem) = generate_key_pair().unwrap();
         Self {
             sign: SigningKey::generate().unwrap(),
-            kem: generate_key_pair().unwrap().1,
+            kem_private,
+            kem,
         }
     }
 
@@ -117,6 +131,7 @@ impl Kit {
         Dev {
             content: SigningKey::from_secret_bytes(&self.sign.to_secret_bytes()),
             log: None,
+            kem_private: KemPrivateKey::from_secret_bytes(&self.kem_private.to_secret_bytes()),
             kem: self.kem.clone(),
             label: None,
         }
@@ -337,6 +352,19 @@ impl World {
             p = self.client.prepare(signer_id, body);
         }
         let p = p?;
+        let key = self.key(p.body_epoch);
+        let wraps = p.wrap_keys.as_ref().map(|keys| {
+            let recipients: Vec<_> = keys.iter().map(|(id, k)| (*id, &**k)).collect();
+            build_wraps(
+                &self.space,
+                p.seq,
+                &p.prev_hash,
+                p.body_epoch,
+                &key,
+                &recipients,
+            )
+            .unwrap()
+        });
         let draft = EntryDraft {
             space_id: self.space,
             seq: p.seq,
@@ -345,9 +373,8 @@ impl World {
             new_epoch: p.new_epoch,
             ops: p.ops,
             body: body.clone(),
-            wraps: p.wrap_recipients.map(|r| placeholder_wraps(&r)),
+            wraps,
         };
-        let key = self.key(p.body_epoch);
         Ok(draft.seal(&key, signer.signer()).unwrap())
     }
 
