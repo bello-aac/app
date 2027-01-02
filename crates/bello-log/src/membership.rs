@@ -38,8 +38,9 @@ pub struct Device {
     pub kem_key_id: KeyId,
     /// Whose device it is.
     pub owner: Owner,
-    /// The device whose valid entry added it; `None` for the genesis device
-    /// and the recovery key.
+    /// The device whose valid entry added it: for the recovery key, the
+    /// admin device that added it (the recovery key is never removed by its
+    /// sponsor); `None` for the genesis device.
     pub sponsor: Option<DeviceId>,
     /// Seq of the entry that added it.
     pub added_seq: u64,

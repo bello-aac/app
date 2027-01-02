@@ -34,7 +34,7 @@ use crate::membership::{DeviceHistory, History, Membership};
 use crate::rules::{self, Delay, KeyLimits, PROPOSAL_DELAY, RuleError};
 use crate::state::SpaceState;
 use crate::validate::{self, Ctx, Event, Invalid, Notice, Outcome};
-use crate::wire::{DeviceId, Flag, Hash32, KeyId, LogEntry, SpaceId, WireError};
+use crate::wire::{AccessOp, DeviceId, Flag, Hash32, InnerOp, KeyId, LogEntry, SpaceId, WireError};
 
 /// What a device knows about a space from a channel the server doesn't
 /// control: the pairing message, the invitation transcript or the recovery
@@ -242,7 +242,7 @@ pub struct RepairPlan {
     /// The signer's device, which the repair entry removes.
     pub remove: DeviceId,
     /// Member devices missing from the server's list, which the repair
-    /// entry restores (body field 16).
+    /// entry restores (body field 16); never the device it removes.
     pub restore: Vec<DeviceId>,
     /// Keys on the server's list that are not members, which the repair
     /// entry also removes.
@@ -281,6 +281,8 @@ pub struct MembershipLog {
     /// This device's clock when it first saw each proposal, for the early
     /// execute alert. Local: it never affects acceptance.
     first_seen: std::collections::BTreeMap<crate::wire::ProposalRef, u64>,
+    /// This device's id in the space, if it is a member.
+    own_device: Option<DeviceId>,
 }
 
 impl MembershipLog {
@@ -297,6 +299,7 @@ impl MembershipLog {
             alerts: Vec::new(),
             refused: false,
             first_seen: Default::default(),
+            own_device: None,
         }
     }
 
@@ -306,6 +309,23 @@ impl MembershipLog {
         Self {
             anchor: Some(anchor),
             ..Self::new(anchor.space_id)
+        }
+    }
+
+    /// Tells the log which device it runs on. An entry that starts an
+    /// epoch without a wrap for this member device, and doesn't remove it,
+    /// is then classified as invalid without waiting for a key this device
+    /// will never get.
+    pub fn set_own_device(&mut self, device: DeviceId) {
+        self.own_device = Some(device);
+    }
+
+    /// Whether the log has reached the anchored head (always, without one).
+    /// Until it has, the app accepts and acts on nothing from the space.
+    pub fn anchored_head_reached(&self) -> bool {
+        match self.anchor.and_then(|a| a.head) {
+            Some((seq, _)) => self.len() > seq,
+            None => true,
         }
     }
 
@@ -366,11 +386,14 @@ impl MembershipLog {
         self.alerts.push(alert);
     }
 
-    /// Checks the head the server claims against the verified head: a
-    /// shorter log is a rollback, which the server is provably at fault for.
+    /// Checks the head the server claims against the verified head and the
+    /// anchored head: a shorter log is a rollback, which the server is
+    /// provably at fault for.
     pub fn check_served_head(&mut self, served_head: u64) -> Result<(), Rejection> {
-        match self.head() {
-            Some((head, _)) if served_head < head => {
+        let verified = self.head().map(|(s, _)| s);
+        let anchored = self.anchor.and_then(|a| a.head).map(|(s, _)| s);
+        match verified.max(anchored) {
+            Some(head) if served_head < head => {
                 self.alerts.push(Alert::Rollback {
                     verified_head: head,
                     served_head,
@@ -458,7 +481,11 @@ impl MembershipLog {
         }
 
         // 2 and 3. Membership in the valid log, then the body.
-        let classified = self.classify(&entry, hash, keys)?;
+        let classified = match self.classify(&entry, hash, keys) {
+            Ok(c) => c,
+            Err(Rejection::Forgery(reason)) => return Err(self.forgery(seq, reason)),
+            Err(other) => return Err(other),
+        };
         let status = match classified {
             Classified::Valid(outcome) => {
                 self.commit(seq, *outcome, arrival);
@@ -527,6 +554,16 @@ impl MembershipLog {
         if !genesis && !h.new_epoch && !self.membership.trusted_epoch {
             return invalid(Invalid::BodyEpochUntrusted);
         }
+        let wraps = match &entry.wraps_bytes {
+            None => None,
+            // The shape was checked when the entry was decoded.
+            Some(w) => {
+                Some(wrap_recipients(w).map_err(|e| Rejection::Forgery(Forgery::Decode(e)))?)
+            }
+        };
+        if !genesis && self.omits_own_wrap(entry, wraps.as_deref()) {
+            return invalid(Invalid::Wraps);
+        }
         let key = keys.epoch_key(h.body_epoch).ok_or(Rejection::NeedKey {
             epoch: h.body_epoch,
         })?;
@@ -544,13 +581,6 @@ impl MembershipLog {
             Err(WireError::Malformed(r)) => return invalid(Invalid::BodyDecode(r)),
             Err(WireError::Unsupported) => return invalid(Invalid::BodyDecode("unsupported")),
             Err(WireError::TooLarge) => return invalid(Invalid::BodyDecode("too large")),
-        };
-        let wraps = match &entry.wraps_bytes {
-            None => None,
-            // The shape was checked when the entry was decoded.
-            Some(w) => {
-                Some(wrap_recipients(w).map_err(|e| Rejection::Forgery(Forgery::Decode(e)))?)
-            }
         };
         let ctx = Ctx {
             space_id: self.space_id,
@@ -570,6 +600,38 @@ impl MembershipLog {
             Ok(outcome) => Ok(Classified::Valid(Box::new(outcome))),
             Err(reason) => invalid(reason),
         }
+    }
+
+    /// Whether `entry` starts an epoch without a wrap for this device
+    /// although this device is a member on the server's list and the
+    /// entry's access operations don't remove it. Such an entry is invalid
+    /// for every device: others find the wraps don't reach every remaining
+    /// device, or that the body removes this device without the op invariant
+    /// 8 requires. Deciding it here, from the plaintext recipient ids, keeps
+    /// a member from stalling this device at a key it will never get.
+    fn omits_own_wrap(&self, entry: &LogEntry, recipients: Option<&[KeyId]>) -> bool {
+        let h = &entry.header;
+        let Some(me) = self.own_device else {
+            return false;
+        };
+        let Some(dev) = self.membership.devices.get(&me) else {
+            return false;
+        };
+        let Some(view) = &self.server_view else {
+            return false;
+        };
+        if !h.new_epoch || view.device(&me).is_none() {
+            return false;
+        }
+        let removes_me = h.ops.iter().any(|op| match op {
+            AccessOp::Remove(d) => *d == me,
+            AccessOp::Execute(r) => view
+                .proposals
+                .iter()
+                .any(|p| p.reference == *r && p.ops.contains(&InnerOp::Remove(me))),
+            _ => false,
+        });
+        !removes_me && !recipients.is_some_and(|r| r.contains(&dev.kem_key_id))
     }
 
     /// A no-op's only effect: an epoch it starts has no trusted key.
@@ -820,7 +882,10 @@ impl MembershipLog {
                 plans.push(RepairPlan {
                     seq: stored.entry.header.seq,
                     remove: device,
-                    restore: restore.clone(),
+                    // The device being removed is never restored: if a
+                    // no-op took it off the list, the repair removes it
+                    // from the valid log with no op.
+                    restore: restore.iter().filter(|d| **d != device).copied().collect(),
                     strays: strays.clone(),
                 });
             }

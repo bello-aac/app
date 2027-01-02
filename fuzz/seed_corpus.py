@@ -59,7 +59,8 @@ def main():
     for i, case in enumerate(log_entry["cases"]):
         h = case.get("outputs", {}).get("entry_hex") or case.get("inputs", {}).get("entry_hex")
         if h:
-            write("log_entry_decode", "entry-%02d" % i, bytes.fromhex(h))
+            for target in ("log_entry_decode", "log_append"):
+                write(target, "entry-%02d" % i, bytes.fromhex(h))
             entries += 1
         b = case.get("inputs", {}).get("body_hex") or case.get("outputs", {}).get("body_hex")
         if b:

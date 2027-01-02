@@ -824,3 +824,169 @@ fn every_device_replaying_the_log_reaches_the_same_membership() {
     assert_eq!(fresh.history(), w.client.history());
     assert_eq!(fresh.server_view(), w.client.server_view());
 }
+
+#[test]
+fn a_member_cannot_make_its_own_device_unremovable() {
+    let (mut w, admin, editor, _a, _e) = two_authors();
+    // The editor's header removes its own key, but its body doesn't
+    // decode: the server takes the key off its list, the valid log keeps
+    // the device.
+    let mut d = w.draft(false, LogBody::new(EntryType::SelfRemoval));
+    d.ops = vec![AccessOp::Remove(editor.id())];
+    let key = w.key(0);
+    let entry = d
+        .seal_plaintext(
+            &[0xa0],
+            &key,
+            editor.signer(),
+            FreshNonce::generate().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        invalid(w.submit(entry).unwrap()),
+        Invalid::BodyDecode(_)
+    ));
+    assert!(w.client.membership().devices.contains_key(&editor.id()));
+    let plans = w.client.pending_repairs();
+    assert_eq!(plans[0].remove, editor.id());
+    assert!(
+        plans[0].restore.is_empty(),
+        "never restore the device being removed"
+    );
+    // The repair removes it from the valid log with no op for it (the
+    // server no longer lists it), and starts the epoch the server requires.
+    let mut repair = LogBody::new(EntryType::Remove);
+    repair.removed = Some(vec![editor.id()]);
+    repair.cuts = Some(cuts(&[editor.id()]));
+    let p = w.client.prepare(admin.id(), &{
+        let mut b = repair.clone();
+        b.key_link = Some(w.link());
+        b
+    });
+    assert_eq!(p.unwrap().ops, vec![]);
+    assert_eq!(w.act(&admin, repair), EntryStatus::Valid);
+    assert!(!w.client.membership().devices.contains_key(&editor.id()));
+    assert!(w.client.pending_repairs().is_empty());
+    assert!(
+        w.client
+            .access_differences(&w.client.server_access_list())
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_demoted_admin_cannot_remove_the_panel_it_paired() {
+    let (mut w, admin, editor, a, e) = two_authors();
+    // The editor becomes an admin and pairs the communicator's device.
+    w.act(&admin, change_role(e, Role::Admin, &[editor.id()]));
+    let panel = Dev::device_only();
+    w.act(&editor, add_device_only(&panel));
+    assert_eq!(
+        w.client.membership().devices[&panel.id()].sponsor,
+        Some(editor.id())
+    );
+    // The first admin demotes it by an executed proposal.
+    let mut action = change_role(e, Role::Editor, &[]);
+    action.cuts = None;
+    w.act(&admin, propose(action.clone()));
+    let r = w.head_ref();
+    w.wait_proposal_delay();
+    action.cuts = Some(cuts(&[editor.id()]));
+    assert_eq!(w.act(&admin, execute(r, action)), EntryStatus::Valid);
+    // The server still lets it remove a key it sponsored; clients don't.
+    let mut body = LogBody::new(EntryType::Remove);
+    body.removed = Some(vec![panel.id()]);
+    body.cuts = Some(cuts(&[panel.id()]));
+    body.key_link = Some(w.link());
+    assert_eq!(
+        w.client.prepare(editor.id(), &body),
+        Err(Invalid::NotPermitted)
+    );
+    let mut d = w.draft(true, body);
+    d.ops = vec![AccessOp::Remove(panel.id())];
+    let mut recipients = vec![admin.record().kem_key_id(), editor.record().kem_key_id()];
+    recipients.sort();
+    d.wraps = Some(placeholder_wraps(&recipients));
+    let epoch = d.body_epoch;
+    let key = w.key(epoch);
+    let entry = d.seal(&key, editor.signer()).unwrap();
+    assert_eq!(invalid(w.submit(entry).unwrap()), Invalid::NotPermitted);
+    assert!(w.client.membership().devices.contains_key(&panel.id()));
+    let _ = a;
+}
+
+#[test]
+fn a_served_head_below_the_anchor_is_a_rollback() {
+    let (w, _admin, _editor, _a, _e) = two_authors();
+    let keys = w.epoch_keys();
+    let head = w.client.head().unwrap();
+    let mut c = MembershipLog::with_anchor(Anchor {
+        space_id: w.space,
+        genesis_hash: w.client.entry_hash(0).unwrap(),
+        head: Some(head),
+    });
+    assert!(!c.anchored_head_reached());
+    assert_eq!(c.check_served_head(head.0 - 1), Err(Rejection::Rollback));
+    assert!(matches!(
+        c.take_alerts().as_slice(),
+        [Alert::Rollback { .. }]
+    ));
+    for (e, t) in &w.served {
+        c.append(
+            e.clone(),
+            Arrival {
+                received_at: *t,
+                local_time: None,
+            },
+            &keys,
+        )
+        .unwrap();
+    }
+    assert!(c.anchored_head_reached());
+    assert!(c.check_served_head(head.0).is_ok());
+}
+
+#[test]
+fn an_epoch_without_a_wrap_for_a_member_is_invalid_without_its_key() {
+    let (mut w, admin, editor, _a, _e) = two_authors();
+    // The editor's device verifies the log as itself.
+    let mut victim = MembershipLog::new(w.space);
+    victim.set_own_device(editor.id());
+    let keys = w.epoch_keys();
+    for (e, t) in &w.served {
+        victim
+            .append(
+                e.clone(),
+                Arrival {
+                    received_at: *t,
+                    local_time: None,
+                },
+                &keys,
+            )
+            .unwrap();
+    }
+    // The admin rotates but wraps only to itself.
+    let mut rotate = LogBody::new(EntryType::Rotate);
+    rotate.key_link = Some(w.link());
+    let mut d = w.draft(true, rotate);
+    d.wraps = Some(placeholder_wraps(&[admin.record().kem_key_id()]));
+    let epoch = d.body_epoch;
+    let key = w.key(epoch);
+    let entry = d.seal(&key, admin.signer()).unwrap();
+    assert_eq!(invalid(w.submit(entry.clone()).unwrap()), Invalid::Wraps);
+    // The editor never gets the new key, but doesn't stall: it reaches the
+    // same verdict from the plaintext recipients.
+    let old_keys = {
+        let mut k = bello_envelope::memory::MemoryEpochKeys::new();
+        k.insert(
+            0,
+            bello_crypto::kdf::EpochKey::from_secret_bytes(&w.keys[&0]),
+        );
+        k
+    };
+    assert_eq!(
+        victim.append(entry, Arrival::default(), &old_keys),
+        Ok(EntryStatus::InvalidByMember(Invalid::Wraps))
+    );
+    assert_eq!(victim.membership(), w.client.membership());
+}

@@ -65,7 +65,7 @@ fn every_entry_body_round_trips() {
     ] {
         let bytes = body.encode().unwrap();
         assert_eq!(LogBody::decode(&bytes).unwrap(), body);
-        assert_eq!(bello_cbor::encode(&body.to_value()).unwrap(), bytes);
+        assert_eq!(bello_cbor::encode(&body.to_value()).unwrap(), *bytes);
     }
 }
 

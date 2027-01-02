@@ -543,7 +543,9 @@ impl LogBody {
         f
     }
 
-    /// Decodes a body plaintext (after unpadding), strictly.
+    /// Decodes a body plaintext (after unpadding), strictly. The decoded
+    /// `Value` tree is dropped without zeroizing (see [`LogBody::encode`]);
+    /// the key history link itself is kept in a zeroizing buffer.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         Self::from_value(bello_cbor::decode_with_limits(bytes, BODY_LIMITS)?, true)
     }
@@ -673,8 +675,13 @@ impl LogBody {
     /// The canonical encoding. Fails only if a list that must be sorted
     /// isn't, or a list that must be non-empty is empty, so a body this
     /// crate would refuse to decode is never encoded.
-    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
-        let bytes = bello_cbor::encode(&self.to_value())?;
+    ///
+    /// A body can carry the previous epoch key (field 11), so the encoding
+    /// is zeroized on drop. The intermediate `Value` trees built while
+    /// encoding and decoding are not: they hold a copy of the key until
+    /// freed, a limit of the shared CBOR crate's tree API.
+    pub fn encode(&self) -> Result<bello_crypto::Zeroizing<Vec<u8>>, WireError> {
+        let bytes = bello_crypto::Zeroizing::new(bello_cbor::encode(&self.to_value())?);
         Self::decode(&bytes)?;
         Ok(bytes)
     }

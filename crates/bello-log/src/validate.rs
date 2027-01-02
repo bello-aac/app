@@ -444,6 +444,25 @@ impl<'a> V<'a> {
         self.ctx.seq
     }
 
+    /// Whether `d` is on the server's list just before the entry. Ops that
+    /// remove or re-flag a device are emitted only for listed devices: a
+    /// member a no-op entry took off the list has no key there to remove,
+    /// and the server would refuse the op, so the valid log removes or
+    /// re-flags it with no op.
+    fn listed(&self, d: &DeviceId) -> bool {
+        self.ctx.server_view.device(d).is_some()
+    }
+
+    /// `remove(d)` for each device in `devices` that is on the server's
+    /// list.
+    fn remove_ops(&self, devices: &[DeviceId]) -> Vec<InnerOp> {
+        devices
+            .iter()
+            .filter(|d| self.listed(d))
+            .map(|d| InnerOp::Remove(*d))
+            .collect()
+    }
+
     /// Registers a new device's key ids, refusing any used before or shared
     /// between its keys (invariant 4).
     fn claim_ids(&mut self, ids: &[[u8; 16]]) -> Result<(), Invalid> {
@@ -661,21 +680,23 @@ impl<'a> V<'a> {
             return Err(Invalid::NotPermitted);
         }
         Self::check_cuts(body.cuts.as_ref(), &author.devices)?;
-        let inner: Vec<InnerOp> = if (author.role != Role::Admin) && role == Role::Admin {
-            author
-                .devices
-                .iter()
-                .map(|d| InnerOp::SetFlag(*d, Flag::Admin))
-                .collect()
+        let flag = if author.role != Role::Admin && role == Role::Admin {
+            Some(Flag::Admin)
         } else if demotion {
-            author
-                .devices
-                .iter()
-                .map(|d| InnerOp::SetFlag(*d, Flag::Member))
-                .collect()
+            Some(Flag::Member)
         } else {
-            Vec::new()
+            None
         };
+        let inner: Vec<InnerOp> = flag
+            .map(|f| {
+                author
+                    .devices
+                    .iter()
+                    .filter(|d| self.listed(d))
+                    .map(|d| InnerOp::SetFlag(*d, f))
+                    .collect()
+            })
+            .unwrap_or_default();
         let cuts = body
             .cuts
             .iter()
@@ -724,7 +745,12 @@ impl<'a> V<'a> {
                     if dev.owner == Owner::Recovery {
                         return Err(Invalid::Removal);
                     }
-                    if !admin && dev.sponsor != Some(signer) {
+                    // A non-admin removes only its own author's devices
+                    // that it sponsored: device-only members and other
+                    // authors' devices are removed by admins, whoever
+                    // sponsored them.
+                    let own_author = matches!((&dev.owner, self.signer_author()), (Owner::Author(a), Some(me)) if *a == me);
+                    if !admin && (dev.sponsor != Some(signer) || !own_author) {
                         return Err(Invalid::NotPermitted);
                     }
                     members.insert(*d);
@@ -765,7 +791,7 @@ impl<'a> V<'a> {
         }
         self.new_epoch = true;
         self.wraps = Wraps::EveryRemaining;
-        Ok(removed.iter().map(|d| InnerOp::Remove(*d)).collect())
+        Ok(self.remove_ops(removed))
     }
 
     /// Field 16 of a type 6 entry: keys a no-op entry removed from the
@@ -809,7 +835,11 @@ impl<'a> V<'a> {
         }
         for d in removed.iter().filter(|d| **d != signer) {
             let dev = self.before.devices.get(d).ok_or(Invalid::NoSuchDevice)?;
-            if dev.sponsor != Some(signer) || dev.owner == Owner::Recovery {
+            // Besides itself, only its own author's devices that it
+            // sponsored (device-only members and other authors' devices
+            // are removed by admins).
+            let own_author = matches!(&dev.owner, Owner::Author(a) if *a == me);
+            if dev.sponsor != Some(signer) || !own_author {
                 return Err(Invalid::Removal);
             }
         }
@@ -825,8 +855,8 @@ impl<'a> V<'a> {
         if body.subject.is_some() {
             self.next.authors.remove(&me);
         }
-        self.ops
-            .extend(removed.iter().map(|d| AccessOp::Remove(*d)));
+        let ops = self.remove_ops(removed);
+        self.ops.extend(ops.iter().filter_map(top_level));
         // No trusted epoch until a remaining device starts one.
         self.next.trusted_epoch = false;
         self.events.push(Event::EpochUntrusted);
@@ -995,6 +1025,7 @@ impl<'a> V<'a> {
                 author
                     .devices
                     .iter()
+                    .filter(|d| self.listed(d))
                     .map(|d| InnerOp::SetFlag(*d, Flag::Member))
                     .collect()
             }
@@ -1005,7 +1036,7 @@ impl<'a> V<'a> {
                 if author.devices != removed.iter().copied().collect() {
                     return Err(Invalid::Removal);
                 }
-                removed.iter().map(|d| InnerOp::Remove(*d)).collect()
+                self.remove_ops(removed)
             }
             EntryType::ReplaceRecovery => {
                 fields(action, &[], &[13])?;
@@ -1113,8 +1144,8 @@ impl<'a> V<'a> {
         if let Some(target) = proposal.recovery_target {
             fields(body, &[3, 9, 10, 11, 14], &[])?;
             let removed = self.end_recovery(body, target)?;
-            self.ops
-                .extend(removed.iter().map(|d| AccessOp::Remove(*d)));
+            let ops = self.remove_ops(&removed);
+            self.ops.extend(ops.iter().filter_map(top_level));
             self.new_epoch = true;
             self.wraps = Wraps::EveryRemaining;
             self.key_link = body.key_link.as_ref();
@@ -1154,7 +1185,7 @@ impl<'a> V<'a> {
         // The proposal is consumed first, so a kit replacement doesn't see
         // itself as the pending recovery it ends.
         self.next.proposals.remove(&reference);
-        let top_level = body.subject.is_some() || body.removed.is_some() || body.cuts.is_some();
+        let has_top_level = body.subject.is_some() || body.removed.is_some() || body.cuts.is_some();
         let inner = match action.entry_type {
             EntryType::ChangeRole => {
                 fields(action, &[3, 4, 5, 10], &[])?;
@@ -1187,10 +1218,10 @@ impl<'a> V<'a> {
                 match pending {
                     Some(target) => {
                         let removed = self.end_recovery(body, target)?;
-                        self.ops
-                            .extend(removed.iter().map(|d| AccessOp::Remove(*d)));
+                        let ops = self.remove_ops(&removed);
+                        self.ops.extend(ops.iter().filter_map(top_level));
                     }
-                    None if top_level => return Err(Invalid::Fields),
+                    None if has_top_level => return Err(Invalid::Fields),
                     None => {}
                 }
                 self.new_epoch = true;
@@ -1205,7 +1236,7 @@ impl<'a> V<'a> {
             }
             _ => return Err(Invalid::NotAnAction),
         };
-        if top_level && action.entry_type != EntryType::ReplaceRecovery {
+        if has_top_level && action.entry_type != EntryType::ReplaceRecovery {
             return Err(Invalid::Fields);
         }
         if inner != proposal.ops {
