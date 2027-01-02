@@ -16,8 +16,10 @@
 //!   any epoch, the device can't check the entries that started them, so it
 //!   alerts and acts on nothing until its view is confirmed (rule 7; a
 //!   stated limitation in the threat model): by a joined member's scan
-//!   ([`Keyring::confirm_join`]), by the recovery kit's record, or by its
-//!   own stored record after a restart ([`Keyring::confirm_with_record`]).
+//!   ([`Keyring::confirm_join`]), by the recovery kit's record
+//!   ([`Keyring::confirm_with_record`]), or by its own stored record after
+//!   a restart, given back before the replay
+//!   ([`Keyring::restore_confirmation`]) so the alert isn't raised again.
 //! - [`build_entry`] builds the next entry for a body: a fresh epoch key
 //!   when the entry starts an epoch (never stored; the signer reads it back
 //!   from its own wrap once the entry is accepted), the key history link,
@@ -189,8 +191,9 @@ pub enum JoinState {
 /// `JoinRecord`). It confirms a join when this device's own digest at that
 /// seq is equal and the seq covers every entry that started a passed-over
 /// epoch. It comes from a recovery kit, or from an earlier confirmation,
-/// which the app stores with the device's keys (chunk 11) and gives back
-/// after a restart.
+/// which the device keeps in its local store (`bello-store`'s
+/// `LocalStore::set_join_record`) and gives back after a restart
+/// ([`Keyring::restore_confirmation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JoinRecord {
     /// The head seq.
@@ -278,6 +281,9 @@ pub struct Keyring {
     skipped: BTreeSet<u64>,
     first_wrap: Option<(u64, Hash32)>,
     confirmation: Option<JoinRecord>,
+    /// A confirmation stored in an earlier run, given back before replay
+    /// and not yet checked, because the log hasn't reached its head seq.
+    restored: Option<JoinRecord>,
 }
 
 impl core::fmt::Debug for Keyring {
@@ -292,6 +298,7 @@ impl core::fmt::Debug for Keyring {
             .field("skipped", &self.skipped)
             .field("first_wrap", &self.first_wrap.map(|(s, _)| s))
             .field("confirmation", &self.confirmation.map(|r| r.head_seq))
+            .field("restored", &self.restored.map(|r| r.head_seq))
             .finish_non_exhaustive()
     }
 }
@@ -308,6 +315,7 @@ impl Keyring {
             skipped: BTreeSet::new(),
             first_wrap: None,
             confirmation: None,
+            restored: None,
         }
     }
 
@@ -367,7 +375,10 @@ impl Keyring {
 
     /// Opens this device's wrap in `entry`, then appends it to `log`. Once
     /// the log verifies the entry holding the first wrap, a join whose chain
-    /// passed over epochs raises [`Alert::JoinNeedsConfirmation`] (once).
+    /// passed over epochs raises [`Alert::JoinNeedsConfirmation`] (once),
+    /// unless a record given to [`restore_confirmation`](Self::restore_confirmation)
+    /// is still waiting for the log to reach its head seq, or confirms the
+    /// join once it does.
     pub fn append(
         &mut self,
         log: &mut MembershipLog,
@@ -378,9 +389,31 @@ impl Keyring {
         self.receive(&entry, kem);
         let status = log.append(entry, arrival, self)?;
         if let JoinState::NeedsConfirmation { passed_over } = self.join_state(log) {
-            log.raise_once(Alert::JoinNeedsConfirmation { passed_over });
+            match self.restored {
+                // Not reached yet: wait for it rather than alert.
+                Some(r) if r.head_seq >= log.len() => {}
+                Some(r) => {
+                    self.restored = None;
+                    if self.confirm_with_record(log, &r).is_err() {
+                        log.raise_once(Alert::JoinNeedsConfirmation { passed_over });
+                    }
+                }
+                None => log.raise_once(Alert::JoinNeedsConfirmation { passed_over }),
+            }
         }
         Ok(status)
+    }
+
+    /// Gives back this device's stored confirmation record
+    /// ([`confirmation`](Self::confirmation), kept in local storage) after
+    /// a restart, before the log is replayed. [`append`](Self::append) then
+    /// confirms the join against it once the log reaches the record's head
+    /// seq, and raises [`Alert::JoinNeedsConfirmation`] only if the record
+    /// doesn't confirm it, so a device whose join was confirmed isn't
+    /// alerted again on every restart. Until then the device acts on
+    /// nothing, as for any unconfirmed join.
+    pub fn restore_confirmation(&mut self, record: JoinRecord) {
+        self.restored = Some(record);
     }
 
     /// For a joining device: finds the first entry in `served` (the served

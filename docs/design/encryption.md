@@ -110,7 +110,8 @@ All derivations use HKDF-SHA256. `info` is always `label || 0x00 || fields`, so 
 | `bello/sas/v1` | Invitation transcript hash | Empty | None | 8 | Safety code: the output as u64, mod 10^6, shown as six digits |
 | `bello/recovery/sign/v1` | Recovery seed (32) | Space id | None | 32 | Ed25519 private key seed of the space's recovery key |
 | `bello/recovery/kem/v1` | Recovery seed (32) | Space id | None | 32 | X-Wing private key seed (draft -11 key derivation) of the space's recovery key |
-| `bello/local/v1` | Local storage key | Empty | Table id (u16), record id (16) | 32 | Per-record key, only if chunk 11 chooses per-record AEAD. Table id `0xFFFF` is reserved for the insecure test key wrappers and never used by local storage |
+| `bello/local/v1` | Local storage key | Empty | Table id (u16), record id (16) | 32 | XChaCha20-Poly1305 key for one local storage record (see [local storage](#local-storage)). Table id `0xFFFF` is reserved for the insecure test key wrappers and never used by local storage |
+| `bello/local-index/v1` | Local storage key | Empty | Table id (u16), role (u8: 1 record, 2 group), natural key (length fixed by the table and role) | 16 | Blind index of a local storage record or group, so the local database never holds a log seq, document id or envelope hash in the clear |
 
 HPKE `info`, `psk_id` and exporter labels are in the same namespace:
 
@@ -122,7 +123,7 @@ HPKE `info`, `psk_id` and exporter labels are in the same namespace:
 | `bello/pairing/s2d/v1` | HPKE exporter context, 32 bytes | Label only, no separator. Channel key, scanning device to displaying device |
 | `bello/pairing/reply/v1` | HPKE exporter context, 32 bytes | Label only, no separator. Channel key, displaying device to scanning device |
 
-Other labels: `bello/invite/msg/v1` (associated data for invitation messages), `bello/sas-commit/v1` (commitment to the admin's safety code nonce), `bello/invite/transcript/v1`, `bello/pairing/transcript/v1`, `bello/pairing/space/v1` (per-space hash of a pairing transcript, stored in the log), `bello/envelope-hash/v1` (envelope hash for publish ordering), `bello/kit/v1` (kit checksum), and `bello/kit-words/v1` and `bello/kit-space/v1` (checksums of the kit's printed words and space lines). The wire format defines each exactly.
+Other labels: `bello/invite/msg/v1` (associated data for invitation messages), `bello/sas-commit/v1` (commitment to the admin's safety code nonce), `bello/invite/transcript/v1`, `bello/pairing/transcript/v1`, `bello/pairing/space/v1` (per-space hash of a pairing transcript, stored in the log), `bello/envelope-hash/v1` (envelope hash for publish ordering), `bello/kit/v1` (kit checksum), and `bello/kit-words/v1` and `bello/kit-space/v1` (checksums of the kit's printed words and space lines), and the device-local `bello/local-key/v1` (the local storage key handed to the `KeyWrapper`) and `bello/local-record/v1` (associated data of a local storage record). The wire format defines each exactly.
 
 ## Identities and keys
 
@@ -240,7 +241,7 @@ These rules say how a device gets, checks and uses epoch keys. Rules 1 to 3 give
 7. **Confirming a join that passed over epochs.** A joining device whose chain passed over any epoch alerts its user and acts as nothing more than a reader of its log until the join is confirmed: it opens and seals no envelopes and appends no entries. Confirmation compares the **verdict digest**, a hash over a log head and whether each entry up to it was valid or a no-op (wire format section 4.4). Equal digests at a head that covers every entry that started a passed-over epoch mean the two views classified every entry the same, because a misled view diverges first at one of those entries. There are three sources:
    - **A second member's device**, through the "check this device is up to date" scan (wire format section 8.1). The scan carries the other device's id, head seq and hash, verdict digest and join state. The device confirms only if the other device is at the same head (otherwise the app asks both to sync and scan again) and is itself joined: it passed over no epoch, or its own join was confirmed. So two misled devices can't confirm each other. The user picks a member other than the author whose device added the new device, where one exists. Confirmation is only as good as the confirming device: a compromised or colluding member can show the misled device's digest. When the adder is the only other member, a confirmation by the adder's author protects nothing against a malicious adder, who can mislead the new device anyway; the app says so before accepting it.
    - **The recovery kit.** A kit records, for each space it covers, the verdict digest at the head the printing device had verified (wire format section 10.1). A device recovering with the kit, and the device the recovery adds, confirm against that record, so a recovery never waits for a member who may be unreachable. This trusts the kit's author, as using the kit already does. A kit confirms only epochs passed over before it was printed: if an invalid entry started an epoch between printing and the entry that first wraps to the recovery key, the recovering device needs a member's confirmation, and admin devices that see such an entry while a new kit's replacement is pending prompt the admins to print another kit.
-   - **The device's own record.** A confirmation yields a record (head seq and verdict digest), which the device stores with its keys (chunk 11 stores it). After a restart it rebuilds its keys, verifies the log again and re-confirms against the record, without another scan.
+   - **The device's own record.** A confirmation yields a record (head seq and verdict digest), which the device keeps in its [local store](#local-storage). After a restart it gives the record back to its keyring before verifying the log again, rebuilds its keys, and re-confirms against the record as soon as the log reaches the record's head, without another scan and without alerting again; a record that doesn't confirm the view raises the alert.
    A digest that differs means the new device was misled, or the other side was: the app says so and the device stays unconfirmed; admins investigate, and the device pairs again if need be. In an honest space a chain passes over an epoch only after an invalid entry started one, which is rare, so most joins need no confirmation.
 
 ### Content keys
@@ -705,7 +706,40 @@ No key from one space is ever used in another. Three kinds of sharing follow fro
 
 ## Local storage
 
-Data at rest on a device (the local database, media cache, queued unsealed edits and draft state) is encrypted under a random 256-bit **local storage key**, wrapped with the device protection class. Chunk 11 chooses between SQLCipher (BSD-3-Clause) keyed with the local storage key and per-record XChaCha20-Poly1305 in the core's storage layer (`bello/local/v1`). The protection this gives is as described in [platform protection of keys at rest](#platform-protection-of-keys-at-rest): strong before the first unlock after boot, weaker afterwards, and software-only on some platforms. Decrypted content lives in memory only while in use.
+Data at rest on a device (the local database, media cache, queued unsealed edits and draft state) is encrypted under a random 256-bit **local storage key**, one per space's store, wrapped with the device protection class. The protection this gives is as described in [platform protection of keys at rest](#platform-protection-of-keys-at-rest): strong before the first unlock after boot, weaker afterwards, and software-only on some platforms. Decrypted content lives in memory only while in use.
+
+### Decision: per-record AEAD over bundled SQLite
+
+Chunk 11 chose per-record XChaCha20-Poly1305 in the core's storage layer (the `bello-store` crate) over plain SQLite, compiled from the bundled amalgamation as the sync server already is, rather than SQLCipher keyed with the local storage key. The comparison, as of January 2027:
+
+| Concern | SQLCipher | Per-record AEAD over bundled SQLite |
+| --- | --- | --- |
+| Licence | Community edition BSD-3-Clause (Zetetic), compatible with MPL-2.0. Its crypto provider adds OpenSSL (Apache-2.0) outside Apple platforms | SQLite is public domain, rusqlite MIT. No new crypto code: the suite's XChaCha20-Poly1305, HKDF and Padmé |
+| Build | rusqlite's `bundled-sqlcipher` needs a crypto library: OpenSSL's libcrypto, found on the system or built from source for every target (`bundled-sqlcipher-vendored-openssl`, which Windows requires), or CommonCrypto on Apple platforms. Cross-compiling OpenSSL for four Android ABIs, iOS, Windows and Linux adds a Perl and C build per target and a second crypto stack to keep patched | A C compiler only, already needed by the server's SQLite and by the Android NDK and Xcode builds. CI today builds the Linux workspace and the Swift and Kotlin bindings on Linux, and needs nothing new |
+| Audit scope | AES-256-CBC with HMAC-SHA512 per page and PBKDF2 (SQLCipher 4.10.0 in libsqlite3-sys 0.36.0, checked in its sources), plus OpenSSL or CommonCrypto: all outside the design's suite | Only the suite's primitives, already in the audit scope |
+| Keys | The key passes into C code through `PRAGMA key` and lives in SQLCipher's memory | The key stays in a Rust zeroizing type, as every other key does |
+| Search | SQL and FTS5 work over plaintext pages | SQL can't look inside records. Bello needs no SQL search over content: the working copies are Loro documents held in memory, and word finding and search run over the loaded model (a 5,000-cell vocabulary in chunk D2's fixture) |
+| Metadata on disk | Whole pages are encrypted: the schema, indexes and row counts are hidden; the file size shows the total | The schema, table numbers, row counts per table, and padded record sizes show. Natural keys are replaced by blind indexes (`bello/local-index/v1`) and values are padded with Padmé, so no id, seq, hash or exact size is visible |
+| Tampering | Each page is authenticated and bound to its page number; a page can be rolled back to an older copy of itself | Each record is authenticated and bound to its table, row, group and store; a record can be rolled back to an older copy of itself |
+| Atomicity | SQLite transactions | The same: every store call is one transaction in WAL mode with `synchronous = FULL` |
+| Key rotation | `PRAGMA rekey` rewrites every page | Every record is re-sealed with new blind indexes in one transaction (`LocalStore::rekey`). Neither is needed for a new wrapping key, which only re-wraps the local storage key |
+| Performance | Encrypts and authenticates every page on every write and read, indexes included | Seals each record once per write (one HKDF, one XChaCha20-Poly1305 pass) and opens only the records read. Neither was measured in this chunk; the device benchmarks before release should include the store |
+
+The metadata SQLCipher hides and this layer doesn't (how many records each table holds, and their padded sizes) tells someone who copies the file how much a space holds and how active it is, not what it says. That was judged acceptable against a smaller audit scope, one crypto stack, a key that never leaves Rust, and a build that needs nothing new on any target.
+
+### The local store
+
+One directory per space holds `store.db` (with SQLite's `-wal` and `-shm` files) and the `write.lock` of the single-writer rule. The directory is excluded from backups and device transfer, and isn't named after the space id. The database holds one plaintext row with the format version and the wrapped local storage key (the `KeyWrapper` plaintext is `bello/local-key/v1 || 0x00 || space id || key`, so a key from another store is refused), and a `records` table of `(table id, record id, group index, nonce, ciphertext)`. Each record's key comes from `bello/local/v1` with its table id and record id, its associated data binds the store's space id, table, record id and group, and its plaintext carries its natural keys and is padded. The wire format (section 4.6) gives the bytes.
+
+What the store keeps for a space:
+
+- the device's wrapped per-space keys (the stored key record of wire format 4.6);
+- the membership log entries, and the join confirmation record of [receiving epoch keys](#receiving-epoch-keys) rule 7, which the device gives back to its keyring before replaying the log after a restart, so a confirmed join isn't alerted again;
+- received envelopes by document, each with a status, and the faults found on importing them (data model chunk D12);
+- the device's own commits, stored before they are exported; its sealed envelopes with their plaintext, device seq and spans, stored in one transaction with the document's sealed version vector and the last device seq before upload; and each replica's orphaned own changes;
+- each document's session record.
+
+The media cache stores media blobs as the server holds them, encrypted with their per-file keys, which live only inside documents in this store; it adds no layer of its own. SQLite's temporary storage is kept in memory and `secure_delete` overwrites deleted records, so neither temporary files nor free pages hold old ciphertext longer than needed. Working copies and published states are kept in memory and rebuilt from the store; persisting them as snapshots is left to data model chunk D12, which must never save a working copy while a replica is importing or rebuilding.
 
 ## What the server sees
 
@@ -771,7 +805,7 @@ Each chunk is one pull request. The adversarial harness grows in every chunk fro
 8. **Pairing:** HPKE PSK mode over the mailbox, both QR directions, the PAKE code path, device-only members.
 9. **Invitations:** commit-then-reveal safety code, single use, expiry, re-adding a device for another admin.
 10. **Recovery and delayed actions:** kit format and printing, seed derivation and erasure, adding a space to a kit, recovery add device, pending admin, propose, cancel and execute, kit replacement, starting a new space from a local copy.
-11. **Local storage encryption:** choose SQLCipher or per-record AEAD, then implement. The records it protects include the data model's queued sealing state (chunk D4): each document's sealed version vector stored atomically with the envelope plaintext and device seq, the device's own unaccepted and orphaned changes, and each replica's faults found on import (see the data model's chunk D12).
+11. **Local storage encryption:** per-record AEAD over bundled SQLite ([decision](#decision-per-record-aead-over-bundled-sqlite)), in the `bello-store` crate. The records it protects include the data model's queued sealing state (chunk D4): each document's sealed version vector stored atomically with the envelope plaintext and device seq, the device's own unaccepted and orphaned changes, and each replica's faults found on import (see the data model's chunk D12).
 
 Chunks 1 to 3 can start once this design is accepted. Chunks 4 onwards also depend on the data model design (checkpoint 2), which must adopt the snapshot, quarantine and publish constraints above.
 

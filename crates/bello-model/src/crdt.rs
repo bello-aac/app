@@ -51,6 +51,12 @@ use crate::deep::{DeepValue, DocumentRoots, DocumentType, StateHash};
 use crate::error::StateError;
 use crate::peer::PeerId;
 
+/// The Loro version the core is built with, as pinned in `Cargo.toml`.
+/// Local storage records it with a fault found because Loro panicked, so
+/// the envelope is tried again after an upgrade (data model, peer binding
+/// check 5).
+pub const LORO_VERSION: &str = "1.21.4";
+
 /// The change merge interval that disables merging of local commits.
 pub const NO_CHANGE_MERGING: i64 = -1;
 
@@ -295,4 +301,14 @@ fn walk_value(v: &LoroValue, level: usize) -> Result<DeepValue, StateError> {
         // the public API; treat it as a container Bello doesn't use.
         LoroValue::Container(_) => DeepValue::UnsupportedContainer,
     })
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn loro_version_matches_the_pin() {
+        let manifest = include_str!("../Cargo.toml");
+        let pin = format!("loro = \"={}\"", super::LORO_VERSION);
+        assert!(manifest.contains(&pin), "Cargo.toml must pin {pin}");
+    }
 }

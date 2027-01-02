@@ -11,7 +11,7 @@ The Bello AAC data model, as designed in [the data model](../../docs/design/data
 | `deep` | `DocumentType` and its schema roots; `DeepValue`, a mirror of Loro's deep values; its CBOR mapping and strict decoder; `DocumentRoots`, which fixes the root map, and the state hash. |
 | `invariants` | The design's 23 rules and when each is enforced, the invariant registry, `Validate` and `Checker`, and the invariants for the D1 types. |
 | `crdt` | The Loro settings every document needs (change merging off, timestamps on), and the walker that converts a Loro document into `DocumentRoots` by walking containers, so text, tree and counter containers are reported rather than flattened, stopping at level 17. |
-| `peer` | Peer id derivation (`bello/crdt-peer/v1`), reserved peers, sessions, and `SpaceStore`, the single-writer lock and session records of a space's local store. |
+| `peer` | Peer id derivation (`bello/crdt-peer/v1`), reserved peers and sessions. `bello-store`'s `LocalStore` keeps the session records and the single-writer lock. |
 | `record` | Action records: the compact JSON commit message of every change. |
 | `vocab` | The vocabulary draft: pages, cells, zones, actions and word forms; `VocabularyDraft` with the action API, commit splitting and layout confirmations; invariants 2 to 10; a generated fixture. |
 

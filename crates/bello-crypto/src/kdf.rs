@@ -25,6 +25,7 @@
 //! | `bello/recovery/sign/v1` | recovery seed | space id | none | [`recovery_signing_key`] |
 //! | `bello/recovery/kem/v1` | recovery seed | space id | none | [`recovery_kem_key`] |
 //! | `bello/local/v1` | local storage key | empty | table id (u16), record id | [`local_record_key`] |
+//! | `bello/local-index/v1` | local storage key | empty | table id (u16), role (u8), natural key | [`local_index`] |
 
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -53,6 +54,7 @@ enum Label {
     RecoverySign,
     RecoveryKem,
     Local,
+    LocalIndex,
 }
 
 impl Label {
@@ -70,6 +72,7 @@ impl Label {
             Label::RecoverySign => "bello/recovery/sign/v1",
             Label::RecoveryKem => "bello/recovery/kem/v1",
             Label::Local => "bello/local/v1",
+            Label::LocalIndex => "bello/local-index/v1",
         }
     }
 }
@@ -91,6 +94,7 @@ pub(crate) fn registry_labels() -> Vec<&'static str> {
         Label::RecoverySign,
         Label::RecoveryKem,
         Label::Local,
+        Label::LocalIndex,
     ]
     .into_iter()
     .map(Label::as_str)
@@ -347,6 +351,38 @@ pub fn local_record_key(key: &LocalStorageKey, table_id: u16, record_id: &[u8; 1
     ))
 }
 
+/// What a [`local_index`] names: one record, or a group of records that are
+/// read together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IndexRole {
+    /// The record id of one record.
+    Record = 1,
+    /// The group index shared by the records of one group (for example
+    /// every envelope of one document).
+    Group = 2,
+}
+
+/// `bello/local-index/v1`: a blind index for local storage, so the database
+/// never holds a record's natural key (a log seq, a document id, an
+/// envelope hash) in the clear.
+///
+/// `natural_key` must have a length fixed by `table_id` and `role`, as every
+/// HKDF field in the registry does; the local store defines those lengths.
+pub fn local_index(
+    key: &LocalStorageKey,
+    table_id: u16,
+    role: IndexRole,
+    natural_key: &[u8],
+) -> [u8; 16] {
+    *derive::<16>(
+        Label::LocalIndex,
+        key.expose_secret(),
+        None,
+        &[&table_id.to_be_bytes(), &[role as u8], natural_key],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +424,7 @@ mod tests {
         let local = LocalStorageKey::from_secret_bytes(&hex_array(&inputs["local_storage_key"]));
         let table_id = u16::try_from(inputs["table_id"].as_u64().unwrap()).unwrap();
         let record_id: [u8; 16] = hex_array(&inputs["record_id"]);
+        assert_eq!(inputs["index_role"].as_u64(), Some(IndexRole::Group as u64));
         // The wrap seed's fields are the wrap info's.
         let wrap = &file["hpke"]["wrap_info"];
 
@@ -469,6 +506,10 @@ mod tests {
                 local_record_key(&local, table_id, &record_id)
                     .secret_bytes()
                     .to_vec(),
+            ),
+            (
+                "bello/local-index/v1",
+                local_index(&local, table_id, IndexRole::Group, &document_id.0).to_vec(),
             ),
         ];
 

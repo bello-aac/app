@@ -13,7 +13,8 @@
   "record_id": "101112131415161718191a1b1c1d1e1f",
   "kind": 3,
   "epoch": 7,
-  "table_id": 258
+  "table_id": 258,
+  "index_role": 2
  },
  "hkdf": [
   {
@@ -99,6 +100,13 @@
    "salt": "",
    "info": "62656c6c6f2f6c6f63616c2f7631000102101112131415161718191a1b1c1d1e1f",
    "okm": "e31b138f1b745a5eaf28c5474ec17a80cc76b0e49a3530bf4dadae596c31a139"
+  },
+  {
+   "label": "bello/local-index/v1",
+   "ikm": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+   "salt": "",
+   "info": "62656c6c6f2f6c6f63616c2d696e6465782f763100010202b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+   "okm": "455d912e1f034c122c8a5fb81ea3c946"
   }
  ],
  "safety_code": {

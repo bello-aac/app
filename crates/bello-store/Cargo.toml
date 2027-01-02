@@ -1,0 +1,36 @@
+[package]
+name = "bello-store"
+description = "Encrypted local storage for Bello AAC: one space's store on a device, per-record XChaCha20-Poly1305 over bundled SQLite under a local storage key the platform wraps (encryption chunk 11)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Versions are pinned exactly, as in the other core crates.
+[dependencies]
+# KeyWrapper, ProtectionClass and the wrapped per-space key record.
+bello-core = { path = "../bello-core" }
+# The local storage key, bello/local/v1 and bello/local-index/v1,
+# XChaCha20-Poly1305 and Padmé padding.
+bello-crypto = { path = "../bello-crypto" }
+# The join confirmation record (JoinRecord).
+bello-log = { path = "../bello-log" }
+# Document, device and space ids, sessions and peer derivation, and the
+# replica's statuses and faults.
+bello-model = { path = "../bello-model" }
+# Version vectors and ID spans of the outbox. The same exact version
+# bello-model pins (data model, "How the core uses Loro").
+loro = "=1.21.4"
+# SQLite, compiled from the bundled amalgamation (public domain) as the sync
+# server does, so every platform runs the same SQLite with no system
+# library and no second crypto library. rusqlite is MIT.
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# The insecure software KeyWrapper. Test builds only.
+bello-core = { path = "../bello-core", features = ["insecure-test-key-wrappers"] }

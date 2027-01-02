@@ -228,7 +228,8 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/sas/v1` | Invitation transcript hash | Empty | none | 8 | Safety code: `u64(output) mod 1 000 000`, six decimal digits with leading zeros |
 | `bello/recovery/sign/v1` | Recovery seed (32) | Space id | none | 32 | Ed25519 seed of the space's recovery key |
 | `bello/recovery/kem/v1` | Recovery seed (32) | Space id | none | 32 | X-Wing seed of the space's recovery key |
-| `bello/local/v1` | Local storage key | Empty | u16(table id) \|\| record id (16) | 32 | Per-record local key (device-local, not on the wire; only if chunk 11 chooses per-record AEAD). Table id `0xFFFF` is reserved for the insecure test key wrappers (4.6) and never used by local storage |
+| `bello/local/v1` | Local storage key | Empty | u16(table id) \|\| record id (16) | 32 | XChaCha20-Poly1305 key of one local storage record (device-local, not on the wire; section 4.6). Table id `0xFFFF` is reserved for the insecure test key wrappers (4.6) and never used by local storage |
+| `bello/local-index/v1` | Local storage key | Empty | u16(table id) \|\| u8(role) \|\| natural key | 16 | Blind index of a local storage record (role 1, the record id) or group (role 2, the group index); device-local (section 4.6); new. The natural key's length is fixed by the table and role |
 
 ### 4.3 HPKE labels
 
@@ -282,12 +283,43 @@ These never leave the device and never reach the server. They are listed so no o
 | --- | --- | --- |
 | `bello/keyblob/v1` | Plaintext the core hands to the platform `KeyWrapper` for one device key | `label \|\| 0x00 \|\| u8(purpose) \|\| space id (16) \|\| secret (32)` (66 bytes). Purpose 1 is the content signing key (device class), 2 the KEM key (device class), 3 the log signing key (admin class). The core checks the whole header after unwrapping. |
 | `bello/test-key-wrapper/v1` | Associated data of the insecure software wrappers used only in tests and tooling (`bello_core::keys::insecure`) | `label \|\| 0x00 \|\| u8(class) \|\| key id (16) \|\| record id (16) \|\| key name`, with class 1 for device and 2 for admin. These wrappers derive their sealing keys with `bello/local/v1` and table id `0xFFFF`, which local storage must never use. |
+| `bello/local-key/v1` | Plaintext the core hands to the platform `KeyWrapper` (device class, key name `bello.device.v1`) for a store's local storage key | `label \|\| 0x00 \|\| space id (16) \|\| key (32)` (67 bytes). The core checks the whole header after unwrapping, so a key blob from another space's store is refused. |
+| `bello/local-record/v1` | Associated data of a local storage record | `label \|\| 0x00 \|\| space id (16) \|\| u16(table id) \|\| record id (16) \|\| u8(has group) \|\| [group index (16)]` |
 
 **Stored key record.** A device keeps its wrapped keys for one space in a record (`WrappedSpaceKeys`), also device-local:
 
 `u8(version = 1) || space id (16) || u8(flags) || blob(content signing) || blob(KEM) || [blob(log signing)]`
 
 `blob(x)` is `u32(len(x)) || x`, big-endian, with `1 <= len(x) <= 4096`. Flag bit `0x01` means the log signing blob is present; other bits must be zero, and no bytes may follow the last blob. Each blob is what the platform `KeyWrapper` returned for a `bello/keyblob/v1` plaintext, and starts with the wrapping key id. Version 1 implies the wrapping key names `bello.device.v1` (content signing and KEM blobs) and `bello.admin.v1` (log signing blob); using a new key name needs a new record version. The record is not authenticated as a whole: the space id in it is confirmed only when a blob unwraps, because each blob binds its space id.
+
+**Local store.** A device keeps each space's local data in its own SQLite database (`bello-store`; encryption.md, [local storage](encryption.md#local-storage)). Only these rows are in the clear:
+
+- `meta`: one row `(id = 0, version, key_blob)`. `version` is 1. `key_blob` is what the `KeyWrapper` returned for the `bello/local-key/v1` plaintext, 1 to 4096 bytes.
+- `records`: `(tbl, id, grp, nonce, ct)`, primary key `(tbl, id)`, indexed on `(tbl, grp)`. For a record of table `t` with natural key `k` and, in grouped tables, group key `g`:
+  - `id = bello/local-index/v1(key, t, 1, k)` and `grp = bello/local-index/v1(key, t, 2, g)`, or null in ungrouped tables;
+  - `nonce` is 24 random bytes, fresh for every write;
+  - `ct = XChaCha20-Poly1305(bello/local/v1(key, t, id), nonce, aad, pad(plaintext))` with the `bello/local-record/v1` associated data above, where `plaintext = u8(1) || bytes(k) || u8(has group) || [bytes(g)] || value`, `bytes(x) = u32(len(x)) || x`, and `pad` is section 3.1.
+
+  On reading, a record that fails authentication is reported as tampered and nothing of it is returned; the ids the plaintext's natural keys give must equal the row's.
+
+Tables, with integers big-endian and `spans = u32(n) || (u64(peer) || u32(start) || u32(end))*`:
+
+| `t` | Table | Natural key | Group | Value |
+| --- | --- | --- | --- | --- |
+| 1 | Space keys | empty | none | The stored key record above |
+| 2 | Log entry | u64(seq) | none | The entry's encoding (section 5.1) |
+| 3 | Join record | empty | none | u64(head seq) \|\| verdict digest (32) |
+| 4 | Envelope | envelope hash (32) | document id | The envelope's encoding (section 6.1) |
+| 5 | Envelope status | envelope hash (32) | document id | u8: 0 received, 1 applied, 2 duplicate, 3 held, 4 quarantined, 5 dependent-quarantined |
+| 6 | Sealed | document id | none | The sealed version vector, in Loro's `VersionVector::encode` |
+| 7 | Outbox | u64(device seq) | document id | envelope hash (32) \|\| spans \|\| bytes(change payload) \|\| bytes(envelope) |
+| 8 | Device seq | empty | none | u64(last device seq used) |
+| 9 | Own change | document id \|\| u64(peer) \|\| u32(start) | document id | u32(end) \|\| bytes(Loro updates) |
+| 10 | Orphans | document id | none | u32(n) \|\| bytes(Loro updates) per orphan |
+| 11 | Learned fault | envelope hash (32) | document id | u8(kind): 1 peers, 2 undeclared dependency, 3 Loro error `\|\| bytes(message)`, 4 Loro panic `\|\| bytes(Loro version)`, 5 not updates, 6 empty, 7 roots `\|\| bytes(state error code)` |
+| 12 | Session | document id | none | u64(session) \|\| u8(0 open, 1 clean) |
+
+A stored Loro panic whose Loro version differs from the running one is ignored, so the envelope is tried again after an upgrade. These formats are device-local: a new store version changes them, with a migration.
 
 ## 5. Membership log
 
@@ -1232,6 +1264,7 @@ The design is silent on these. They are choices made here, for review; none chan
   - The signer of an entry starting an epoch keeps the new key only inside the entry; it reads the key back from its own wrap once the entry is verified. Rebuilding after a lost compare-and-swap builds from the body again with a fresh key and a key history link as of the new head; an automatic rotate is dropped as moot once an epoch with a trusted key is in effect.
   - A device removed by an entry has no wrap in it and stops at that entry: it holds no key for anything sealed afterwards.
   - The valid log keeps each member device's X-Wing public key, not only its key id, so the wrap check of section 5.3 needs nothing but the log.
+- **Local storage details fixed in chunk 11:** per-record XChaCha20-Poly1305 over bundled SQLite rather than SQLCipher (encryption.md, [decision](encryption.md#decision-per-record-aead-over-bundled-sqlite)); one local storage key per space's store; blind indexes from the new label `bello/local-index/v1` in place of natural keys; records padded with Padmé; the device-local labels `bello/local-key/v1` and `bello/local-record/v1`; and the tables of section 4.6.
 - **Server protocol details fixed in chunk 7:** unreadable frames are answered with request id 0 and end the connection; a failed `Auth` or `CreateSpace` ends the connection, `Auth` does not reveal whether a space exists, and unauthenticated connections time out; status 12 for server failures; log appends past quota plus a margin are limited to bounded kinds that keep removal, cancelling and kit recovery possible; mailbox caps answer status 11; device-only connections cannot append, and only admin and member connections upload media; a complete blob is not stored twice; closed mailbox ids stay taken until they expire.
 
 ## 16. Appendix: worked examples
