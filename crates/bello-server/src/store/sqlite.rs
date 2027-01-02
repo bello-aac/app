@@ -205,7 +205,7 @@ impl Store for SqliteStore {
         bytes
             .map(|b| {
                 SpaceState::decode(&b)
-                    .map_err(|e| StoreError::Backend(format!("stored state: {}", e.0)))
+                    .map_err(|e| StoreError::Backend(format!("stored state: {e}")))
             })
             .transpose()
     }

@@ -33,7 +33,7 @@ Each connection handles its requests in order, so a `MailboxFetch` that waits (u
 | Stored | Form |
 | --- | --- |
 | Membership log entries | Signed plaintext header, encrypted body and wraps as received, and the server's receive time |
-| Per-space state | Log head, current epoch number and its commitment, the access list (device ids, public signing keys, flags, sponsors, when added) and delayed-action proposals (every pending one, at most 64 from admin keys, and the 64 most recent resolved ones) |
+| Per-space state | Log head, current epoch number and its commitment, the access list (device ids, public signing keys, flags, sponsors, when added) and delayed-action proposals (every pending one, at most 64 from admin keys, the 64 most recent resolved ones, and the latest recovery proposal) |
 | Envelopes | The whole encoded envelope as received, with its document id, sender device id, device seq, space-wide cursor and receive time |
 | Media | Ciphertext blobs by content address (SHA-256 of the ciphertext), per space |
 | Mailboxes | Opaque messages in numbered slots, deleted when the mailbox is closed or expires (10 minutes for pairing, at most 7 days for invitations); nameplate numbers for pairing by code |
@@ -69,16 +69,15 @@ It can't see names, roles other than the admin flag, boards, calendars, recordin
 
 | Module | Role |
 | --- | --- |
-| `cbor` | Strict deterministic CBOR (wire format 1.2 and 1.3) |
-| `wire` | Server-visible structures: log headers, access operations, wraps, envelope headers, key ids and hashes |
+| `wire` | Server-visible structures: log headers, access operations, wraps, envelope decoding, key ids and hashes |
 | `rules` | Genesis and append checks, as pure functions from state to state |
 | `state` | What the server tracks per space |
 | `store` | The storage trait and its two implementations |
 | `service` | The message layer: frames, authentication, requests (synchronous, transport-independent) |
 | `net` | TLS 1.3 and WebSocket transport (tokio, rustls with ring, tokio-tungstenite), channel binding, notifications |
 
-The `wire` types and the CBOR codec overlap with what the envelope and membership log chunks (4 and 5) define for clients. They are kept minimal and server-side here, and should move to one shared crate once those chunks land.
+The server decodes and hashes with the same crates clients use, because clients judge the server by what an honest server would refuse: `bello-cbor` for the CBOR profile (frames and log headers as trees within an item budget of 4096, wraps with the pull decoder), `bello-crypto::hash` for key ids, entry hashes, wraps hashes and plain SHA-256, and `bello-envelope`'s keyless `Envelope::decode` for uploaded envelopes, after which the server runs its own extra checks (wire format 11.4, type 5). The log types in `wire` (`LogHeader`, `AccessOp`, `LogEntry`, the wraps shape check) depend only on those crates and are due to move, with the rules in `rules`, into the membership log crate (encryption chunk 5).
 
 ## Tests
 
-`cargo test -p bello-server` runs unit tests for the codec, structures and both stores, a test per server rule (`tests/rules.rs`), and end-to-end tests (`tests/server.rs`) that start the server in-process with a self-signed certificate and talk to it over real TLS WebSocket connections: channel binding, compare-and-swap races, access list enforcement, envelopes, media, mailboxes and their expiry, creation limits, and oversized and malformed messages.
+`cargo test -p bello-server` runs unit tests for the structures and both stores, a test per server rule (`tests/rules.rs`), and end-to-end tests (`tests/server.rs`) that start the server in-process with a self-signed certificate and talk to it over real TLS WebSocket connections: channel binding, compare-and-swap races, access list enforcement, envelopes, media, mailboxes and their expiry, creation limits, and oversized and malformed messages.

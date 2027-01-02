@@ -20,9 +20,12 @@
 //!
 //! [`decode`] checks each rule directly as it reads, and [`encode`] refuses to
 //! produce anything outside the profile, so `encode(decode(b)) == b` for every
-//! accepted `b`. Schema checks (which keys a map may hold, fixed sizes, enum
-//! values) belong to the structure being decoded; [`Fields`] helps with the
-//! map part.
+//! accepted `b`. [`Writer`] builds a message from parts, including parts
+//! already encoded, and [`encoded_len`] gives a value's encoded length without
+//! encoding it. Schema checks (which keys a map may hold, fixed sizes, enum
+//! values) belong to the structure being decoded; [`Fields`] and
+//! [`MapReader`] help with the map part, and the owned accessors
+//! ([`Value::into_uint`] and the others) with the rest.
 //!
 //! Untrusted input: a [`Value`] tree can take about 40 times the size of its
 //! encoding, so [`decode_with_limits`] bounds the number of items (failing
@@ -561,8 +564,15 @@ impl<'a> Decoder<'a> {
         self.reader.map_key(previous)
     }
 
-    /// Reads the next item as a [`Value`] tree, within `limits`. Its depth
-    /// counts from 1 again, as for an embedded encoding.
+    /// Reads the next item as a [`Value`] tree, within `limits`.
+    ///
+    /// The limits apply to this item alone, as if it were a separate
+    /// encoding: its items are counted from 0 and its depth from 1, not from
+    /// the containers already opened around it. A caller reading inside open
+    /// containers must lower the depth by their number, for example
+    /// `Limits { max_depth: MAX_DEPTH - 2, .. }` for an item inside a map
+    /// inside an array, or the input as a whole could nest deeper than the
+    /// profile's 16 levels.
     pub fn value(&mut self, limits: Limits) -> Result<Value, Error> {
         let mut sub = Reader::new(&self.reader.bytes[self.reader.pos..], limits);
         let value = sub.item(1)?;
@@ -582,72 +592,210 @@ impl<'a> Decoder<'a> {
 /// Encodes `value` in the profile. Fails only if `value` breaks it: map keys
 /// out of order or repeated, or nesting deeper than 16 levels.
 pub fn encode(value: &Value) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_item(&mut out, value, 1)?;
-    Ok(out)
+    let mut w = Writer::new();
+    w.value(value)?;
+    Ok(w.into_bytes())
 }
 
-fn write_head(out: &mut Vec<u8>, major: u8, n: u64) {
-    let m = major << 5;
-    if n < 24 {
-        out.push(m | n as u8);
-    } else if n <= 0xff {
-        out.push(m | 24);
-        out.push(n as u8);
-    } else if n <= 0xffff {
-        out.push(m | 25);
-        out.extend_from_slice(&(n as u16).to_be_bytes());
-    } else if n <= 0xffff_ffff {
-        out.push(m | 26);
-        out.extend_from_slice(&(n as u32).to_be_bytes());
-    } else {
-        out.push(m | 27);
-        out.extend_from_slice(&n.to_be_bytes());
-    }
-}
-
-fn write_item(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), Error> {
+/// The length of `value`'s encoding, without encoding it. For a value that
+/// [`encode`] accepts, this is the length of its output; for a decoded value
+/// it is the length of the bytes it was decoded from, as every accepted
+/// encoding is canonical.
+pub fn encoded_len(value: &Value) -> usize {
     match value {
-        Value::Uint(n) => write_head(out, 0, *n),
-        Value::Bytes(b) => {
-            write_head(out, 2, b.len() as u64);
-            out.extend_from_slice(b);
-        }
-        Value::Text(t) => {
-            write_head(out, 3, t.len() as u64);
-            out.extend_from_slice(t.as_bytes());
-        }
+        Value::Uint(n) => head_len(*n),
+        Value::Bytes(b) => head_len(b.len() as u64) + b.len(),
+        Value::Text(t) => head_len(t.len() as u64) + t.len(),
         Value::Array(items) => {
-            if depth > MAX_DEPTH {
-                return Err(Error::TooDeep);
-            }
-            write_head(out, 4, items.len() as u64);
-            for item in items {
-                write_item(out, item, depth + 1)?;
-            }
+            head_len(items.len() as u64) + items.iter().map(encoded_len).sum::<usize>()
         }
         Value::Map(entries) => {
-            if depth > MAX_DEPTH {
-                return Err(Error::TooDeep);
+            head_len(entries.len() as u64)
+                + entries
+                    .iter()
+                    .map(|(k, v)| head_len(*k) + encoded_len(v))
+                    .sum::<usize>()
+        }
+        Value::Bool(_) | Value::Null => 1,
+    }
+}
+
+/// The length of a head with argument `n`, in shortest form.
+fn head_len(n: u64) -> usize {
+    match n {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
+/// A streaming encoder, for building a message from parts without a
+/// [`Value`] tree, including parts that are already encoded (such as stored
+/// envelopes or log entries) with [`Writer::raw`].
+///
+/// Every head is written in shortest form with a definite length, so the
+/// output is in the profile as long as the caller writes a valid structure:
+/// exactly the number of items each [`Writer::array`] and [`Writer::map`]
+/// announces, map keys in strictly ascending order, at most 16 levels of
+/// nesting, and only profile encodings through [`Writer::raw`]. Those
+/// structural rules are the caller's; [`Writer::value`] and [`encode`]
+/// check them for a whole [`Value`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Writer {
+    out: Vec<u8>,
+}
+
+impl Writer {
+    /// An empty writer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The bytes written.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
+
+    /// How many bytes have been written.
+    pub fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Whether nothing has been written.
+    pub fn is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    fn head(&mut self, major: u8, n: u64) {
+        let m = major << 5;
+        if n < 24 {
+            self.out.push(m | n as u8);
+        } else if n <= 0xff {
+            self.out.push(m | 24);
+            self.out.push(n as u8);
+        } else if n <= 0xffff {
+            self.out.push(m | 25);
+            self.out.extend_from_slice(&(n as u16).to_be_bytes());
+        } else if n <= 0xffff_ffff {
+            self.out.push(m | 26);
+            self.out.extend_from_slice(&(n as u32).to_be_bytes());
+        } else {
+            self.out.push(m | 27);
+            self.out.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+
+    /// An unsigned integer.
+    pub fn uint(&mut self, n: u64) -> &mut Self {
+        self.head(0, n);
+        self
+    }
+
+    /// A byte string.
+    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.head(2, b.len() as u64);
+        self.out.extend_from_slice(b);
+        self
+    }
+
+    /// A text string.
+    pub fn text(&mut self, t: &str) -> &mut Self {
+        self.head(3, t.len() as u64);
+        self.out.extend_from_slice(t.as_bytes());
+        self
+    }
+
+    /// The head of an array of `len` items. The caller writes the items.
+    pub fn array(&mut self, len: usize) -> &mut Self {
+        self.head(4, len as u64);
+        self
+    }
+
+    /// The head of a map of `len` entries. The caller writes each key, in
+    /// strictly ascending order, followed by its value.
+    pub fn map(&mut self, len: usize) -> &mut Self {
+        self.head(5, len as u64);
+        self
+    }
+
+    /// `false` or `true`.
+    pub fn bool(&mut self, b: bool) -> &mut Self {
+        self.out.push(if b { 0xf5 } else { 0xf4 });
+        self
+    }
+
+    /// `null`.
+    pub fn null(&mut self) -> &mut Self {
+        self.out.push(0xf6);
+        self
+    }
+
+    /// Bytes that are already one or more complete items in the profile,
+    /// copied as they are.
+    pub fn raw(&mut self, encoded: &[u8]) -> &mut Self {
+        self.out.extend_from_slice(encoded);
+        self
+    }
+
+    /// A whole value, checked as [`encode`] checks it, at the top level of
+    /// nesting. On failure nothing is written.
+    pub fn value(&mut self, value: &Value) -> Result<&mut Self, Error> {
+        let start = self.out.len();
+        if let Err(e) = self.item(value, 1) {
+            self.out.truncate(start);
+            return Err(e);
+        }
+        Ok(self)
+    }
+
+    fn item(&mut self, value: &Value, depth: usize) -> Result<(), Error> {
+        match value {
+            Value::Uint(n) => {
+                self.uint(*n);
             }
-            write_head(out, 5, entries.len() as u64);
-            let mut previous: Option<u64> = None;
-            for (key, item) in entries {
-                match previous {
-                    Some(p) if *key == p => return Err(Error::DuplicateKey),
-                    Some(p) if *key < p => return Err(Error::UnsortedKeys),
-                    _ => {}
+            Value::Bytes(b) => {
+                self.bytes(b);
+            }
+            Value::Text(t) => {
+                self.text(t);
+            }
+            Value::Array(items) => {
+                if depth > MAX_DEPTH {
+                    return Err(Error::TooDeep);
                 }
-                previous = Some(*key);
-                write_head(out, 0, *key);
-                write_item(out, item, depth + 1)?;
+                self.array(items.len());
+                for item in items {
+                    self.item(item, depth + 1)?;
+                }
+            }
+            Value::Map(entries) => {
+                if depth > MAX_DEPTH {
+                    return Err(Error::TooDeep);
+                }
+                self.map(entries.len());
+                let mut previous: Option<u64> = None;
+                for (key, item) in entries {
+                    match previous {
+                        Some(p) if *key == p => return Err(Error::DuplicateKey),
+                        Some(p) if *key < p => return Err(Error::UnsortedKeys),
+                        _ => {}
+                    }
+                    previous = Some(*key);
+                    self.uint(*key);
+                    self.item(item, depth + 1)?;
+                }
+            }
+            Value::Bool(b) => {
+                self.bool(*b);
+            }
+            Value::Null => {
+                self.null();
             }
         }
-        Value::Bool(false) => out.push(0xf4),
-        Value::Bool(true) => out.push(0xf5),
-        Value::Null => out.push(0xf6),
+        Ok(())
     }
-    Ok(())
 }
 
 /// Why a map doesn't match its schema.
@@ -699,6 +847,144 @@ impl<'a> Fields<'a> {
     pub fn finish(self) -> Result<(), FieldError> {
         match self.entries.get(self.next) {
             Some((k, _)) => Err(FieldError::Unknown(*k)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Why a decoded value doesn't have the shape a schema asks for, as the
+/// owned accessors ([`Value::into_uint`] and the others) and [`MapReader`]
+/// report it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShapeError {
+    /// The value is of another type than the one asked for.
+    UnexpectedType,
+    /// A byte string or array has another length than the one asked for.
+    WrongLength,
+    /// A required map key is absent.
+    MissingKey(u64),
+    /// A map key the schema doesn't define.
+    UnknownKey(u64),
+}
+
+impl ShapeError {
+    /// A stable code, for logs and tests.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ShapeError::UnexpectedType => "unexpected-type",
+            ShapeError::WrongLength => "wrong-length",
+            ShapeError::MissingKey(_) => "missing-key",
+            ShapeError::UnknownKey(_) => "unknown-key",
+        }
+    }
+}
+
+impl fmt::Display for ShapeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ShapeError::MissingKey(k) | ShapeError::UnknownKey(k) => {
+                write!(f, "value does not match its schema: {} {k}", self.code())
+            }
+            _ => write!(f, "value does not match its schema: {}", self.code()),
+        }
+    }
+}
+
+impl std::error::Error for ShapeError {}
+
+/// Owned accessors, which move the contents out instead of copying them
+/// (a log entry body or a media part can be a megabyte).
+impl Value {
+    /// The integer.
+    pub fn into_uint(self) -> Result<u64, ShapeError> {
+        self.as_uint().ok_or(ShapeError::UnexpectedType)
+    }
+
+    /// The byte string.
+    pub fn into_bytes(self) -> Result<Vec<u8>, ShapeError> {
+        match self {
+            Value::Bytes(b) => Ok(b),
+            _ => Err(ShapeError::UnexpectedType),
+        }
+    }
+
+    /// A byte string of exactly `N` bytes.
+    pub fn into_fixed<const N: usize>(self) -> Result<[u8; N], ShapeError> {
+        self.into_bytes()?
+            .try_into()
+            .map_err(|_| ShapeError::WrongLength)
+    }
+
+    /// The text string.
+    pub fn into_text(self) -> Result<String, ShapeError> {
+        match self {
+            Value::Text(t) => Ok(t),
+            _ => Err(ShapeError::UnexpectedType),
+        }
+    }
+
+    /// The boolean.
+    pub fn into_bool(self) -> Result<bool, ShapeError> {
+        self.as_bool().ok_or(ShapeError::UnexpectedType)
+    }
+
+    /// The array's elements.
+    pub fn into_array(self) -> Result<Vec<Value>, ShapeError> {
+        match self {
+            Value::Array(items) => Ok(items),
+            _ => Err(ShapeError::UnexpectedType),
+        }
+    }
+
+    /// The elements of an array of exactly `len` elements.
+    pub fn into_array_n(self, len: usize) -> Result<Vec<Value>, ShapeError> {
+        let items = self.into_array()?;
+        if items.len() != len {
+            return Err(ShapeError::WrongLength);
+        }
+        Ok(items)
+    }
+
+    /// A [`MapReader`] over the map's entries.
+    pub fn into_map(self) -> Result<MapReader, ShapeError> {
+        match self {
+            Value::Map(entries) => Ok(MapReader { entries }),
+            _ => Err(ShapeError::UnexpectedType),
+        }
+    }
+}
+
+/// Takes a map's values by key, in any order, moving them out, and refuses
+/// the keys nobody took when finished.
+///
+/// It differs from [`Fields`] in when an unknown key is reported. `Fields`
+/// is asked in ascending key order and fails as soon as it passes a key it
+/// wasn't asked for, which suits a design that puts the unknown-key check
+/// first. `MapReader` reports unknown keys only at [`MapReader::finish`], so
+/// the checks a structure makes on the fields it knows (a suite number, a
+/// size limit) run first, whatever other keys are present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapReader {
+    entries: Vec<(u64, Value)>,
+}
+
+impl MapReader {
+    /// Removes and returns the value of `key`, or `None` if it is absent.
+    pub fn optional(&mut self, key: u64) -> Option<Value> {
+        let i = self.entries.iter().position(|(k, _)| *k == key)?;
+        Some(self.entries.remove(i).1)
+    }
+
+    /// Removes and returns the value of `key`, which must be present.
+    pub fn required(&mut self, key: u64) -> Result<Value, ShapeError> {
+        self.optional(key).ok_or(ShapeError::MissingKey(key))
+    }
+
+    /// Fails with the smallest key not taken, if any.
+    pub fn finish(self) -> Result<(), ShapeError> {
+        match self.entries.iter().map(|(k, _)| *k).min() {
+            Some(k) => Err(ShapeError::UnknownKey(k)),
             None => Ok(()),
         }
     }
@@ -845,6 +1131,135 @@ mod tests {
         let v = Value::from(m);
         assert_eq!(v.depth(), 2);
         assert_eq!(encode(&v).unwrap(), [0xa2, 0x01, 0xf5, 0x09, 0x81, 0xf6]);
+    }
+
+    #[test]
+    fn writer_writes_shortest_heads_and_raw_items() {
+        let mut w = Writer::new();
+        assert!(w.is_empty());
+        w.array(5)
+            .uint(23)
+            .uint(24)
+            .bytes(&[1, 2])
+            .text("a")
+            .map(2)
+            .uint(1)
+            .bool(false)
+            .uint(256)
+            .raw(&[0xf6]);
+        assert_eq!(w.len(), 16);
+        assert_eq!(
+            w.into_bytes(),
+            [
+                0x85, 0x17, 0x18, 0x18, 0x42, 1, 2, 0x61, b'a', 0xa2, 0x01, 0xf4, 0x19, 0x01, 0x00,
+                0xf6,
+            ]
+        );
+        let mut w = Writer::new();
+        w.uint(u64::MAX).uint(1 << 32).uint(65_535).uint(65_536);
+        assert_eq!(
+            w.into_bytes(),
+            [
+                &[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..],
+                &[0x1b, 0, 0, 0, 1, 0, 0, 0, 0],
+                &[0x19, 0xff, 0xff],
+                &[0x1a, 0, 1, 0, 0],
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn writer_value_checks_and_writes_nothing_on_failure() {
+        let mut w = Writer::new();
+        w.array(1);
+        let unsorted = Value::Array(vec![Value::Map(vec![(2, Value::Null), (1, Value::Null)])]);
+        assert_eq!(w.value(&unsorted), Err(Error::UnsortedKeys));
+        assert_eq!(w.len(), 1);
+        w.value(&Value::Null).unwrap();
+        assert_eq!(w.into_bytes(), [0x81, 0xf6]);
+    }
+
+    #[test]
+    fn encoded_len_counts_heads_and_contents() {
+        assert_eq!(encoded_len(&Value::Uint(23)), 1);
+        assert_eq!(encoded_len(&Value::Uint(24)), 2);
+        assert_eq!(encoded_len(&Value::Uint(1 << 32)), 9);
+        assert_eq!(encoded_len(&Value::Bytes(vec![0; 300])), 303);
+        assert_eq!(encoded_len(&Value::Text("hi".into())), 3);
+        let v = Value::Array(vec![Value::Map(vec![
+            (1, Value::Bool(true)),
+            (500, Value::Null),
+        ])]);
+        assert_eq!(encoded_len(&v), encode(&v).unwrap().len());
+    }
+
+    #[test]
+    fn owned_accessors_move_or_report_the_shape() {
+        assert_eq!(Value::Uint(7).into_uint(), Ok(7));
+        assert_eq!(Value::Null.into_uint(), Err(ShapeError::UnexpectedType));
+        assert_eq!(Value::Bytes(vec![1, 2]).into_bytes(), Ok(vec![1, 2]));
+        assert_eq!(Value::Uint(1).into_bytes(), Err(ShapeError::UnexpectedType));
+        assert_eq!(Value::Bytes(vec![1, 2]).into_fixed::<2>(), Ok([1, 2]));
+        assert_eq!(
+            Value::Bytes(vec![1, 2]).into_fixed::<3>(),
+            Err(ShapeError::WrongLength)
+        );
+        assert_eq!(
+            Value::Text("a".into()).into_fixed::<1>(),
+            Err(ShapeError::UnexpectedType)
+        );
+        assert_eq!(Value::Text("a".into()).into_text(), Ok("a".to_owned()));
+        assert_eq!(
+            Value::Bytes(vec![]).into_text(),
+            Err(ShapeError::UnexpectedType)
+        );
+        assert_eq!(Value::Bool(true).into_bool(), Ok(true));
+        assert_eq!(Value::Null.into_bool(), Err(ShapeError::UnexpectedType));
+        let pair = Value::Array(vec![Value::Null, Value::Uint(1)]);
+        assert_eq!(pair.clone().into_array().map(|a| a.len()), Ok(2));
+        assert_eq!(pair.clone().into_array_n(2).map(|a| a.len()), Ok(2));
+        assert_eq!(pair.into_array_n(3), Err(ShapeError::WrongLength));
+        assert_eq!(Value::Null.into_array(), Err(ShapeError::UnexpectedType));
+        assert_eq!(
+            Value::Array(vec![]).into_map(),
+            Err(ShapeError::UnexpectedType)
+        );
+        let byte_buffer = vec![9u8; 64];
+        let ptr = byte_buffer.as_ptr();
+        let moved = Value::Bytes(byte_buffer).into_bytes().unwrap();
+        assert!(core::ptr::eq(moved.as_ptr(), ptr));
+        assert_eq!(ShapeError::MissingKey(3).code(), "missing-key");
+        assert_eq!(
+            ShapeError::UnknownKey(9).to_string(),
+            "value does not match its schema: unknown-key 9"
+        );
+    }
+
+    #[test]
+    fn map_reader_takes_keys_in_any_order_and_reports_unknown_keys_last() {
+        let map = Value::Map(vec![
+            (1, Value::Uint(1)),
+            (3, Value::Uint(3)),
+            (9, Value::Null),
+        ]);
+        let mut m = map.clone().into_map().unwrap();
+        assert_eq!(m.required(3), Ok(Value::Uint(3)));
+        assert_eq!(m.optional(2), None);
+        assert_eq!(m.required(2), Err(ShapeError::MissingKey(2)));
+        assert_eq!(m.required(1), Ok(Value::Uint(1)));
+        // A key is taken once.
+        assert_eq!(m.optional(1), None);
+        assert_eq!(m.clone().finish(), Err(ShapeError::UnknownKey(9)));
+        assert_eq!(m.optional(9), Some(Value::Null));
+        assert_eq!(m.finish(), Ok(()));
+        // Unlike Fields, a smaller unknown key doesn't stop a larger known
+        // one from being read; it is reported at the end.
+        let mut m = Value::Map(vec![(0, Value::Null), (5, Value::Uint(5))])
+            .into_map()
+            .unwrap();
+        assert_eq!(m.required(5), Ok(Value::Uint(5)));
+        assert_eq!(m.finish(), Err(ShapeError::UnknownKey(0)));
     }
 
     #[test]

@@ -19,7 +19,11 @@ path = "src/main.rs"
 # rcgen are Apache-2.0/ISC/MIT; ring is Apache-2.0 AND ISC; bundled SQLite is
 # public domain. No GPL or AGPL code.
 [dependencies]
+# The shared decoders and hashes, so the server and clients run the same code
+# on everything the server checks.
+bello-cbor = { path = "../bello-cbor" }
 bello-crypto = { path = "../bello-crypto" }
+bello-envelope = { path = "../bello-envelope" }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = { version = "=0.4.4", default-features = false }
 # Used by the binary's --self-signed flag for local development.
@@ -28,6 +32,7 @@ rusqlite = { version = "=0.38.0", features = ["bundled"] }
 # ring provider, TLS 1.3 only: the channel binding needs the RFC 9266 exporter.
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "logging"] }
 rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+# Plain SHA-256 streamed over a media upload's parts in the SQLite store.
 sha2 = { version = "=0.11.3", default-features = false }
 subtle = { version = "=2.6.1", default-features = false }
 tokio = { version = "=1.55.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }

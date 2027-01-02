@@ -171,8 +171,8 @@ impl From<crate::wire::WireError> for Refusal {
     }
 }
 
-impl From<crate::cbor::DecodeError> for Refusal {
-    fn from(_: crate::cbor::DecodeError) -> Self {
+impl From<bello_cbor::ShapeError> for Refusal {
+    fn from(_: bello_cbor::ShapeError) -> Self {
         Refusal::malformed(Detail::Malformed)
     }
 }

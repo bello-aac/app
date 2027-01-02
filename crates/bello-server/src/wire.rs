@@ -2,22 +2,25 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The server-visible parts of the wire format: log entry headers, wraps,
-//! access operations and envelope headers, with the hashes and ids the
-//! server computes over them.
+//! The server-visible parts of the wire format: log entry headers, wraps and
+//! access operations, with the hashes and ids the server computes over them,
+//! and envelope decoding.
 //!
 //! Nothing here touches encrypted bodies or ciphertexts: the server carries
 //! them as opaque bytes and checks only their SHA-256 against the signed
 //! header.
 //!
-//! The envelope header and log header types overlap with what encryption
-//! chunks 4 and 5 define for clients. They are kept here, minimal and
-//! server-side only, until those chunks land; then they should move to one
-//! shared crate.
+//! The CBOR profile is `bello-cbor`'s, the hashes and key ids are
+//! `bello-crypto::hash`'s, and envelopes are decoded by `bello-envelope`'s
+//! keyless [`Envelope::decode`], so the server and clients run the same code
+//! on all of it. The log types ([`LogHeader`], [`AccessOp`], [`LogEntry`],
+//! [`check_wraps`]) depend only on those crates, so the membership log crate
+//! (encryption chunk 5) can lift them as they are.
 
-use sha2::{Digest, Sha256};
-
-use crate::cbor::{self, DecodeError, Value, Writer};
+use bello_cbor::{Decoder, Error as CborError, Limits, MAX_DEPTH, ShapeError, Value, Writer};
+use bello_crypto::hash;
+pub use bello_crypto::hash::{sha256, wraps_hash};
+use bello_envelope::{DecodeError as EnvelopeDecodeError, Envelope};
 
 /// A 16-byte key id (wire format section 2.2).
 pub type KeyId = [u8; 16];
@@ -41,15 +44,23 @@ pub const MAX_OPS: usize = 64;
 /// Maximum inner operations in one `propose`.
 pub const MAX_INNER_OPS: usize = 16;
 /// Maximum encoded `Envelope`.
-pub const MAX_ENVELOPE: usize = 4_194_304;
+pub const MAX_ENVELOPE: usize = bello_envelope::MAX_ENVELOPE_LEN;
 /// Maximum publish counter.
-pub const MAX_PUBLISH_COUNTER: u64 = 1 << 53;
+pub const MAX_PUBLISH_COUNTER: u64 = bello_envelope::MAX_PUBLISH_COUNTER;
 /// HPKE `enc` length for X-Wing.
 pub const WRAP_ENC_LEN: usize = 1120;
 /// HPKE ciphertext of a 32-byte epoch key.
 pub const WRAP_CT_LEN: usize = 48;
 /// Ed25519 typed key algorithm.
 pub const ALG_ED25519: u16 = 1;
+
+/// The item budget for anything a client sends, decoded as a tree: a frame,
+/// and the log header inside it. The largest legitimate one, a header with
+/// 64 access ops, has under 1000 items.
+pub const CLIENT_LIMITS: Limits = Limits {
+    max_items: 4096,
+    max_depth: MAX_DEPTH,
+};
 
 /// Why a structure was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,48 +73,51 @@ pub enum WireError {
     TooLarge,
 }
 
-impl From<DecodeError> for WireError {
-    fn from(e: DecodeError) -> Self {
-        WireError::Malformed(e.0)
+impl From<CborError> for WireError {
+    fn from(e: CborError) -> Self {
+        WireError::Malformed(e.code())
     }
 }
 
-/// SHA-256.
-pub fn sha256(data: &[u8]) -> Hash32 {
-    Sha256::digest(data).into()
-}
-
-fn labelled(label: &str, parts: &[&[u8]]) -> Hash32 {
-    let mut h = Sha256::new();
-    h.update(label.as_bytes());
-    h.update([0u8]);
-    for p in parts {
-        h.update(p);
+impl From<ShapeError> for WireError {
+    fn from(e: ShapeError) -> Self {
+        WireError::Malformed(e.code())
     }
-    h.finalize().into()
 }
 
-/// `key_id = H("bello/key-id/v1" || 0x00 || u16(alg) || key)[0..16]`.
-pub fn key_id(alg: u16, key: &[u8]) -> KeyId {
-    let h = labelled("bello/key-id/v1", &[&alg.to_be_bytes(), key]);
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&h[..16]);
-    id
+/// Envelope decode errors keep the statuses the server has always given
+/// them: too large, unsupported suite, and malformed for everything else.
+impl From<EnvelopeDecodeError> for WireError {
+    fn from(e: EnvelopeDecodeError) -> Self {
+        match e {
+            EnvelopeDecodeError::TooLarge => WireError::TooLarge,
+            EnvelopeDecodeError::UnsupportedSuite(_) => WireError::Unsupported,
+            e => WireError::Malformed(e.code()),
+        }
+    }
 }
 
-/// Key id of an Ed25519 public key.
+impl core::fmt::Display for WireError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            WireError::Malformed(reason) => write!(f, "malformed: {reason}"),
+            WireError::Unsupported => f.write_str("unsupported suite or version"),
+            WireError::TooLarge => f.write_str("too large"),
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+/// Key id (`bello/key-id/v1`) of an Ed25519 public key. A device id is the
+/// key id of the device's content signing key.
 pub fn ed25519_key_id(key: &[u8; 32]) -> KeyId {
-    key_id(ALG_ED25519, key)
+    hash::key_id_ed25519_bytes(key).0
 }
 
-/// `entry_hash = H("bello/log-entry/v1" || 0x00 || header_bytes)`.
+/// Entry hash (`bello/log-entry/v1`) over `header_bytes` as carried.
 pub fn entry_hash(header_bytes: &[u8]) -> Hash32 {
-    labelled("bello/log-entry/v1", &[header_bytes])
-}
-
-/// `wraps_hash = H("bello/wraps/v1" || 0x00 || wraps_bytes)`.
-pub fn wraps_hash(wraps_bytes: &[u8]) -> Hash32 {
-    labelled("bello/wraps/v1", &[wraps_bytes])
+    hash::log_entry_hash(header_bytes).0
 }
 
 /// An access list flag.
@@ -174,6 +188,11 @@ pub fn signing_key_value(key: &[u8; 32]) -> Value {
     ])
 }
 
+/// Writes an Ed25519 `TypedKey`, as [`signing_key_value`] encodes it.
+pub fn write_signing_key(w: &mut Writer, key: &[u8; 32]) {
+    w.array(2).uint(u64::from(ALG_ED25519)).bytes(key);
+}
+
 /// `[seq, entry_hash]` of the entry holding a proposal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProposalRef {
@@ -187,7 +206,7 @@ impl ProposalRef {
     fn decode(v: Value) -> Result<Self, WireError> {
         let mut items = v.into_array_n(2)?.into_iter();
         let seq = next(&mut items)?.into_uint()?;
-        let hash = next(&mut items)?.into_array_bytes()?;
+        let hash = next(&mut items)?.into_fixed()?;
         Ok(Self { seq, hash })
     }
 
@@ -197,6 +216,11 @@ impl ProposalRef {
             Value::Uint(self.seq),
             Value::Bytes(self.hash.to_vec()),
         ])
+    }
+
+    /// Writes the wire encoding.
+    pub fn write(&self, w: &mut Writer) {
+        w.array(2).uint(self.seq).bytes(&self.hash);
     }
 }
 
@@ -265,7 +289,7 @@ fn decode_add(mut items: std::vec::IntoIter<Value>) -> Result<AddOp, WireError> 
 }
 
 fn decode_set_flag(mut items: std::vec::IntoIter<Value>) -> Result<(DeviceId, Flag), WireError> {
-    let device = next(&mut items)?.into_array_bytes()?;
+    let device = next(&mut items)?.into_fixed()?;
     let flag = Flag::from_code(next(&mut items)?.into_uint()?)?;
     if !matches!(flag, Flag::Admin | Flag::Member) {
         return Err(WireError::Malformed("set-flag allows flags 1 and 2 only"));
@@ -304,7 +328,7 @@ fn decode_inner(v: Value) -> Result<InnerOp, WireError> {
     let (code, mut items) = op_fields(v)?;
     Ok(match code {
         1 => InnerOp::Add(decode_add(items)?),
-        2 => InnerOp::Remove(next(&mut items)?.into_array_bytes()?),
+        2 => InnerOp::Remove(next(&mut items)?.into_fixed()?),
         3 => {
             let (d, f) = decode_set_flag(items)?;
             InnerOp::SetFlag(d, f)
@@ -319,7 +343,7 @@ impl AccessOp {
         let (code, mut items) = op_fields(v)?;
         Ok(match code {
             1 => AccessOp::Add(decode_add(items)?),
-            2 => AccessOp::Remove(next(&mut items)?.into_array_bytes()?),
+            2 => AccessOp::Remove(next(&mut items)?.into_fixed()?),
             3 => {
                 let (d, f) = decode_set_flag(items)?;
                 AccessOp::SetFlag(d, f)
@@ -427,20 +451,20 @@ pub struct LogHeader {
 impl LogHeader {
     /// Decodes `header_bytes` strictly.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
-        let mut m = cbor::decode(bytes)?.into_map()?;
+        let mut m = bello_cbor::decode_with_limits(bytes, CLIENT_LIMITS)?.into_map()?;
         if m.required(1)?.into_uint()? != SUITE {
             return Err(WireError::Unsupported);
         }
-        let space_id = m.required(2)?.into_array_bytes()?;
+        let space_id = m.required(2)?.into_fixed()?;
         let seq = m.required(3)?.into_uint()?;
-        let prev_hash = m.required(4)?.into_array_bytes()?;
-        let signer = m.required(5)?.into_array_bytes()?;
+        let prev_hash = m.required(4)?.into_fixed()?;
+        let signer = m.required(5)?.into_fixed()?;
         let body_epoch = m.required(6)?.into_uint()?;
-        let epoch_key_id = m.required(7)?.into_array_bytes()?;
+        let epoch_key_id = m.required(7)?.into_fixed()?;
         let new_epoch = m.required(8)?.into_bool()?;
-        let body_nonce = m.required(9)?.into_array_bytes()?;
-        let body_hash = m.required(10)?.into_array_bytes()?;
-        let wraps_hash = m.optional(11).map(Value::into_array_bytes).transpose()?;
+        let body_nonce = m.required(9)?.into_fixed()?;
+        let body_hash = m.required(10)?.into_fixed()?;
+        let wraps_hash = m.optional(11).map(Value::into_fixed).transpose()?;
         let ops = match m.optional(12) {
             None => Vec::new(),
             Some(v) => {
@@ -505,7 +529,7 @@ impl LogHeader {
                 Value::Array(self.ops.iter().map(AccessOp::to_value).collect()),
             ));
         }
-        cbor::encode(&Value::Map(fields))
+        bello_cbor::encode(&Value::Map(fields)).expect("keys are ascending and nesting is shallow")
     }
 }
 
@@ -529,12 +553,12 @@ impl LogEntry {
     /// 256 KiB limit on its encoding.
     pub fn from_value(v: Value) -> Result<Self, WireError> {
         // Accepted encodings are canonical, so this is the received length.
-        if cbor::encoded_len(&v) > MAX_LOG_ENTRY {
+        if bello_cbor::encoded_len(&v) > MAX_LOG_ENTRY {
             return Err(WireError::TooLarge);
         }
         let mut items = v.into_array_n(4)?.into_iter();
         let header_bytes = next(&mut items)?.into_bytes()?;
-        let signature = next(&mut items)?.into_array_bytes()?;
+        let signature = next(&mut items)?.into_fixed()?;
         let body = next(&mut items)?.into_bytes()?;
         let wraps_bytes = match next(&mut items)? {
             Value::Null => None,
@@ -563,7 +587,7 @@ impl LogEntry {
         if bytes.len() > MAX_LOG_ENTRY {
             return Err(WireError::TooLarge);
         }
-        Self::from_value(cbor::decode(bytes)?)
+        Self::from_value(bello_cbor::decode_with_limits(bytes, CLIENT_LIMITS)?)
     }
 
     /// The entry hash.
@@ -593,21 +617,39 @@ impl LogEntry {
 
 /// Checks that `wraps_bytes` is a non-empty list of at most 200 well-formed
 /// wraps, sorted by recipient key id with no duplicates (section 5.3).
+///
+/// The shape is fixed, so it is read in place with the pull decoder: no
+/// tree, and no copies of the 1120-byte encapsulations.
 pub fn check_wraps(wraps_bytes: &[u8]) -> Result<(), WireError> {
-    let items = cbor::decode(wraps_bytes)?.into_array()?;
-    if items.is_empty() {
+    let mut d = Decoder::new(wraps_bytes);
+    let count = d.array_len()?;
+    if count == 0 {
         return Err(WireError::Malformed("empty list"));
     }
-    if items.len() > MAX_WRAPS {
+    if count > MAX_WRAPS {
         return Err(WireError::Malformed("too many wraps"));
     }
     let mut prev: Option<KeyId> = None;
-    for item in items {
-        let mut m = item.into_map()?;
-        let recipient: KeyId = m.required(1)?.into_array_bytes()?;
-        let _enc: [u8; WRAP_ENC_LEN] = m.required(2)?.into_array_bytes()?;
-        let _ct: [u8; WRAP_CT_LEN] = m.required(3)?.into_array_bytes()?;
-        m.finish()?;
+    for _ in 0..count {
+        // `{1: recipient key id, 2: enc, 3: ct}`, every field required.
+        if d.map_len()? != 3 {
+            return Err(WireError::Malformed("wrap fields"));
+        }
+        let mut recipient: KeyId = [0; 16];
+        let mut last_key = None;
+        for (key, len) in [(1, recipient.len()), (2, WRAP_ENC_LEN), (3, WRAP_CT_LEN)] {
+            if d.map_key(last_key)? != key {
+                return Err(WireError::Malformed("wrap fields"));
+            }
+            last_key = Some(key);
+            let field = d.bytes()?;
+            if field.len() != len {
+                return Err(ShapeError::WrongLength.into());
+            }
+            if key == 1 {
+                recipient.copy_from_slice(field);
+            }
+        }
         if let Some(p) = prev
             && recipient <= p
         {
@@ -615,121 +657,17 @@ pub fn check_wraps(wraps_bytes: &[u8]) -> Result<(), WireError> {
         }
         prev = Some(recipient);
     }
+    d.finish()?;
     Ok(())
 }
 
-/// The server-visible fields of an `EnvelopeHeader` (section 6.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EnvelopeHeader {
-    /// Field 2: 1 change, 2 snapshot, 3 publish.
-    pub kind: u64,
-    /// Field 3.
-    pub space_id: SpaceId,
-    /// Field 4.
-    pub document_id: DocumentId,
-    /// Field 5.
-    pub epoch: u64,
-    /// Field 6.
-    pub epoch_key_id: Hash32,
-    /// Field 7: sender device id.
-    pub sender: DeviceId,
-    /// Field 8: device seq, from 1.
-    pub device_seq: u64,
-    /// Field 9.
-    pub log_seq: u64,
-    /// Field 10.
-    pub log_hash: Hash32,
-    /// Field 11.
-    pub nonce: [u8; 24],
-    /// Field 12, present iff kind 3.
-    pub publish_counter: Option<u64>,
-}
-
-impl EnvelopeHeader {
-    /// Decodes `header_bytes` strictly.
-    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
-        let mut m = cbor::decode(bytes)?.into_map()?;
-        if m.required(1)?.into_uint()? != SUITE {
-            return Err(WireError::Unsupported);
-        }
-        let kind = m.required(2)?.into_uint()?;
-        if !(1..=3).contains(&kind) {
-            return Err(WireError::Malformed("unknown envelope kind"));
-        }
-        let space_id = m.required(3)?.into_array_bytes()?;
-        let document_id = m.required(4)?.into_array_bytes()?;
-        let epoch = m.required(5)?.into_uint()?;
-        let epoch_key_id = m.required(6)?.into_array_bytes()?;
-        let sender = m.required(7)?.into_array_bytes()?;
-        let device_seq = m.required(8)?.into_uint()?;
-        if device_seq == 0 {
-            return Err(WireError::Malformed("device seq starts at 1"));
-        }
-        let log_seq = m.required(9)?.into_uint()?;
-        let log_hash = m.required(10)?.into_array_bytes()?;
-        let nonce = m.required(11)?.into_array_bytes()?;
-        let publish_counter = m.optional(12).map(Value::into_uint).transpose()?;
-        m.finish()?;
-        match (kind, publish_counter) {
-            (3, Some(c)) if (1..=MAX_PUBLISH_COUNTER).contains(&c) => {}
-            (3, Some(_)) => return Err(WireError::Malformed("publish counter out of range")),
-            (3, None) => return Err(WireError::Malformed("publish counter missing")),
-            (_, Some(_)) => return Err(WireError::Malformed("publish counter on non-publish")),
-            (_, None) => {}
-        }
-        Ok(Self {
-            kind,
-            space_id,
-            document_id,
-            epoch,
-            epoch_key_id,
-            sender,
-            device_seq,
-            log_seq,
-            log_hash,
-            nonce,
-            publish_counter,
-        })
-    }
-}
-
-/// A decoded `Envelope`: the opaque ciphertext with its header and
-/// signature.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Envelope {
-    /// The canonical encoding of the whole envelope, as stored and fetched.
-    pub bytes: Vec<u8>,
-    /// The exact header bytes.
-    pub header_bytes: Vec<u8>,
-    /// The decoded header.
-    pub header: EnvelopeHeader,
-    /// SHA-256 of the ciphertext, for the signature check.
-    pub ciphertext_hash: Hash32,
-    /// `bello/envelope/v1` signature.
-    pub signature: [u8; 64],
-}
-
-impl Envelope {
-    /// Decodes an envelope that arrived as a nested item, checking the
-    /// 4 MiB limit on its encoding.
-    pub fn from_value(v: Value) -> Result<Self, WireError> {
-        if cbor::encoded_len(&v) > MAX_ENVELOPE {
-            return Err(WireError::TooLarge);
-        }
-        let bytes = cbor::encode(&v);
-        let mut items = v.into_array_n(3)?.into_iter();
-        let header_bytes = next(&mut items)?.into_bytes()?;
-        let ciphertext = next(&mut items)?.into_bytes()?;
-        let signature = next(&mut items)?.into_array_bytes()?;
-        let header = EnvelopeHeader::decode(&header_bytes)?;
-        Ok(Self {
-            bytes,
-            header_bytes,
-            header,
-            ciphertext_hash: sha256(&ciphertext),
-            signature,
-        })
-    }
+/// Decodes an `Envelope` (section 6.1) that arrived as a nested item, with
+/// `bello-envelope`'s keyless decoder: the decoding half of the clients'
+/// opening check 1, size limit and suite included. Accepted encodings are
+/// canonical, so re-encoding the item gives exactly the bytes received.
+pub fn decode_envelope(v: &Value) -> Result<Envelope, WireError> {
+    let bytes = bello_cbor::encode(v)?;
+    Ok(Envelope::decode(&bytes)?)
 }
 
 #[cfg(test)]
@@ -755,8 +693,8 @@ mod tests {
         );
     }
 
-    /// Worked example 16.4: the envelope header decodes and re-encodes to
-    /// the same 164 bytes.
+    /// Worked example 16.4: the envelope header decodes (through
+    /// `bello-envelope`, as the server decodes every envelope).
     #[test]
     fn envelope_header_matches_worked_example() {
         // Built exactly as the appendix lays it out.
@@ -774,14 +712,28 @@ mod tests {
         bytes.extend([0u8; 24]);
         bytes.extend(h("0c01"));
         assert_eq!(bytes.len(), 164);
-        let header = EnvelopeHeader::decode(&bytes).unwrap();
-        assert_eq!(header.kind, 3);
-        assert_eq!(header.publish_counter, Some(1));
-        assert_eq!(header.log_seq, 5);
+        let env = decode_envelope(&envelope_value(bytes)).unwrap();
+        let header = env.header();
+        assert_eq!(header.kind.publish_counter(), Some(1));
+        assert_eq!(header.log_position.seq, 5);
         assert_eq!(
-            header.sender.to_vec(),
+            header.sender.0.to_vec(),
             h("82905c226dba1e5a368688bbbee13f32")
         );
+    }
+
+    /// `[header_bytes, ciphertext, signature]` with a dummy ciphertext and
+    /// signature: decoding doesn't check the signature.
+    fn envelope_value(header_bytes: Vec<u8>) -> Value {
+        Value::Array(vec![
+            Value::Bytes(header_bytes),
+            Value::Bytes(vec![0; 17]),
+            Value::Bytes(vec![0; 64]),
+        ])
+    }
+
+    fn encode(v: &Value) -> Vec<u8> {
+        bello_cbor::encode(v).unwrap()
     }
 
     fn header() -> LogHeader {
@@ -828,34 +780,34 @@ mod tests {
         );
 
         // A top-level delete-space.
-        let mut v = cbor::decode(&header().encode()).unwrap();
+        let mut v = bello_cbor::decode(&header().encode()).unwrap();
         if let Value::Map(ref mut fields) = v {
             fields.retain(|(k, _)| *k != 12);
             fields.push((12, Value::Array(vec![Value::Array(vec![Value::Uint(7)])])));
         }
         assert_eq!(
-            LogHeader::decode(&cbor::encode(&v)),
+            LogHeader::decode(&bello_cbor::encode(&v).unwrap()),
             Err(WireError::Malformed("delete-space only inside propose"))
         );
 
         // Suite 2.
-        let mut v = cbor::decode(&header().encode()).unwrap();
+        let mut v = bello_cbor::decode(&header().encode()).unwrap();
         if let Value::Map(ref mut fields) = v {
             fields[0].1 = Value::Uint(2);
         }
         assert_eq!(
-            LogHeader::decode(&cbor::encode(&v)),
+            LogHeader::decode(&bello_cbor::encode(&v).unwrap()),
             Err(WireError::Unsupported)
         );
 
         // An unknown field.
-        let mut v = cbor::decode(&header().encode()).unwrap();
+        let mut v = bello_cbor::decode(&header().encode()).unwrap();
         if let Value::Map(ref mut fields) = v {
             fields.push((13, Value::Uint(0)));
         }
         assert_eq!(
-            LogHeader::decode(&cbor::encode(&v)),
-            Err(WireError::Malformed("unknown map key"))
+            LogHeader::decode(&bello_cbor::encode(&v).unwrap()),
+            Err(WireError::Malformed("unknown-key"))
         );
     }
 
@@ -923,13 +875,13 @@ mod tests {
 
     #[test]
     fn wraps_must_be_sorted_unique_and_bounded() {
-        let ok = cbor::encode(&Value::Array(vec![wrap(1), wrap(2)]));
+        let ok = encode(&Value::Array(vec![wrap(1), wrap(2)]));
         assert!(check_wraps(&ok).is_ok());
-        let unsorted = cbor::encode(&Value::Array(vec![wrap(2), wrap(1)]));
+        let unsorted = encode(&Value::Array(vec![wrap(2), wrap(1)]));
         assert!(check_wraps(&unsorted).is_err());
-        let duplicate = cbor::encode(&Value::Array(vec![wrap(1), wrap(1)]));
+        let duplicate = encode(&Value::Array(vec![wrap(1), wrap(1)]));
         assert!(check_wraps(&duplicate).is_err());
-        let empty = cbor::encode(&Value::Array(vec![]));
+        let empty = encode(&Value::Array(vec![]));
         assert!(check_wraps(&empty).is_err());
         let too_many: Vec<Value> = (0..=MAX_WRAPS as u16)
             .map(|i| {
@@ -943,7 +895,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            check_wraps(&cbor::encode(&Value::Array(too_many))),
+            check_wraps(&encode(&Value::Array(too_many))),
             Err(WireError::Malformed("too many wraps"))
         );
     }
@@ -967,7 +919,7 @@ mod tests {
             if let Some(c) = counter {
                 f.push((12, Value::Uint(c)));
             }
-            EnvelopeHeader::decode(&cbor::encode(&Value::Map(f)))
+            decode_envelope(&envelope_value(encode(&Value::Map(f))))
         };
         assert!(base(1, None).is_ok());
         assert!(base(3, Some(1)).is_ok());
@@ -977,5 +929,53 @@ mod tests {
         assert!(base(3, None).is_err());
         assert!(base(1, Some(1)).is_err());
         assert!(base(4, None).is_err());
+    }
+
+    /// Envelope decode errors map to the statuses the server has always
+    /// given them.
+    #[test]
+    fn envelope_decode_errors_keep_their_statuses() {
+        let header = |suite: u64| {
+            encode(&Value::Map(vec![
+                (1, Value::Uint(suite)),
+                (2, Value::Uint(1)),
+                (3, Value::Bytes(vec![0; 16])),
+                (4, Value::Bytes(vec![0; 16])),
+                (5, Value::Uint(0)),
+                (6, Value::Bytes(vec![0; 32])),
+                (7, Value::Bytes(vec![0; 16])),
+                (8, Value::Uint(1)),
+                (9, Value::Uint(0)),
+                (10, Value::Bytes(vec![0; 32])),
+                (11, Value::Bytes(vec![0; 24])),
+            ]))
+        };
+        assert!(decode_envelope(&envelope_value(header(1))).is_ok());
+        assert_eq!(
+            decode_envelope(&envelope_value(header(2))),
+            Err(WireError::Unsupported)
+        );
+        let big = Value::Array(vec![
+            Value::Bytes(header(1)),
+            Value::Bytes(vec![0; MAX_ENVELOPE]),
+            Value::Bytes(vec![0; 64]),
+        ]);
+        assert_eq!(decode_envelope(&big), Err(WireError::TooLarge));
+        for bad in [
+            Value::Uint(1),
+            Value::Array(vec![Value::Bytes(header(1)), Value::Bytes(vec![])]),
+            Value::Array(vec![
+                Value::Bytes(header(1)),
+                Value::Bytes(vec![]),
+                Value::Bytes(vec![0; 63]),
+            ]),
+            envelope_value(vec![0xa0]),
+            envelope_value(vec![0x18]),
+        ] {
+            assert!(
+                matches!(decode_envelope(&bad), Err(WireError::Malformed(_))),
+                "{bad:?}"
+            );
+        }
     }
 }

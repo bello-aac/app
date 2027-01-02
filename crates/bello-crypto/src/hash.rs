@@ -12,7 +12,7 @@
 //!
 //! | Label | Fields after `0x00` | Output |
 //! | --- | --- | --- |
-//! | `bello/key-id/v1` | u16(alg), key | [`key_id_ed25519`], [`key_id_xwing`] (16 bytes) |
+//! | `bello/key-id/v1` | u16(alg), key | [`key_id_ed25519`] (or [`key_id_ed25519_bytes`]), [`key_id_xwing`] (16 bytes) |
 //! | `bello/log-entry/v1` | header_bytes | [`log_entry_hash`] |
 //! | `bello/wraps/v1` | wraps_bytes | [`wraps_hash`] |
 //! | `bello/sas-commit/v1` | nonce (32) | [`sas_commitment`] |
@@ -132,9 +132,18 @@ const ALG_XWING: u16 = 2;
 /// `bello/key-id/v1` for an Ed25519 public key (alg 1). A device id is the
 /// key id of the device's content signing key.
 pub fn key_id_ed25519(key: &VerifyingKey) -> KeyId {
+    key_id_ed25519_bytes(&key.to_bytes())
+}
+
+/// `bello/key-id/v1` for an Ed25519 public key held as its 32-byte encoding,
+/// such as one read from a log header or stored by the sync server. The id
+/// covers the encoding, so computing it doesn't need the key parsed; a key
+/// that will verify anything must still go through
+/// [`VerifyingKey::from_bytes`] first. Same result as [`key_id_ed25519`].
+pub fn key_id_ed25519_bytes(key: &[u8; 32]) -> KeyId {
     KeyId(prefix(labelled(
         HashLabel::KeyId,
-        &[&ALG_ED25519.to_be_bytes(), &key.to_bytes()],
+        &[&ALG_ED25519.to_be_bytes(), key],
     )))
 }
 
@@ -400,5 +409,6 @@ mod tests {
         manual.update(key.to_bytes());
         let manual: [u8; 32] = manual.finalize().into();
         assert_eq!(key_id_ed25519(&key).0, manual[..16]);
+        assert_eq!(key_id_ed25519_bytes(&key.to_bytes()), key_id_ed25519(&key));
     }
 }

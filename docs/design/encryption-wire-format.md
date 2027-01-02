@@ -1,7 +1,7 @@
 ---
 title: Encryption wire format
 status: review
-updated: 2027-01-01
+updated: 2027-01-02
 summary: Normative byte-level specification of every structure, label and protocol message in the encryption design, so independent implementations produce identical bytes.
 ---
 
@@ -983,7 +983,7 @@ Genesis rules the server checks: the header's space id equals request field 2, s
 | 7 | `ListDocuments` | `{1: after cursor}` | `{1: [* [document-id, cursor]], 2: cursor}` | Documents with envelopes after the cursor, each with its latest cursor; field 2 is the space's latest cursor. |
 | 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Connection flag is admin or member; parts non-empty and in order; a part at offset 0 restarts an incomplete upload; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; if a complete blob with that address and length is already stored, the server answers complete without storing the part; quota. |
 | 9 | `GetMedia` | `{1: content address, 2: offset, 3: length}` | `{1: bstr, 2: total length}` | Length at most 1 MiB. |
-| 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. Field 2 lists every pending proposal and at most the 64 most recent others (cancelled, executed or lapsed, by the seq of the proposing entry), in log order. |
+| 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. Field 2 lists every pending proposal and at most the 64 most recent others (cancelled, executed or lapsed, by the seq of the proposing entry), plus the latest recovery proposal if it is older, in log order. The server keeps that one to limit kit recoveries on a space over its quota (section 11.5). |
 | 11 | `RegisterPush` | `{1: platform, ? 2: bstr}` | `{}` | Platform 1 APNs, 2 FCM, 3 other. Absent token unregisters. |
 
 ```cddl
