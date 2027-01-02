@@ -34,11 +34,11 @@ The data model's [encoding table](data-model.md#encoding-published-states-and-ha
 | Data model structure | Encoding |
 | --- | --- |
 | Entity with a **#** column (page, cell, zone, event) | Map keyed by the **#** column |
-| Root of a published state, and the named maps inside it (`board`, `view`, `profile`, `partner`) | Map keyed by the 1-based position of each container or field in the order the data model writes it. `meta` is not part of the state: the type and schema are fields 2 and 3 of the publish payload |
+| Root of a published state, and the named maps inside it (`board`, `view`, `profile`, `partner`) | Map keyed by position: containers or fields in the order the data model writes them, numbered from 1 after leaving out `meta`. `meta` is not part of the state: the type and schema are fields 2 and 3 of the publish payload |
 | Entity without a **#** column (template, preset) and small value structure | Map keyed by each field's 1-based position in the order the data model writes it. Draft-only fields are not counted |
 | Rect, Area, grid and zone sizes, zone placements | Fixed-length arrays |
 | Action | Array starting with the action's tag |
-| Enumerated string | Unsigned integer, the value's 1-based position in its list. Where a field holds either an enumerated string or an Id, the Id is a 16-byte byte string |
+| Enumerated string | Unsigned integer, the value's 1-based position in its list. A list that extends another (`"inherit"` or a colour scheme) keeps the base list's numbers and numbers `inherit` after them. Where a field holds either an enumerated string or an Id, the Id is a 16-byte byte string |
 | Collection keyed by Id, author id or device key id | `pairs<K, V>`: array of `[key, value]`, sorted by the key's 16 bytes, no duplicate keys |
 | Collection keyed by text | `pairs<K, V>`: array of `[key, value]`, sorted by the key's UTF-8 bytes (not by its CBOR encoding), no duplicate keys |
 | List | Array in list order |
@@ -98,9 +98,9 @@ Provenance = {
 provenance-kind = &(copy: 1, import: 2, starter: 3, library: 4)
 
 scheme                 = &(none: 1, fitzgerald: 2, goossens: 3) / id
-scheme-or-inherit      = &(inherit: 1, none: 2, fitzgerald: 3, goossens: 4) / id
+scheme-or-inherit      = &(none: 1, fitzgerald: 2, goossens: 3, inherit: 4) / id
 auto-return            = &(home: 1, stay: 2)
-auto-return-or-inherit = &(inherit: 1, home: 2, stay: 3)
+auto-return-or-inherit = &(home: 1, stay: 2, inherit: 3)
 ```
 
 In the Loro draft, Ids are 26-character base32 text; in published states they are always byte strings.
@@ -313,7 +313,7 @@ Change = {
   1: change-status,
   ? 2: tstr,                       ; note
   ? 3: ImageRef,                   ; card; absent: the familiar change symbol
-  4: uint,                         ; announce_days
+  4: 0..60,                        ; announce_days
   ? 5: civil-date,                 ; details_by
 }
 change-status = &(new: 1, changed: 2, cancelled: 3, details_soon: 4)
@@ -348,13 +348,12 @@ Patch = {                          ; at least one field: otherwise absent
   ? 10: [+ Step],
   ? 11: [+ Preview],
   ? 12: confirmation,
-  ? 13: Change,
   ? 14: [+ uint],
   ? 15: bool,
   ? 16: EventSource,
 }
 clearable-field = &(title: 5, image: 6, place: 7, words: 8, model_words: 9,
-                    steps: 10, previews: 11, change: 13, reminders: 14)
+                    steps: 10, previews: 11, reminders: 14)
 
 View = {
   1: default-view,
@@ -372,7 +371,11 @@ default-view = &(now_next: 1, strip: 2, day: 3, week: 4)
 done-display = &(tray: 1, in_place: 2)
 ```
 
-A field number listed in an override's field 4 must not also be a key of its patch.
+Decoding rules for these structures, with their error codes:
+
+- **WordRef.** A map with key 1 or 2 is a CellWordRef; any other map is an InlineWordRef. So a map with keys from both forms fails with `unknown-key`, and one with neither form's required key fails with `missing-key`.
+- **Override field 4** is a set: ascending, no duplicates, never empty (`unsorted-collection`, `duplicate-collection-key`, `empty-list`). A field number in it must not also be a key of the patch (`conflicting-fields`), checked after both fields have decoded.
+- **An occurrence's change flag** lives only in the override's own field 3. A patch never carries Event field 13, and field 13 can't be cleared: an absent field 3 means the occurrence has no change flag of its own.
 
 ## 5. Settings state
 
@@ -530,7 +533,26 @@ deep-int  = 0..9223372036854775807                 ; a non-negative Loro I64
 - An empty map is `[1]` (`0x8101`) and an empty list `[2]` (`0x8102`), so the state hash input, like every other structure, contains no empty arrays.
 - Ids appear as the base32 text they are stored as, author and device ids as hex text, and values exactly as stored: draft values are not converted to their published encodings.
 - A negative `I64`, a `Double`, or a container type Bello doesn't use (text, tree, counter) makes the document invalid and it has no state hash. Loro's own deep value turns a text container into a string and a counter into a float, so the core builds the deep value by walking the document's containers and reports such containers itself (chunk D2).
-- A document whose deep value would nest more than 16 levels is invalid in the same way.
+- A document whose deep value would nest more than 16 levels is invalid in the same way. The chunk D2 walker stops at level 17 with `too-deep` rather than building the whole value.
+- The hash covers values, not container kinds: a list and a movable list, or a map container and a plain map value, with the same contents hash alike. Importing a snapshot (chunks D2 and D10) must therefore also check each container's kind against the schema.
+
+### 7.1 Root map
+
+Loro may create a root container just because a device accessed it, so a rebuild and an imported snapshot could hold different sets of empty roots. The root map the state hash covers is therefore fixed by the document type, not by what Loro holds:
+
+1. It has exactly the type's **schema roots**, below, each as a map. A schema root Loro doesn't hold appears as an empty map, `[1]`.
+2. A schema root that holds something other than a map makes the document invalid (`root-kind`).
+3. Any other root container is left out of the hash if it is an empty map or list. If it holds content, the document is invalid (`unknown-root`) and is refused at validation (invariant `schema-roots`, phases W and R).
+
+| Document type | Schema roots |
+| --- | --- |
+| 1 Vocabulary | `meta`, `board`, `pages`, `zones`, `links`, `used_by` |
+| 2 Calendar | `meta`, `events`, `templates`, `week_plan`, `overrides`, `view` |
+| 3 Settings | `meta`, `profile`, `presets`, `devices`, `team`, `partner` |
+| 4 Voice | `meta`, `voices`, `pronunciations`, `renders` |
+| 5 Media library | `meta`, `items` |
+
+The data model also lists four root-level values (`default_template`, `default_preset`, `handover_preset`, `prompt_voice`). Loro roots are containers, so chunk D2 decides where those values live and adds any roots it creates for them to this table. Chunk D2 also confirms how Loro 1.21.4 creates roots on access and that walking every root, rather than Loro's deep value, gives the same result on every device.
 
 ## 8. Nesting depth
 
@@ -560,21 +582,39 @@ In addition to wire format section 1.3, a decoder of a published state or a deep
 6. a text value that breaks the syntax in section 9.3 (`bad-text`);
 7. in a deep value, an array that doesn't start with marker 1 or 2 (`wrong-length` if empty, `bad-enum` for another integer, `wrong-type` otherwise), a map with a key left over (`wrong-length`), a non-text map key (`wrong-type`), and an integer above 2^63 - 1 (`out-of-range`).
 
-The error codes are those in the vector files (section 11). Each invalid vector has a single fault, so decoders need not agree on which error they report for an encoding with several.
+The error codes are those in the vector files (section 11), plus `conflicting-fields` (section 4).
+
+**Order of checks (normative).** When an encoding has several faults, the error reported is the first in this order, so every implementation reports the same one:
+
+1. The profile, over the whole input: the input is decoded as one CBOR item, and any wire format section 1.2 violation is reported before any structure check, wherever it occurs.
+2. For a map: keys the structure doesn't define (`unknown-key`); then an empty map where that is forbidden (`empty-structure`); then each defined key in ascending order: if absent, `missing-key` when required; if present, every check on its value, depth first, before the next key. Rules that relate fields (override field 4 against its patch) come after all fields.
+3. For a fixed-shape array: the number of elements, then each element in order.
+4. For a list or keyed collection: emptiness, then each element in order; for a `[key, value]` pair, the pair's shape, then the key, then the key's order against the previous key, then the value.
+5. For a deep value array: the marker, then for a map an even number of remaining items, then each key (its type, then its order) and its value in turn.
+
+Invalid vectors each have one fault unless their name starts with "precedence:", in which case they check this order.
 
 ### 9.1 Ranges and invariants
 
-Ranges written in the CDDL (grid sizes, durations, weekdays, percentages, settings ranges, `pad`, Area units) are decode errors. The data model's invariants ([validation rules](data-model.md#validation-rules-and-invariants)) that relate several fields or entities, such as a cell lying inside its grid, no overlapping cells, references resolving and an Area lying within its page (x + w and y + h at most 10,000), are checked on the decoded state, as rule 19 requires.
+Ranges written in the CDDL (grid sizes, durations, weekdays, percentages, settings ranges, `pad`, Area units) are decode errors. The data model's invariants ([validation rules](data-model.md#validation-rules-and-invariants)) that relate several fields or entities, such as a cell lying inside its grid, no overlapping cells, references resolving and an Area being a real region of its page or image (width and height at least 1, x + w and y + h at most 10,000; invariant `area-bounds`), are checked on the decoded state, as rule 19 requires.
 
 ### 9.2 Required and optional fields
 
 Fields without `?` are required even when they have a product default: the publisher writes the value in effect. A field the data model marks "or null", and every LocalText, collection and list field, is optional.
 
+Three required fields hold a list or LocalText that a draft may leave empty. An empty one would be omitted and the publish would fail to decode, so the publisher checks them first, under rule 23 (phase P), in the chunk that builds each structure:
+
+| Field | Chunk |
+| --- | --- |
+| InlineWordRef field 3, `label` | D5 and D8 |
+| Profile field 3, `languages` | D9 |
+| LibraryLink field 2, `pages` | D11 |
+
 ### 9.3 Text syntax
 
 | Type | Syntax |
 | --- | --- |
-| `lang` | Subtags separated by `-`, each 1 to 8 ASCII letters or digits; the first subtag 2 to 8 letters, or `x` for a private-use tag; a single-character subtag followed by at least one more subtag; and the canonical case of RFC 5646 section 2.1.1: lowercase, except that a subtag that is neither first nor after a single-character subtag is uppercase if it has 2 characters and title case if it has 4 (`en-GB`, `sr-Latn-RS`, `es-419`). Language tags are compared as bytes, so each tag has exactly one accepted spelling. Whether subtags are registered is not checked |
+| `lang` | The `langtag` or `privateuse` production of RFC 5646 section 2.1, in the canonical case of section 2.1.1, with no variant or singleton repeated (section 9.4). Language tags are compared as bytes, so each tag has exactly one accepted spelling |
 | `civil-date` | `YYYY-MM-DD`, four-digit year 0000 to 9999, a date that exists in the proleptic Gregorian calendar |
 | `civil-time` | `HH:MM`, 00:00 to 23:59 |
 | `iso-week` | `YYYY-Www`, a week that exists in that ISO 8601 week-numbering year (W01 to W52 or W53) |
@@ -584,22 +624,48 @@ Fields without `?` are required even when they have a product default: the publi
 
 Text is otherwise any valid UTF-8, including the empty string. Encoders normalise human-entered text to NFC (wire format section 1.4); decoders don't check normalisation.
 
+### 9.4 Language tags
+
+A `lang` matches this grammar (RFC 5646's ABNF with the canonical case written in, `ALPHA` split into lowercase `a` and uppercase `A`), and no variant or singleton appears twice:
+
+```abnf
+lang        = langtag / privateuse
+langtag     = language ["-" script] ["-" region] *("-" variant)
+              *("-" extension) ["-" privateuse]
+language    = 2*3a *3("-" 3a) / 4a / 5*8a    ; up to three extlangs after 2 or 3 letters
+script      = A 3a                           ; title case, "Latn"
+region      = 2A / 3DIGIT                    ; "GB", "419"
+variant     = 5*8lc / DIGIT 3lc              ; "rozaj", "1996"
+extension   = singleton 1*("-" 2*8lc)
+singleton   = DIGIT / %x61-77 / %x79-7A      ; a letter or digit other than "x"
+privateuse  = "x" 1*("-" 1*8lc)
+a           = %x61-7A                        ; lowercase letter
+A           = %x41-5A                        ; uppercase letter
+lc          = a / DIGIT
+```
+
+Grandfathered tags (`i-klingon`, `sgn-BE-FR`) are not accepted. Whether subtags are registered is not checked. Tightening this later would make existing publishes undecodable, so it is fixed now.
+
 ## 10. Choices made here
 
-Points where `data-model.md` was silent, ambiguous or in need of a fix. Items 1 to 4 and 6 also change `data-model.md` in the same pull request.
+Points where `data-model.md` was silent, ambiguous or in need of a fix. Items 1 to 4, 6, 8, 11, 13, 14 and 15 also change `data-model.md` in the same pull request.
 
 1. **Markers in the deep value encoding.** The data model encoded a Loro map as an array of `[key, value]` pairs and a list as a plain array, so a map and a list of two-element arrays could share an encoding and a state hash. Maps are now `[1, key, value, ...]` and lists `[2, item, ...]` (section 7). This also brings every container down to one nesting level and removes the exception for empty arrays in the state hash input.
 2. **Nesting depth.** The data model estimated "about 15 of 16 levels" on the path calendar, overrides, patch, words, WordRef, image, crop. Counted exactly, that path is 9 levels in the published state; the deepest published paths are 11 levels, and the deepest state hash input path, which under the old mapping would have been exactly 16 (templates, items, words, WordRef, image, crop), is 9 (section 8).
 3. **Root and named maps.** The data model gives no keys for root containers or for `board`, `view`, `profile` and `partner`. They are keyed by position, like small value structures, and `meta` is left out because the publish payload already carries the type and schema.
-4. **All-absent structures.** A Licence with every field null already meant the same as a null Licence; the same holds for cell style, place and an override patch. Each is encoded as absent and an empty map is rejected, so each value has one encoding. Templates, device assignments and team members may be empty maps, because an entry in a collection is not the same as no entry.
+4. **All-absent structures.** A Licence with every field null already meant the same as a null Licence; the same holds for cell style, place and an override patch. Each is encoded as absent and an empty map is rejected, so each value has one encoding. Templates, colour schemes, device assignments and team members may be empty maps, because an entry in a collection is not the same as no entry.
 5. **WordRef keys.** The two forms use keys 1 and 2 (`page`, `cell`) and 3 to 5 (`label`, `image`, `speak`), their positions across both field lists, so a decoder tells them apart by their keys.
-6. **Clearing a field in an override.** A patch can set an event field to null or empty for one occurrence (no picture, no words, no change flag), but null is never encoded, so an absent patch key can only mean "not patched". Override field 4 lists the cleared fields.
-7. **Enumerations that extend another list.** `scheme-or-inherit` and `auto-return-or-inherit` number `inherit` 1 and then the base list's values in order, following the rule that the integer is the value's position in the list the field's type gives.
-8. **Colour scheme colours.** The data model writes `colours` as a list of `[pos, Colour]`. It is a mapping from part of speech to colour, so it is encoded as a text-keyed collection, sorted and without duplicates.
-9. **Field types the data model leaves open.** WordForm `label` is required and `speak` optional, as for a cell; a step's `title` is LocalText, as for an event; a scan group's `name` is text and `order` an unsigned integer; VoiceChoice `voice` and `version` are text; zone sizes are 1 to 24, as for grids; a change's `announce_days` has no range until chunk D8 sets one; reminders are a list in the order written.
-10. **Fields published because the data model doesn't mark them draft-only:** `board.page_order`, `links` and `used_by`. LibraryLink's exact shape is provisional until chunk D11.
-11. **Language tags** must be in canonical case (section 9.3), so `en-GB` and `en-gb` can't both be keys of one LocalText.
+6. **Clearing a field in an override.** A patch can set an event field to null or empty for one occurrence (no picture, no words, no change flag), but null is never encoded, so an absent patch key can only mean "not patched". Override field 4 lists the cleared fields. The override's own field 3 is the only place for an occurrence's change flag, so a patch no longer carries Event field 13 and field 13 is not clearable.
+7. **Enumerations that extend another list.** `scheme-or-inherit` and `auto-return-or-inherit` keep the base list's numbers and number `inherit` after them, so a value has the same code at every level.
+8. **Colour scheme colours.** The data model wrote `colours` as a list of `[pos, Colour]`. It is a mapping from part of speech to colour, so the draft now holds a map value `{pos: Colour}` and the published state a text-keyed collection, sorted and without duplicates.
+9. **Field types the data model leaves open.** WordForm `label` is required and `speak` optional, as for a cell; a step's `title` is LocalText, as for an event; a scan group's `name` is text and `order` an unsigned integer; VoiceChoice `voice` and `version` are text; zone sizes are 1 to 24, as for grids; a change's `announce_days` is 0 to 60, as for the view's; reminders are a list in the order written.
+10. **Fields published because the data model doesn't mark them draft-only:** `board.page_order`, `links` and `used_by`. **Provisional, awaiting a decision by the project lead** on whether they should be draft-only instead. If `links` becomes draft-only, Page field 10 (`link`, a LibraryLink Id) would refer to nothing in the published state and needs revisiting too. LibraryLink's exact shape is also provisional until chunk D11.
+11. **Language tags** follow RFC 5646's `langtag` and `privateuse` grammar in canonical case, with no repeated variant or singleton (section 9.4), so `en-GB` and `en-gb` can't both be keys of one LocalText and each tag has one spelling. Grandfathered tags are refused.
 12. **Ranges are decode errors** (section 9.1), so a publish outside them fails rule 19 at decoding rather than after it.
+13. **The state hash's root map** holds exactly the document type's schema roots, so a root Loro created on access can't change the hash and raise a false snapshot alert (section 7.1).
+14. **Container kinds** are not covered by the state hash, so snapshot import checks them against the schema (section 7).
+15. **Rule 23.** Required fields that a draft may leave empty are checked at publish (section 9.2). The data model's rules table gains the rule.
+16. **Order of checks** is normative (section 9), so implementations report the same error for the same input.
 
 ## 11. Test vectors
 
@@ -607,7 +673,7 @@ Vector files follow the wire format's conventions (section 13.1) and live next t
 
 | File | Contents |
 | --- | --- |
-| `data-model-values.json` | Encodings of Id, LocalText, Rect, Area, ImageRef, Licence, Provenance, CivilDate, CivilTime and Colour, and rejected encodings for each rule in sections 1 and 9 and the profile: non-minimal integers and lengths, indefinite lengths, floats, negative integers, tags, truncation, trailing bytes, unsorted and duplicate map keys, text map keys, invalid UTF-8, null present, zero-based and unknown keys, missing keys, empty lists and structures, unsorted and duplicate collection keys, wrong lengths and sizes, bad enums, out-of-range values and bad text |
-| `data-model-state-hash.json` | Deep values with their encodings, depths and state hashes, including an empty document, every scalar, key order by UTF-8 bytes, a map and a list of pairs that differ, a vocabulary draft, the deepest calendar draft path and a 16-level value; invalid deep values (negative integer, float, text container, 17 levels); rejected deep value encodings |
+| `data-model-values.json` | Encodings of Id, LocalText (including tags with extlangs, variants, extensions and private use), Rect, Area, ImageRef, Licence, Provenance (including an all-null licence, which is omitted), CivilDate, CivilTime and Colour; rejected encodings for each rule in sections 1 and 9 and the profile: non-minimal integers and lengths, indefinite lengths, floats, negative integers, tags, truncation, trailing bytes, unsorted and duplicate map keys, text map keys, invalid UTF-8, null present, unknown and missing keys, empty lists and structures, unsorted and duplicate collection keys, wrong lengths and sizes, bad enums, out-of-range values, bad text and language tags at the edges of section 9.4; and "precedence:" cases that check the order of section 9 |
+| `data-model-state-hash.json` | Deep values with their encodings, depths and state hashes, including an empty document, every scalar, key order by UTF-8 bytes (including a key above U+E000 against a supplementary-plane key, which UTF-16 order would reverse), a map and a list of pairs that differ, a vocabulary draft, the deepest calendar draft path and a 16-level value; documents given by type and roots, with the root map of section 7.1; invalid deep values and documents (negative integer, float, text container, 17 levels, unknown root, root kind); rejected deep value encodings |
 
-`generate_data_model_vectors.py` in the same directory writes both files. It is an independent implementation of this document using only the Python standard library, and its output is deterministic. The Rust tests in `crates/bello-model/tests/vectors.rs` check the Rust implementation against the files. Vectors for complete published states are added by the chunks that implement them (D5 vocabulary, D8 calendar, D9 settings and voice).
+`generate_data_model_vectors.py` in the same directory writes both files. It is an independent implementation of this document using only the Python standard library: an encoder, and a strict decoder for the profile, the value types (unknown and missing keys in the order of section 9, language tags by a regular expression for the section 9.4 grammar, dates and times) and the deep value. Before writing, it checks every valid encoding against its decoder and every rejected encoding against the error the file gives. Its output is deterministic. The Rust tests in `crates/bello-model/tests/vectors.rs` check the Rust implementation against the files. Vectors for complete published states, and for `conflicting-fields` and the WordRef rules, are added by the chunks that implement those structures (D5 vocabulary, D8 calendar, D9 settings and voice); D1 tests the set and conflict mechanism in `codec.rs`.

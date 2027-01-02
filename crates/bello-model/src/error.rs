@@ -68,6 +68,9 @@ pub enum DecodeError {
     /// A text value that isn't in its required syntax (language tag, civil
     /// date or time, base32 Id).
     BadText,
+    /// Two fields that exclude each other are both present, such as a field
+    /// that an override both patches and clears.
+    ConflictingFields,
 }
 
 impl DecodeError {
@@ -97,6 +100,7 @@ impl DecodeError {
             DecodeError::UnsortedCollection => "unsorted-collection",
             DecodeError::DuplicateCollectionKey => "duplicate-collection-key",
             DecodeError::BadText => "bad-text",
+            DecodeError::ConflictingFields => "conflicting-fields",
         }
     }
 }
@@ -116,12 +120,16 @@ pub enum EncodeError {
     /// The value nests more than 16 levels of arrays and maps, which the
     /// profile forbids.
     TooDeep,
+    /// The value is encoded by omitting its field (an empty collection, list
+    /// or LocalText, or an unknown Licence) and has no encoding of its own.
+    Omitted,
 }
 
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             EncodeError::TooDeep => "value nests more than 16 levels",
+            EncodeError::Omitted => "value is omitted and has no encoding of its own",
         })
     }
 }
@@ -140,6 +148,10 @@ pub enum StateError {
     UnsupportedContainer,
     /// More than 16 levels of nesting.
     TooDeep,
+    /// A root container outside the document type's schema holds content.
+    UnknownRoot,
+    /// A schema root container is not a map.
+    RootKind,
 }
 
 impl StateError {
@@ -150,6 +162,8 @@ impl StateError {
             StateError::Float => "float",
             StateError::UnsupportedContainer => "unsupported-container",
             StateError::TooDeep => "too-deep",
+            StateError::UnknownRoot => "unknown-root",
+            StateError::RootKind => "root-kind",
         }
     }
 }
@@ -161,6 +175,8 @@ impl fmt::Display for StateError {
             StateError::Float => "document holds a floating-point value",
             StateError::UnsupportedContainer => "document holds an unsupported container type",
             StateError::TooDeep => "document nests more than 16 levels",
+            StateError::UnknownRoot => "document has content in a root outside its schema",
+            StateError::RootKind => "a schema root container is not a map",
         })
     }
 }

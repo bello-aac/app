@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use bello_model::deep::{self, DeepValue};
+use bello_model::deep::{self, DeepValue, DocumentRoots, DocumentType};
 use bello_model::{
     Area, CivilDate, CivilTime, Colour, Decode, DecodeError, Encode, Fit, Id, ImageRef, Lang,
     Licence, LocalText, Provenance, ProvenanceKind, Rect, from_bytes, state_hash, to_bytes,
@@ -149,7 +149,7 @@ fn value_vectors() {
             let expected = hex(&case["outputs"]["encoding_hex"]);
             match type_name {
                 "Id" => {
-                    let value = id(v);
+                    let value = id(&case["inputs"]["value_hex"]);
                     assert_eq!(
                         value.to_base32(),
                         case["outputs"]["base32"].as_str().unwrap()
@@ -161,7 +161,14 @@ fn value_vectors() {
                 "Area" => check_valid(name, area(v), &expected),
                 "ImageRef" => check_valid(name, image_ref(v), &expected),
                 "Licence" => check_valid(name, licence(v), &expected),
-                "Provenance" => check_valid(name, provenance(v), &expected),
+                "Provenance" => {
+                    // An unknown Licence is omitted, so it decodes as none.
+                    let value = provenance(v);
+                    assert_eq!(to_bytes(&value).unwrap(), expected, "encoding of {name}");
+                    let mut decoded = value.clone();
+                    decoded.licence = decoded.licence.filter(|l| !l.is_unknown());
+                    check_valid(name, decoded, &expected);
+                }
                 "CivilDate" => check_valid(
                     name,
                     CivilDate::parse(v.as_str().unwrap()).unwrap(),
@@ -183,7 +190,7 @@ fn value_vectors() {
         }
     }
     assert!(
-        valid >= 20 && invalid >= 40,
+        valid >= 25 && invalid >= 60,
         "{valid} valid, {invalid} invalid"
     );
 }
@@ -216,6 +223,18 @@ fn deep_value(value: &Json) -> DeepValue {
     }
 }
 
+fn document(doc_type: &Json, roots: &Json) -> DocumentRoots {
+    DocumentRoots {
+        doc_type: DocumentType::from_name(doc_type.as_str().unwrap()).expect("document type"),
+        roots: roots
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), deep_value(v)))
+            .collect(),
+    }
+}
+
 #[test]
 fn state_hash_vectors() {
     let cases = load(STATE_HASH);
@@ -223,7 +242,26 @@ fn state_hash_vectors() {
     for case in &cases {
         let name = case["name"].as_str().unwrap();
         let inputs = &case["inputs"];
-        if case["valid"].as_bool().unwrap() {
+        if case["valid"].as_bool().unwrap() && inputs.get("document_type").is_some() {
+            valid += 1;
+            let doc = document(&inputs["document_type"], &inputs["roots"]);
+            let expected = deep_value(&case["outputs"]["deep_value"]);
+            assert_eq!(
+                doc.deep_value().as_ref(),
+                Ok(&expected),
+                "root map of {name}"
+            );
+            assert_eq!(
+                deep::encode(&expected).unwrap(),
+                hex(&case["outputs"]["encoding_hex"]),
+                "encoding of {name}"
+            );
+            assert_eq!(
+                doc.state_hash().unwrap().to_string(),
+                case["outputs"]["state_hash_hex"].as_str().unwrap(),
+                "state hash of {name}"
+            );
+        } else if case["valid"].as_bool().unwrap() {
             valid += 1;
             let value = deep_value(&inputs["deep_value"]);
             let expected = hex(&case["outputs"]["encoding_hex"]);
@@ -247,6 +285,12 @@ fn state_hash_vectors() {
                 case["outputs"]["state_hash_hex"].as_str().unwrap(),
                 "state hash of {name}"
             );
+        } else if let Some(doc_type) = inputs.get("document_type") {
+            invalid += 1;
+            let err = document(doc_type, &inputs["roots"])
+                .state_hash()
+                .expect_err(name);
+            assert_eq!(err.code(), case["error"].as_str().unwrap(), "{name}");
         } else if let Some(v) = inputs.get("deep_value") {
             invalid += 1;
             let err = state_hash(&deep_value(v)).expect_err(name);
@@ -258,7 +302,7 @@ fn state_hash_vectors() {
         }
     }
     assert!(
-        valid >= 9 && invalid >= 15,
+        valid >= 11 && invalid >= 19,
         "{valid} valid, {invalid} invalid"
     );
 }

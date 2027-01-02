@@ -28,7 +28,10 @@
 //! The leading 1 or 2 tells maps and lists apart, so different deep values
 //! never share an encoding, and each container costs one nesting level.
 //!
-//! The state hash is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`.
+//! The state hash is `SHA-256("bello/state/v1" || 0x00 || enc(deep value))`,
+//! where the deep value is the root map built by [`DocumentRoots`]: exactly
+//! the document type's schema roots, so a root Loro created only because a
+//! device accessed it can't change the hash.
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -36,7 +39,107 @@ use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
 
 use crate::cbor::{self, MAX_DEPTH, Value};
+use crate::enumerated;
 use crate::error::{DecodeError, StateError};
+
+enumerated! {
+    /// A document type: its code is the type code in the directory and in
+    /// change, snapshot and publish payloads.
+    pub enum DocumentType {
+        /// Boards: pages, cells, zones, links.
+        Vocabulary = 1 => "vocabulary",
+        /// Events, templates, week plan, overrides, view settings.
+        Calendar = 2 => "calendar",
+        /// Profile, presets, devices, team, partner settings.
+        Settings = 3 => "settings",
+        /// Voices, pronunciations, rendered speech.
+        Voice = 4 => "voice",
+        /// Media items.
+        MediaLibrary = 5 => "media_library",
+    }
+}
+
+impl DocumentType {
+    /// The document's schema root containers, each a Loro map, in the order
+    /// the data model lists them.
+    ///
+    /// The data model also lists root-level values (`default_template`,
+    /// `default_preset`, `handover_preset`, `prompt_voice`). Loro roots are
+    /// containers, so chunk D2 decides where those values live and extends
+    /// these lists if it gives them roots of their own.
+    pub fn roots(self) -> &'static [&'static str] {
+        match self {
+            DocumentType::Vocabulary => &["meta", "board", "pages", "zones", "links", "used_by"],
+            DocumentType::Calendar => &[
+                "meta",
+                "events",
+                "templates",
+                "week_plan",
+                "overrides",
+                "view",
+            ],
+            DocumentType::Settings => &["meta", "profile", "presets", "devices", "team", "partner"],
+            DocumentType::Voice => &["meta", "voices", "pronunciations", "renders"],
+            DocumentType::MediaLibrary => &["meta", "items"],
+        }
+    }
+}
+
+/// A document's root containers as read from Loro, with its type.
+///
+/// Chunk D2 fills `roots` by walking every root container in the Loro
+/// document (not Loro's own deep value, which flattens text and counter
+/// containers), stopping with [`StateError::TooDeep`] at level 17.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentRoots {
+    /// The document type, from the directory.
+    pub doc_type: DocumentType,
+    /// Every root container, by name.
+    pub roots: BTreeMap<String, DeepValue>,
+}
+
+impl DocumentRoots {
+    /// The deep value the state hash covers: a map holding exactly the
+    /// schema roots, each present, an absent one as an empty map.
+    ///
+    /// Fails if a schema root isn't a map ([`StateError::RootKind`]) or
+    /// another root holds content ([`StateError::UnknownRoot`]). Another
+    /// root that is an empty map or list is ignored, since Loro may create a
+    /// root just because it was accessed.
+    pub fn deep_value(&self) -> Result<DeepValue, StateError> {
+        let schema = self.doc_type.roots();
+        let mut out = BTreeMap::new();
+        for (name, value) in &self.roots {
+            if !schema.contains(&name.as_str()) {
+                let empty = match value {
+                    DeepValue::Map(m) => m.is_empty(),
+                    DeepValue::List(l) => l.is_empty(),
+                    _ => false,
+                };
+                if !empty {
+                    return Err(StateError::UnknownRoot);
+                }
+            }
+        }
+        for name in schema {
+            let value = match self.roots.get(*name) {
+                None => DeepValue::Map(BTreeMap::new()),
+                Some(v @ DeepValue::Map(_)) => v.clone(),
+                Some(DeepValue::UnsupportedContainer) => {
+                    return Err(StateError::UnsupportedContainer);
+                }
+                Some(_) => return Err(StateError::RootKind),
+            };
+            out.insert((*name).to_string(), value);
+        }
+        Ok(DeepValue::Map(out))
+    }
+
+    /// The document's state hash, or why the document is invalid.
+    pub fn state_hash(&self) -> Result<StateHash, StateError> {
+        state_hash(&self.deep_value()?)
+    }
+}
 
 /// The encoding's marker for a Loro map.
 pub const MAP_MARKER: u64 = 1;
@@ -201,7 +304,8 @@ impl fmt::Display for StateHash {
     }
 }
 
-/// The state hash of a document's deep value, or why the document is invalid.
+/// The state hash over a deep value, or why it can't be hashed. For a whole
+/// document use [`DocumentRoots::state_hash`], which fixes the root map.
 pub fn state_hash(value: &DeepValue) -> Result<StateHash, StateError> {
     Ok(state_hash_of_encoding(&encode(value)?))
 }
@@ -240,6 +344,40 @@ mod tests {
         assert_ne!(encode(&m).unwrap(), encode(&l).unwrap());
         assert_eq!(::hex::encode(encode(&m).unwrap()), "8301616101");
         assert_eq!(::hex::encode(encode(&l).unwrap()), "82028302616101");
+    }
+
+    #[test]
+    fn document_roots_fix_the_root_map() {
+        let roots = |entries: &[(&str, DeepValue)]| DocumentRoots {
+            doc_type: DocumentType::MediaLibrary,
+            roots: entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        };
+        let items = map(&[("x", DeepValue::Bool(true))]);
+        let plain = roots(&[("items", items.clone())]);
+        // meta is absent, so it appears as an empty map.
+        assert_eq!(
+            plain.deep_value().unwrap(),
+            map(&[("items", items.clone()), ("meta", map(&[]))])
+        );
+        // An empty root Loro created on access doesn't change the hash.
+        let accessed = roots(&[
+            ("items", items.clone()),
+            ("meta", map(&[])),
+            ("scratch", DeepValue::List(vec![])),
+        ]);
+        assert_eq!(accessed.state_hash(), plain.state_hash());
+        let content = roots(&[
+            ("items", items.clone()),
+            ("scratch", map(&[("a", DeepValue::Null)])),
+        ]);
+        assert_eq!(content.state_hash(), Err(StateError::UnknownRoot));
+        let kind = roots(&[("items", DeepValue::List(vec![]))]);
+        assert_eq!(kind.state_hash(), Err(StateError::RootKind));
+        assert_eq!(DocumentType::Vocabulary.code(), 1);
+        assert_eq!(DocumentType::MediaLibrary.code(), 5);
     }
 
     #[test]

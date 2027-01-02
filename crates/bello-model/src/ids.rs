@@ -12,7 +12,7 @@
 use core::fmt;
 
 use crate::cbor::Value;
-use crate::codec::{CollectionKey, Decode, Encode, expect_bytes};
+use crate::codec::{CollectionKey, Decode, Encode, Required, expect_bytes};
 use crate::error::DecodeError;
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -115,6 +115,8 @@ macro_rules! id16 {
                 decode_16(value).map(Self)
             }
         }
+
+        impl Required for $name {}
 
         impl CollectionKey for $name {}
     };

@@ -13,7 +13,7 @@
 //! | [`codec`] | The data model's mapping onto the profile: field maps, enumerated values, keyed collections, lists, omission of nulls and empty collections |
 //! | [`ids`] | [`Id`], [`AuthorId`], [`DeviceKeyId`] |
 //! | [`values`] | [`Lang`], [`LocalText`], [`Colour`], [`CivilDate`], [`CivilTime`], [`Rect`], [`Area`], [`ImageRef`], [`Licence`], [`Provenance`] |
-//! | [`deep`] | The Loro deep value mapping and the state hash |
+//! | [`deep`] | Document types and their schema roots, the Loro deep value mapping and the state hash |
 //! | [`invariants`] | The design's rules, the invariant registry and [`Validate`] |
 //!
 //! Loro itself arrives in chunk D2: [`deep::DeepValue`] mirrors Loro's deep
@@ -27,8 +27,8 @@ pub mod ids;
 pub mod invariants;
 pub mod values;
 
-pub use codec::{Decode, Encode, from_bytes, to_bytes};
-pub use deep::{DeepValue, StateHash, state_hash};
+pub use codec::{Decode, Encode, Required, from_bytes, to_bytes};
+pub use deep::{DeepValue, DocumentRoots, DocumentType, StateHash, state_hash};
 pub use error::{DecodeError, EncodeError, StateError};
 pub use ids::{AuthorId, DeviceKeyId, Id};
 pub use invariants::{Phase, Validate, validate};

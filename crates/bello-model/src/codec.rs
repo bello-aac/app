@@ -13,15 +13,23 @@
 //! | Enumerated string | Unsigned integer, its 1-based position | [`enumerated!`](crate::enumerated) |
 //! | Collection keyed by Id or text | Array of `[key, value]` pairs sorted by key bytes, no duplicates | `BTreeMap<K, V>` with `K:` [`CollectionKey`] |
 //! | List | Array, never empty | `Vec<T>` |
-//! | Empty collection or list | Field omitted | [`MapWriter::collection`], [`MapReader::collection`] |
+//! | Set of field numbers | Array of unsigned integers, ascending, no duplicates, never empty | `BTreeSet<u64>` |
+//! | Empty collection, list or LocalText; Licence with every field null | Field omitted | [`Encode::is_omitted`], [`MapWriter::omittable`], [`MapReader::omittable`] |
 //! | Null | Field omitted | [`MapWriter::optional`], [`MapReader::optional`] |
 //!
-//! Decoders are strict. A [`MapReader`] first rejects keys the structure
-//! doesn't define, then reads fields in the order the decoder asks for them.
-//! `null` is rejected everywhere ([`DecodeError::Null`]), and so is an empty
-//! array, because an empty collection or list is always omitted.
+//! Omission is structural. A type whose value can be omitted says so through
+//! [`Encode::is_omitted`]; only types marked [`Required`], which never are,
+//! can be written with [`MapWriter::field`] or [`MapWriter::optional`], so an
+//! empty list or an unknown Licence can't be written as `[]` or `{}` by
+//! mistake. [`to_bytes`] refuses an omitted value outright.
+//!
+//! Decoders are strict and check in a fixed order (data model wire format,
+//! section 9): the whole input against the profile first; then, in a map,
+//! unknown keys, then each defined key in ascending order (missing, then the
+//! value's own checks, depth first), then rules across fields. `null` is
+//! rejected everywhere ([`DecodeError::Null`]), and so is an empty array.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cbor::{self, Value};
 use crate::error::{DecodeError, EncodeError};
@@ -30,7 +38,20 @@ use crate::error::{DecodeError, EncodeError};
 pub trait Encode {
     /// The value's CBOR item.
     fn to_value(&self) -> Value;
+
+    /// True if this value is encoded by omitting its field: an empty
+    /// collection, list or LocalText, or a nullable structure with every
+    /// field null (Licence). Such a value has no encoding of its own.
+    fn is_omitted(&self) -> bool {
+        false
+    }
 }
+
+/// A type whose values are never omitted, so it can be a required field.
+///
+/// Collections, lists, LocalText and Licence are deliberately not
+/// `Required`: they go through [`MapWriter::omittable`].
+pub trait Required: Encode {}
 
 /// A type with a strict published-state decoder.
 pub trait Decode: Sized {
@@ -38,15 +59,13 @@ pub trait Decode: Sized {
     fn from_value(value: &Value) -> Result<Self, DecodeError>;
 }
 
-/// A value whose encoding is omitted from its map when it is empty: keyed
-/// collections, lists and [`LocalText`](crate::LocalText).
-pub trait Omittable: Encode {
-    /// True if the value is empty and its field is therefore omitted.
-    fn is_omitted(&self) -> bool;
-}
-
-/// Encodes a value to its deterministic bytes.
+/// Encodes a value to its deterministic bytes. An omitted value (for
+/// example an empty LocalText) has no encoding of its own and is refused with
+/// [`EncodeError::Omitted`].
 pub fn to_bytes<T: Encode + ?Sized>(value: &T) -> Result<Vec<u8>, EncodeError> {
+    if value.is_omitted() {
+        return Err(EncodeError::Omitted);
+    }
     cbor::encode(&value.to_value())
 }
 
@@ -113,6 +132,8 @@ impl Encode for bool {
     }
 }
 
+impl Required for bool {}
+
 impl Decode for bool {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
         match value {
@@ -128,6 +149,8 @@ impl Encode for u64 {
     }
 }
 
+impl Required for u64 {}
+
 impl Decode for u64 {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
         expect_uint(value)
@@ -139,6 +162,8 @@ impl Encode for u32 {
         Value::Uint(u64::from(*self))
     }
 }
+
+impl Required for u32 {}
 
 impl Decode for u32 {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
@@ -152,6 +177,8 @@ impl Encode for String {
     }
 }
 
+impl Required for String {}
+
 impl Decode for String {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
         expect_text(value).map(str::to_owned)
@@ -160,9 +187,20 @@ impl Decode for String {
 
 /// A list: `[+ T]`. Encoded in order; an empty list is omitted from its map,
 /// so decoding an empty array fails with [`DecodeError::EmptyList`].
+///
+/// Items must not be omitted values themselves (an empty list inside a
+/// list): callers leave such items out.
 impl<T: Encode> Encode for Vec<T> {
     fn to_value(&self) -> Value {
+        debug_assert!(
+            self.iter().all(|item| !item.is_omitted()),
+            "a list item has no encoding of its own"
+        );
         Value::Array(self.iter().map(Encode::to_value).collect())
+    }
+
+    fn is_omitted(&self) -> bool {
+        self.is_empty()
     }
 }
 
@@ -173,12 +211,6 @@ impl<T: Decode> Decode for Vec<T> {
             Value::Array(items) => items.iter().map(T::from_value).collect(),
             other => Err(type_error(other)),
         }
-    }
-}
-
-impl<T: Encode> Omittable for Vec<T> {
-    fn is_omitted(&self) -> bool {
-        self.is_empty()
     }
 }
 
@@ -193,8 +225,19 @@ impl CollectionKey for String {}
 
 /// A keyed collection: an array of `[key, value]` pairs sorted by key bytes,
 /// with no duplicate keys, never empty.
+///
+/// Values must not be omitted values themselves (for example an empty list of
+/// word forms for one language): callers leave such entries out.
 impl<K: CollectionKey, V: Encode> Encode for BTreeMap<K, V> {
+    fn is_omitted(&self) -> bool {
+        self.is_empty()
+    }
+
     fn to_value(&self) -> Value {
+        debug_assert!(
+            self.values().all(|v| !v.is_omitted()),
+            "a collection value has no encoding of its own"
+        );
         Value::Array(
             self.iter()
                 .map(|(k, v)| Value::Array(vec![k.to_value(), v.to_value()]))
@@ -228,9 +271,39 @@ impl<K: CollectionKey, V: Decode> Decode for BTreeMap<K, V> {
     }
 }
 
-impl<K: CollectionKey, V: Encode> Omittable for BTreeMap<K, V> {
+/// A set of field numbers, such as an override's cleared fields: an array of
+/// unsigned integers in ascending order, with no duplicates, never empty.
+impl Encode for BTreeSet<u64> {
+    fn to_value(&self) -> Value {
+        Value::Array(self.iter().map(|n| Value::Uint(*n)).collect())
+    }
+
     fn is_omitted(&self) -> bool {
         self.is_empty()
+    }
+}
+
+impl Decode for BTreeSet<u64> {
+    fn from_value(value: &Value) -> Result<Self, DecodeError> {
+        let items = match value {
+            Value::Array(items) if items.is_empty() => return Err(DecodeError::EmptyList),
+            Value::Array(items) => items,
+            other => return Err(type_error(other)),
+        };
+        let mut set = BTreeSet::new();
+        for item in items {
+            let n = expect_uint(item)?;
+            if let Some(&last) = set.last() {
+                if n == last {
+                    return Err(DecodeError::DuplicateCollectionKey);
+                }
+                if n < last {
+                    return Err(DecodeError::UnsortedCollection);
+                }
+            }
+            set.insert(n);
+        }
+        Ok(set)
     }
 }
 
@@ -244,26 +317,35 @@ impl MapWriter {
         Self::default()
     }
 
-    /// A required field.
-    pub fn field<T: Encode + ?Sized>(mut self, key: u64, value: &T) -> Self {
+    /// A required field of a type that is never omitted.
+    pub fn field<T: Required + ?Sized>(mut self, key: u64, value: &T) -> Self {
         self.0.insert(key, value.to_value());
         self
     }
 
     /// A field that may be null: omitted when `None`.
-    pub fn optional<T: Encode>(mut self, key: u64, value: Option<&T>) -> Self {
+    pub fn optional<T: Required>(mut self, key: u64, value: Option<&T>) -> Self {
         if let Some(value) = value {
             self.0.insert(key, value.to_value());
         }
         self
     }
 
-    /// A collection, list or LocalText field: omitted when empty.
-    pub fn collection<T: Omittable>(mut self, key: u64, value: &T) -> Self {
+    /// A collection, list, LocalText or all-nullable structure field:
+    /// omitted when [`Encode::is_omitted`] is true.
+    pub fn omittable<T: Encode + ?Sized>(mut self, key: u64, value: &T) -> Self {
         if !value.is_omitted() {
             self.0.insert(key, value.to_value());
         }
         self
+    }
+
+    /// As [`omittable`](Self::omittable), for a field that may also be null.
+    pub fn optional_omittable<T: Encode>(self, key: u64, value: Option<&T>) -> Self {
+        match value {
+            Some(value) => self.omittable(key, value),
+            None => self,
+        }
     }
 
     /// The finished map.
@@ -291,9 +373,21 @@ impl<'a> MapReader<'a> {
         Ok(Self { map })
     }
 
-    /// True if the map has no fields.
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+    /// Starts reading the map of a structure that is omitted when every
+    /// field is absent (Licence, cell style, place, override patch): as
+    /// [`new`](Self::new), and an empty map fails with
+    /// [`DecodeError::EmptyStructure`].
+    pub fn new_omittable(value: &'a Value, known: &[u64]) -> Result<Self, DecodeError> {
+        let reader = Self::new(value, known)?;
+        if reader.map.is_empty() {
+            return Err(DecodeError::EmptyStructure);
+        }
+        Ok(reader)
+    }
+
+    /// True if the map has `key`.
+    pub fn has(&self, key: u64) -> bool {
+        self.map.contains_key(&key)
     }
 
     /// A required field.
@@ -316,13 +410,19 @@ impl<'a> MapReader<'a> {
             .and_then(f)
     }
 
+    /// The raw item at `key`, if present, for a decoder that needs to look
+    /// inside it before deciding how to decode it.
+    pub fn optional_value(&self, key: u64) -> Option<&'a Value> {
+        self.map.get(&key)
+    }
+
     /// A field that may be null (absent).
     pub fn optional<T: Decode>(&self, key: u64) -> Result<Option<T>, DecodeError> {
         self.map.get(&key).map(T::from_value).transpose()
     }
 
     /// A collection, list or LocalText field: empty when absent.
-    pub fn collection<T: Decode + Default>(&self, key: u64) -> Result<T, DecodeError> {
+    pub fn omittable<T: Decode + Default>(&self, key: u64) -> Result<T, DecodeError> {
         self.optional(key).map(Option::unwrap_or_default)
     }
 }
@@ -390,11 +490,22 @@ macro_rules! enumerated {
             }
         }
 
+        // Each value's code is its 1-based position in the list.
+        const _: () = {
+            let mut i = 0;
+            while i < $name::ALL.len() {
+                assert!($name::ALL[i] as u64 == i as u64 + 1, "codes must be 1, 2, 3, ... in order");
+                i += 1;
+            }
+        };
+
         impl $crate::codec::Encode for $name {
             fn to_value(&self) -> $crate::cbor::Value {
                 $crate::cbor::Value::Uint(self.code())
             }
         }
+
+        impl $crate::codec::Required for $name {}
 
         impl $crate::codec::Decode for $name {
             fn from_value(
@@ -410,4 +521,83 @@ macro_rules! enumerated {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shape of a calendar override (chunk D8 builds the real one): the
+    /// fields in key 4 must not also be keys of the patch in key 2.
+    fn override_fields(value: &Value) -> Result<(BTreeSet<u64>, Vec<u64>), DecodeError> {
+        let r = MapReader::new(value, &[1, 2, 3, 4])?;
+        let _cancelled: bool = r.field(1)?;
+        let patch = match r.optional_value(2) {
+            Some(v) => Some(MapReader::new_omittable(v, &(2..=16).collect::<Vec<_>>())?),
+            None => None,
+        };
+        let cleared: BTreeSet<u64> = r.omittable(4)?;
+        let patched: Vec<u64> = (2..=16)
+            .filter(|k| patch.as_ref().is_some_and(|p| p.has(*k)))
+            .collect();
+        if patched.iter().any(|k| cleared.contains(k)) {
+            return Err(DecodeError::ConflictingFields);
+        }
+        Ok((cleared, patched))
+    }
+
+    fn map(entries: Vec<(u64, Value)>) -> Value {
+        Value::Map(entries.into_iter().collect())
+    }
+
+    fn uints(ns: &[u64]) -> Value {
+        Value::Array(ns.iter().map(|n| Value::Uint(*n)).collect())
+    }
+
+    #[test]
+    fn field_sets() {
+        let patch = map(vec![(2, Value::Text("10:00".into()))]);
+        let ok = map(vec![
+            (1, Value::Bool(false)),
+            (2, patch.clone()),
+            (4, uints(&[6, 8])),
+        ]);
+        assert_eq!(override_fields(&ok), Ok(([6, 8].into(), vec![2])));
+        let both = map(vec![
+            (1, Value::Bool(false)),
+            (2, patch.clone()),
+            (4, uints(&[2])),
+        ]);
+        assert_eq!(override_fields(&both), Err(DecodeError::ConflictingFields));
+        assert_eq!(DecodeError::ConflictingFields.code(), "conflicting-fields");
+        let unsorted = map(vec![(1, Value::Bool(false)), (4, uints(&[8, 6]))]);
+        assert_eq!(
+            override_fields(&unsorted),
+            Err(DecodeError::UnsortedCollection)
+        );
+        let duplicate = map(vec![(1, Value::Bool(false)), (4, uints(&[6, 6]))]);
+        assert_eq!(
+            override_fields(&duplicate),
+            Err(DecodeError::DuplicateCollectionKey)
+        );
+        let empty = map(vec![(1, Value::Bool(false)), (4, uints(&[]))]);
+        assert_eq!(override_fields(&empty), Err(DecodeError::EmptyList));
+        let empty_patch = map(vec![(1, Value::Bool(false)), (2, map(vec![]))]);
+        assert_eq!(
+            override_fields(&empty_patch),
+            Err(DecodeError::EmptyStructure)
+        );
+    }
+
+    #[test]
+    fn omitted_values_have_no_encoding() {
+        assert_eq!(to_bytes(&Vec::<u64>::new()), Err(EncodeError::Omitted));
+        assert_eq!(to_bytes(&BTreeSet::<u64>::new()), Err(EncodeError::Omitted));
+        let written = MapWriter::new()
+            .omittable(1, &Vec::<u64>::new())
+            .optional_omittable::<Vec<u64>>(2, None)
+            .omittable(3, &vec![1u64])
+            .finish();
+        assert_eq!(written, map(vec![(3, uints(&[1]))]));
+    }
 }

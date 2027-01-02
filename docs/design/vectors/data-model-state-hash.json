@@ -2,7 +2,7 @@
  "spec": "data-model-wire-format",
  "file_format": 1,
  "name": "state-hash",
- "description": "Loro deep values, their encodings and state hashes, SHA-256('bello/state/v1' || 0x00 || encoding). A deep value is JSON with one key naming its type: map (an object), list, string, binary_hex, bool, null, i64 (i64_dec for values above 2^53 - 1), double, or container (a container type Bello doesn't use). Invalid deep values give the reason the document is invalid: negative-integer, float, unsupported-container or too-deep. Invalid encodings give the error a strict decoder of the deep value encoding reports, with the codes of data-model-values.json.",
+ "description": "Loro deep values, their encodings and state hashes, SHA-256('bello/state/v1' || 0x00 || encoding). A deep value is JSON with one key naming its type: map (an object), list, string, binary_hex, bool, null, i64 (i64_dec for values above 2^53 - 1), double, or container (a container type Bello doesn't use). Document cases give a document type and its root containers by name; their outputs give the root map the state hash covers (exactly the type's schema roots, absent ones as empty maps). Invalid deep values and documents give the reason the document is invalid: negative-integer, float, unsupported-container, too-deep, unknown-root or root-kind. Invalid encodings give the error a strict decoder of the deep value encoding reports, with the codes of data-model-values.json.",
  "cases": [
   {
    "name": "empty document",
@@ -86,7 +86,16 @@
    "inputs": {
     "deep_value": {
      "map": {
+      "😀": {
+       "i64": 8
+      },
+      "": {
+       "i64": 7
+      },
       "é": {
+       "i64": 6
+      },
+      "b": {
        "i64": 5
       },
       "aa": {
@@ -105,9 +114,9 @@
     }
    },
    "outputs": {
-    "encoding_hex": "8b0160016142026161036261610462c3a905",
+    "encoding_hex": "910160016142026161036261610461620562c3a90663ee80810764f09f988008",
     "depth": 1,
-    "state_hash_hex": "e091f6760d9901c5a33e935d01c8f07a4cf4e5ea031eca9707a93db43414dcd5"
+    "state_hash_hex": "25c3ff23d55e7dfe1f520a159e42acf27bfae1caa033103e42d41a288fcf48a5"
    }
   },
   {
@@ -607,6 +616,114 @@
     }
    },
    "error": "too-deep"
+  },
+  {
+   "name": "media library: absent meta is an empty map, an empty extra root is ignored",
+   "valid": true,
+   "inputs": {
+    "document_type": "media_library",
+    "roots": {
+     "items": {
+      "map": {
+       "ypcmlrwhzde4vs6mzxhm7ugr2i": {
+        "map": {
+         "kind": {
+          "string": "image"
+         }
+        }
+       }
+      }
+     },
+     "accessed": {
+      "list": []
+     }
+    }
+   },
+   "outputs": {
+    "deep_value": {
+     "map": {
+      "meta": {
+       "map": {}
+      },
+      "items": {
+       "map": {
+        "ypcmlrwhzde4vs6mzxhm7ugr2i": {
+         "map": {
+          "kind": {
+           "string": "image"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "encoding_hex": "8501656974656d738301781a7970636d6c7277687a6465347673366d7a78686d3775677232698301646b696e6465696d616765646d6574618101",
+    "depth": 3,
+    "state_hash_hex": "cc44f7ec4a29c0619d1ba58c5f6696a3a2a843ec42be1cd8b92d6c95956637be"
+   }
+  },
+  {
+   "name": "voice: no roots at all",
+   "valid": true,
+   "inputs": {
+    "document_type": "voice",
+    "roots": {}
+   },
+   "outputs": {
+    "deep_value": {
+     "map": {
+      "meta": {
+       "map": {}
+      },
+      "voices": {
+       "map": {}
+      },
+      "pronunciations": {
+       "map": {}
+      },
+      "renders": {
+       "map": {}
+      }
+     }
+    },
+    "encoding_hex": "8901646d65746181016e70726f6e756e63696174696f6e7381016772656e64657273810166766f696365738101",
+    "depth": 2,
+    "state_hash_hex": "50bc90884846483d97230ea12092f45ebf9f05b7f6fe7a43662648f815ad1894"
+   }
+  },
+  {
+   "name": "extra root with content",
+   "valid": false,
+   "inputs": {
+    "document_type": "settings",
+    "roots": {
+     "profile": {
+      "map": {}
+     },
+     "scratch": {
+      "map": {
+       "x": {
+        "bool": true
+       }
+      }
+     }
+    }
+   },
+   "error": "unknown-root"
+  },
+  {
+   "name": "schema root that is a list",
+   "valid": false,
+   "inputs": {
+    "document_type": "calendar",
+    "roots": {
+     "events": {
+      "list": []
+     }
+    }
+   },
+   "error": "root-kind"
   },
   {
    "name": "map keys unsorted",

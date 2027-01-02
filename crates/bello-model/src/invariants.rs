@@ -4,7 +4,7 @@
 
 //! The invariant framework (data model, "Validation rules and invariants").
 //!
-//! The design numbers 22 rules and says when each is enforced: when a local
+//! The design numbers 23 rules and says when each is enforced: when a local
 //! change is made ([`Phase::Write`]), after a merge ([`Phase::Merge`]), when
 //! publishing ([`Phase::Publish`]) and when receiving ([`Phase::Receive`]).
 //! [`RULES`] records them. An [`Invariant`] is one concrete check that
@@ -26,7 +26,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use crate::cbor::MAX_DEPTH;
-use crate::deep::DeepValue;
+use crate::deep::{DeepValue, DocumentRoots};
 use crate::ids::Id;
 use crate::values::{
     AREA_UNITS, Area, ImageRef, Lang, Licence, LocalText, MAX_PAD, Provenance, Rect,
@@ -54,7 +54,7 @@ const ALL_PHASES: &[Phase] = &[W, M, P, R];
 /// A numbered rule from the design's table.
 #[derive(Debug)]
 pub struct Rule {
-    /// The rule's number, 1 to 22.
+    /// The rule's number, 1 to 23.
     pub number: u8,
     /// A short summary; the design's table is authoritative.
     pub summary: &'static str,
@@ -63,7 +63,7 @@ pub struct Rule {
 }
 
 /// The design's rules, in order. `RULES[n - 1]` is rule `n`.
-pub static RULES: [Rule; 22] = [
+pub static RULES: [Rule; 23] = [
     Rule {
         number: 1,
         summary: "document types match the directory",
@@ -174,6 +174,11 @@ pub static RULES: [Rule; 22] = [
         summary: "voice renders come from publishers' devices",
         phases: &[P, R],
     },
+    Rule {
+        number: 23,
+        summary: "required fields that drafts may leave empty are non-empty when published",
+        phases: &[P],
+    },
 ];
 
 /// One concrete check.
@@ -232,6 +237,15 @@ pub static DEEP_VALUE_ENCODABLE: Invariant = Invariant {
     phases: &[W, R],
 };
 
+/// The state hash's root map: no content outside the document type's schema
+/// roots, and every schema root a map.
+pub static SCHEMA_ROOTS: Invariant = Invariant {
+    id: "schema-roots",
+    rule: None,
+    summary: "a document's only non-empty root containers are its type's schema roots, each a map",
+    phases: &[W, R],
+};
+
 /// Every invariant the core checks. Later chunks append theirs.
 pub static REGISTRY: &[&Invariant] = &[
     &RECT_SPANS,
@@ -239,6 +253,7 @@ pub static REGISTRY: &[&Invariant] = &[
     &IMAGE_REF_PAD,
     &NO_FLOAT_OR_NEGATIVE,
     &DEEP_VALUE_ENCODABLE,
+    &SCHEMA_ROOTS,
 ];
 
 /// One step of a path into a value.
@@ -451,39 +466,66 @@ impl Validate for Provenance {
     }
 }
 
+impl Validate for DocumentRoots {
+    fn validate(&self, checker: &mut Checker) {
+        let schema = self.doc_type.roots();
+        for (name, value) in &self.roots {
+            checker.path.push(Segment::Key(name.clone()));
+            if schema.contains(&name.as_str()) {
+                if !matches!(value, DeepValue::Map(_) | DeepValue::UnsupportedContainer) {
+                    checker.report(&SCHEMA_ROOTS);
+                }
+            } else {
+                let empty = match value {
+                    DeepValue::Map(m) => m.is_empty(),
+                    DeepValue::List(l) => l.is_empty(),
+                    _ => false,
+                };
+                if !empty {
+                    checker.report(&SCHEMA_ROOTS);
+                }
+            }
+            // Each root sits one level below the root map.
+            walk_deep(value, 2, checker);
+            checker.path.pop();
+        }
+    }
+}
+
 impl Validate for DeepValue {
     fn validate(&self, checker: &mut Checker) {
-        fn walk(value: &DeepValue, level: usize, checker: &mut Checker) {
-            match value {
-                DeepValue::I64(n) if *n < 0 => checker.report(&NO_FLOAT_OR_NEGATIVE),
-                DeepValue::Double(_) => checker.report(&NO_FLOAT_OR_NEGATIVE),
-                DeepValue::UnsupportedContainer => checker.report(&DEEP_VALUE_ENCODABLE),
-                DeepValue::List(items) => {
-                    if level > MAX_DEPTH {
-                        checker.report(&DEEP_VALUE_ENCODABLE);
-                        return;
-                    }
-                    for (i, item) in items.iter().enumerate() {
-                        checker.path.push(Segment::Index(i));
-                        walk(item, level + 1, checker);
-                        checker.path.pop();
-                    }
-                }
-                DeepValue::Map(map) => {
-                    if level > MAX_DEPTH {
-                        checker.report(&DEEP_VALUE_ENCODABLE);
-                        return;
-                    }
-                    for (k, v) in map {
-                        checker.path.push(Segment::Key(k.clone()));
-                        walk(v, level + 1, checker);
-                        checker.path.pop();
-                    }
-                }
-                _ => {}
+        walk_deep(self, 1, checker);
+    }
+}
+
+fn walk_deep(value: &DeepValue, level: usize, checker: &mut Checker) {
+    match value {
+        DeepValue::I64(n) if *n < 0 => checker.report(&NO_FLOAT_OR_NEGATIVE),
+        DeepValue::Double(_) => checker.report(&NO_FLOAT_OR_NEGATIVE),
+        DeepValue::UnsupportedContainer => checker.report(&DEEP_VALUE_ENCODABLE),
+        DeepValue::List(items) => {
+            if level > MAX_DEPTH {
+                checker.report(&DEEP_VALUE_ENCODABLE);
+                return;
+            }
+            for (i, item) in items.iter().enumerate() {
+                checker.path.push(Segment::Index(i));
+                walk_deep(item, level + 1, checker);
+                checker.path.pop();
             }
         }
-        walk(self, 1, checker);
+        DeepValue::Map(map) => {
+            if level > MAX_DEPTH {
+                checker.report(&DEEP_VALUE_ENCODABLE);
+                return;
+            }
+            for (k, v) in map {
+                checker.path.push(Segment::Key(k.clone()));
+                walk_deep(v, level + 1, checker);
+                checker.path.pop();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -584,6 +626,45 @@ mod tests {
             ..full
         };
         assert!(validate(&overflow, Phase::Write).is_err());
+    }
+
+    #[test]
+    fn schema_roots() {
+        use crate::deep::DocumentType;
+        let map = |entries: Vec<(&str, DeepValue)>| {
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let ok = DocumentRoots {
+            doc_type: DocumentType::Voice,
+            roots: map(vec![
+                ("voices", DeepValue::Map(BTreeMap::new())),
+                ("accessed", DeepValue::List(vec![])),
+            ]),
+        };
+        assert!(validate(&ok, Phase::Receive).is_ok());
+        let bad = DocumentRoots {
+            doc_type: DocumentType::Voice,
+            roots: map(vec![
+                ("voices", DeepValue::List(vec![])),
+                ("extra", DeepValue::List(vec![DeepValue::I64(-1)])),
+            ]),
+        };
+        let errors = validate(&bad, Phase::Receive).unwrap_err();
+        let ids: Vec<_> = errors
+            .iter()
+            .map(|e| (e.invariant, e.path.to_string()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("schema-roots", "[\"extra\"]".to_string()),
+                ("no-float-or-negative", "[\"extra\"][0]".to_string()),
+                ("schema-roots", "[\"voices\"]".to_string()),
+            ]
+        );
     }
 
     #[test]

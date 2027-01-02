@@ -2,14 +2,14 @@
  "spec": "data-model-wire-format",
  "file_format": 1,
  "name": "values",
- "description": "Encodings of the data model value types and rejected encodings. Valid cases give the value as JSON and its deterministic encoding; decoding the encoding must give the value back. In JSON values, Ids are 32 lowercase hex digits, Rect and Area are [4 integers], LocalText is an object from language tag to text, enumerated values are their names, and a null field is absent. Invalid cases give an encoding and the error a strict decoder reports for that type. Error codes: truncated, trailing-bytes, non-minimal, indefinite-length, forbidden-type, map-key-type, unsorted-keys, duplicate-key, too-deep, invalid-utf8, wrong-type, null, unknown-key, missing-key, wrong-length, wrong-size, empty-list, empty-structure, bad-enum, out-of-range, unsorted-collection, duplicate-collection-key, bad-text.",
+ "description": "Encodings of the data model value types and rejected encodings. Valid cases give the value as JSON and its deterministic encoding; decoding the encoding must give the value back. In JSON values, Ids are 32 lowercase hex digits, Rect and Area are [4 integers], LocalText is an object from language tag to text, enumerated values are their names, and a null field is absent; an Id case's value is value_hex. Invalid cases give an encoding and the error a strict decoder reports for that type, in the order of section 9 of the data model wire format where a case has several faults. Error codes: truncated, trailing-bytes, non-minimal, indefinite-length, forbidden-type, map-key-type, unsorted-keys, duplicate-key, too-deep, invalid-utf8, wrong-type, null, unknown-key, missing-key, wrong-length, wrong-size, empty-list, empty-structure, bad-enum, out-of-range, unsorted-collection, duplicate-collection-key, bad-text.",
  "cases": [
   {
    "name": "pattern id",
    "type": "Id",
    "valid": true,
    "inputs": {
-    "value": "101112131415161718191a1b1c1d1e1f"
+    "value_hex": "101112131415161718191a1b1c1d1e1f"
    },
    "outputs": {
     "encoding_hex": "50101112131415161718191a1b1c1d1e1f",
@@ -21,7 +21,7 @@
    "type": "Id",
    "valid": true,
    "inputs": {
-    "value": "00000000000000000000000000000000"
+    "value_hex": "00000000000000000000000000000000"
    },
    "outputs": {
     "encoding_hex": "5000000000000000000000000000000000",
@@ -67,6 +67,25 @@
    },
    "outputs": {
     "encoding_hex": "818262656e60"
+   }
+  },
+  {
+   "name": "tags with extlang, variants, extensions and private use",
+   "type": "LocalText",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "x-a": "private",
+     "en-x-a": "private use subtag",
+     "zh-yue-HK": "extlang and region",
+     "de-CH-1901": "region and variant",
+     "hy-Latn-IT-arevela": "script, region and variant",
+     "en-US-u-islamcal": "extension",
+     "es-419": "numeric region"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "87826a64652d43482d3139303172726567696f6e20616e642076617269616e748270656e2d55532d752d69736c616d63616c69657874656e73696f6e8266656e2d782d6172707269766174652075736520737562746167826665732d3431396e6e756d6572696320726567696f6e827268792d4c61746e2d49542d61726576656c61781a7363726970742c20726567696f6e20616e642076617269616e748263782d61677072697661746582697a682d7975652d484b726578746c616e6720616e6420726567696f6e"
    }
   },
   {
@@ -246,6 +265,21 @@
    },
    "outputs": {
     "encoding_hex": "a20103026f5374617274657220636f7265203234"
+   }
+  },
+  {
+   "name": "all-null licence is omitted (decodes with no licence)",
+   "type": "Provenance",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "kind": "import",
+     "label": "Imported board",
+     "licence": {}
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a20102026e496d706f7274656420626f617264"
    }
   },
   {
@@ -437,7 +471,7 @@
    "type": "ImageRef",
    "valid": false,
    "inputs": {
-    "encoding_hex": "a1656d6564696150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+    "encoding_hex": "a50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f4617801"
    },
    "error": "map-key-type"
   },
@@ -491,16 +525,16 @@
    "type": "Licence",
    "valid": false,
    "inputs": {
-    "encoding_hex": "a101f6"
+    "encoding_hex": "a201674343302d312e3002f6"
    },
    "error": "null"
   },
   {
-   "name": "zero-based positional keys",
+   "name": "key 0 added",
    "type": "ImageRef",
    "valid": false,
    "inputs": {
-    "encoding_hex": "a40050a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0201040005f4"
+    "encoding_hex": "a500f50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f4"
    },
    "error": "unknown-key"
   },
@@ -536,7 +570,7 @@
    "type": "Licence",
    "valid": false,
    "inputs": {
-    "encoding_hex": "a1066178"
+    "encoding_hex": "a201674343302d312e30066178"
    },
    "error": "unknown-key"
   },
@@ -764,6 +798,159 @@
     "encoding_hex": "6532343a3030"
    },
    "error": "bad-text"
+  },
+  {
+   "name": "language tag en-a-b-cc",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818269656e2d612d622d636364776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-GB-GB",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818268656e2d47422d474264776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-12",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818265656e2d313264776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-Latn-Latn",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826c656e2d4c61746e2d4c61746e64776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-a-bb-a-cc",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826c656e2d612d62622d612d636364776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag de-1996-1996",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826c64652d313939362d3139393664776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag i-klingon",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818269692d6b6c696e676f6e64776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag sgn-BE-FR",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826973676e2d42452d465264776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-x",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818264656e2d7864776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag X-a",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818263582d6164776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag zh-yue-abc-def-ghi",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8182727a682d7975652d6162632d6465662d67686964776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-abcd",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818267656e2d6162636464776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "precedence: zero-based positional keys report unknown-key",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40050a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0201040005f4"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "precedence: unknown key before a missing key",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050007f5"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "precedence: missing key 3 before bad key 5",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a30150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0518c906f4"
+   },
+   "error": "missing-key"
+  },
+  {
+   "name": "precedence: lower key first (bad fit before bad pad)",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf03090518c906f4"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "precedence: profile before structure",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a1001800"
+   },
+   "error": "non-minimal"
   }
  ]
 }

@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 
 use crate::cbor::Value;
 use crate::codec::{
-    CollectionKey, Decode, Encode, MapReader, MapWriter, Omittable, expect_fixed_array,
-    expect_text, uint_in,
+    CollectionKey, Decode, Encode, MapReader, MapWriter, Required, expect_fixed_array, expect_text,
+    uint_in,
 };
 use crate::enumerated;
 use crate::error::DecodeError;
@@ -31,61 +31,131 @@ use crate::ids::Id;
 pub struct Lang(String);
 
 impl Lang {
-    /// Parses a language tag, accepting only this syntax:
+    /// Parses a language tag. Accepted tags are exactly the `langtag` and
+    /// `privateuse` productions of RFC 5646 section 2.1, in the canonical
+    /// case of section 2.1.1, with no repeated variant or singleton:
     ///
-    /// - subtags separated by `-`, each 1 to 8 ASCII letters or digits;
-    /// - the first subtag 2 to 8 letters, or `x` for a private-use tag;
-    /// - a single-character subtag (a singleton) followed by at least one
-    ///   more subtag;
-    /// - canonical case: lowercase, except that a subtag that is neither
-    ///   first nor after a singleton is uppercase if it has 2 characters and
-    ///   title case if it has 4 (`en-GB`, `sr-Latn-RS`, `en-a-bbb-x-ab`).
+    /// - language: 2 or 3 letters with up to three 3-letter extlangs, or 4
+    ///   letters, or 5 to 8 letters; lowercase;
+    /// - script: 4 letters, title case (`Latn`);
+    /// - region: 2 letters, uppercase (`GB`), or 3 digits (`419`);
+    /// - variants: 5 to 8 letters or digits, or a digit and 3 letters or
+    ///   digits; lowercase; no variant twice;
+    /// - extensions: a singleton other than `x`, then one or more subtags of
+    ///   2 to 8 letters or digits; lowercase; no singleton twice;
+    /// - private use: `x`, then one or more subtags of 1 to 8 letters or
+    ///   digits; lowercase. A whole tag may be private use (`x-whatever`).
     ///
-    /// This is the well-formedness check decoders apply; it doesn't check
-    /// that subtags are registered.
+    /// Grandfathered tags (`i-klingon`, `zh-min-nan`) are not accepted.
+    /// Whether subtags are registered is not checked.
     pub fn parse(text: &str) -> Option<Self> {
-        let mut after_singleton = false;
-        let mut singleton_needs_subtag = false;
-        for (i, sub) in text.split('-').enumerate() {
-            let bytes = sub.as_bytes();
-            if bytes.is_empty() || bytes.len() > 8 || !bytes.iter().all(u8::is_ascii_alphanumeric) {
-                return None;
-            }
-            if i == 0 {
-                let private = sub == "x";
-                if !private && (bytes.len() < 2 || !bytes.iter().all(u8::is_ascii_alphabetic)) {
-                    return None;
-                }
-            }
-            let lower = |b: &u8| !b.is_ascii_uppercase();
-            let upper = |b: &u8| !b.is_ascii_lowercase();
-            let case_ok = if i == 0 || after_singleton {
-                bytes.iter().all(lower)
-            } else if bytes.len() == 2 {
-                bytes.iter().all(upper)
-            } else if bytes.len() == 4 {
-                upper(&bytes[0]) && bytes[1..].iter().all(lower)
-            } else {
-                bytes.iter().all(lower)
-            };
-            if !case_ok {
-                return None;
-            }
-            singleton_needs_subtag = bytes.len() == 1;
-            if bytes.len() == 1 {
-                after_singleton = true;
-            }
-        }
-        if singleton_needs_subtag {
-            return None;
-        }
-        Some(Self(text.to_owned()))
+        let subtags: Vec<&[u8]> = text.split('-').map(str::as_bytes).collect();
+        let ok = subtags
+            .iter()
+            .all(|s| (1..=8).contains(&s.len()) && s.iter().all(u8::is_ascii_alphanumeric));
+        (ok && lang_tag_subtags(&subtags)).then(|| Self(text.to_owned()))
     }
 
     /// The tag's text.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn is_lower_alpha(s: &[u8]) -> bool {
+    s.iter().all(u8::is_ascii_lowercase)
+}
+
+/// Letters lowercase, digits allowed.
+fn is_lower_alnum(s: &[u8]) -> bool {
+    s.iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// The RFC 5646 `langtag` or `privateuse` production over subtags already
+/// known to be 1 to 8 ASCII letters or digits, in canonical case.
+fn lang_tag_subtags(subtags: &[&[u8]]) -> bool {
+    let mut rest = subtags;
+    let private_use = |rest: &[&[u8]]| {
+        rest.len() >= 2 && rest[0] == b"x" && rest[1..].iter().all(|s| is_lower_alnum(s))
+    };
+    if rest.first() == Some(&&b"x"[..]) {
+        return private_use(rest);
+    }
+
+    // language
+    let Some((first, tail)) = rest.split_first() else {
+        return false;
+    };
+    if !(is_lower_alpha(first) && (2..=8).contains(&first.len())) {
+        return false;
+    }
+    rest = tail;
+    if first.len() <= 3 {
+        // up to three extlangs
+        let mut n = 0;
+        while n < 3
+            && rest
+                .first()
+                .is_some_and(|s| s.len() == 3 && is_lower_alpha(s))
+        {
+            rest = &rest[1..];
+            n += 1;
+        }
+    }
+    // script
+    if let Some(s) = rest.first()
+        && s.len() == 4
+        && s[0].is_ascii_uppercase()
+        && is_lower_alpha(&s[1..])
+    {
+        rest = &rest[1..];
+    }
+    // region
+    if let Some(s) = rest.first()
+        && ((s.len() == 2 && s.iter().all(u8::is_ascii_uppercase))
+            || (s.len() == 3 && s.iter().all(u8::is_ascii_digit)))
+    {
+        rest = &rest[1..];
+    }
+    // variants
+    let mut variants: Vec<&[u8]> = Vec::new();
+    while let Some(s) = rest.first() {
+        let variant = is_lower_alnum(s)
+            && ((5..=8).contains(&s.len()) || (s.len() == 4 && s[0].is_ascii_digit()));
+        if !variant {
+            break;
+        }
+        if variants.contains(s) {
+            return false;
+        }
+        variants.push(s);
+        rest = &rest[1..];
+    }
+    // extensions
+    let mut singletons: Vec<u8> = Vec::new();
+    while let Some(s) = rest.first() {
+        if s.len() != 1 || s[0] == b'x' {
+            break;
+        }
+        if !is_lower_alnum(s) || singletons.contains(&s[0]) {
+            return false;
+        }
+        singletons.push(s[0]);
+        rest = &rest[1..];
+        let mut n = 0;
+        while rest
+            .first()
+            .is_some_and(|s| s.len() >= 2 && is_lower_alnum(s))
+        {
+            rest = &rest[1..];
+            n += 1;
+        }
+        if n == 0 {
+            return false;
+        }
+    }
+    rest.is_empty() || private_use(rest)
 }
 
 impl fmt::Display for Lang {
@@ -105,6 +175,8 @@ impl Encode for Lang {
         Value::Text(self.0.clone())
     }
 }
+
+impl Required for Lang {}
 
 impl Decode for Lang {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
@@ -148,17 +220,15 @@ impl Encode for LocalText {
     fn to_value(&self) -> Value {
         self.0.to_value()
     }
+
+    fn is_omitted(&self) -> bool {
+        self.is_empty()
+    }
 }
 
 impl Decode for LocalText {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
         BTreeMap::from_value(value).map(Self)
-    }
-}
-
-impl Omittable for LocalText {
-    fn is_omitted(&self) -> bool {
-        self.is_empty()
     }
 }
 
@@ -171,6 +241,8 @@ impl Encode for Colour {
         self.0.to_value()
     }
 }
+
+impl Required for Colour {}
 
 impl Decode for Colour {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
@@ -248,6 +320,8 @@ impl Encode for CivilDate {
     }
 }
 
+impl Required for CivilDate {}
+
 impl Decode for CivilDate {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
         CivilDate::parse(expect_text(value)?).ok_or(DecodeError::BadText)
@@ -301,6 +375,8 @@ impl Encode for CivilTime {
     }
 }
 
+impl Required for CivilTime {}
+
 impl Decode for CivilTime {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
         CivilTime::parse(expect_text(value)?).ok_or(DecodeError::BadText)
@@ -331,6 +407,8 @@ impl Encode for Rect {
         ])
     }
 }
+
+impl Required for Rect {}
 
 impl Decode for Rect {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
@@ -372,6 +450,8 @@ impl Encode for Area {
         ])
     }
 }
+
+impl Required for Area {}
 
 impl Decode for Area {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
@@ -445,6 +525,8 @@ impl Encode for ImageRef {
     }
 }
 
+impl Required for ImageRef {}
+
 impl Decode for ImageRef {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
         let r = MapReader::new(value, &[1, 2, 3, 4, 5, 6])?;
@@ -488,6 +570,11 @@ impl Licence {
 }
 
 impl Encode for Licence {
+    /// An unknown Licence is omitted, like a null one.
+    fn is_omitted(&self) -> bool {
+        self.is_unknown()
+    }
+
     fn to_value(&self) -> Value {
         MapWriter::new()
             .optional(1, self.spdx.as_ref())
@@ -501,10 +588,7 @@ impl Encode for Licence {
 
 impl Decode for Licence {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
-        let r = MapReader::new(value, &[1, 2, 3, 4, 5])?;
-        if r.is_empty() {
-            return Err(DecodeError::EmptyStructure);
-        }
+        let r = MapReader::new_omittable(value, &[1, 2, 3, 4, 5])?;
         Ok(Licence {
             spdx: r.optional(1)?,
             text: r.optional(2)?,
@@ -513,11 +597,6 @@ impl Decode for Licence {
             author_url: r.optional(5)?,
         })
     }
-}
-
-/// Encodes an optional Licence field, omitting a null or unknown Licence.
-pub fn known_licence(licence: &Option<Licence>) -> Option<&Licence> {
-    licence.as_ref().filter(|l| !l.is_unknown())
 }
 
 enumerated! {
@@ -556,11 +635,13 @@ impl Encode for Provenance {
             .field(1, &self.kind)
             .field(2, &self.label)
             .optional(3, self.source_id.as_ref())
-            .optional(4, known_licence(&self.licence))
+            .optional_omittable(4, self.licence.as_ref())
             .optional(5, self.obf_id.as_ref())
             .finish()
     }
 }
+
+impl Required for Provenance {}
 
 impl Decode for Provenance {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
@@ -591,8 +672,19 @@ mod tests {
             "de-1996",
             "en-a-bbb-x-ab",
             "x-whatever",
-            "sgn-BE-FR",
+            "x-a",
+            "en-x-a",
             "en-CA-x-ca",
+            "zh-yue-HK",
+            "zh-yue-abc-def",
+            "sl-rozaj-biske",
+            "de-CH-1901",
+            "hy-Latn-IT-arevela",
+            "en-US-u-islamcal",
+            "en-a-myext-b-another",
+            "qaa-Qaaa-QM-x-southern",
+            "abcde",
+            "en-0abc",
         ] {
             assert!(Lang::parse(ok).is_some(), "{ok}");
         }
@@ -612,8 +704,25 @@ mod tests {
             "en-GB-123456789",
             "en_GB",
             "x",
+            "X-a",
             "1en",
             "en-\u{e9}",
+            "en-a-b-cc",
+            "en-GB-GB",
+            "en-12",
+            "en-Latn-Latn",
+            "en-a-bb-a-cc",
+            "de-1996-1996",
+            "i-klingon",
+            "sgn-BE-FR",
+            "en-a",
+            "en-A-bb",
+            "zh-yue-abc-def-ghi",
+            "abcd-abc",
+            "en-abcd",
+            "en-x-",
+            "en-GB-a-x-b",
+            "en-Latn-GB-Latn",
         ] {
             assert!(Lang::parse(bad).is_none(), "{bad}");
         }
