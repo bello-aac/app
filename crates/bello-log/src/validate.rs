@@ -31,6 +31,11 @@ use crate::wire::{
 
 /// Why an entry that passed the forgery test is invalid. Every case is a
 /// membership no-op (encryption.md, forged and invalid entries).
+///
+/// The reason is a per-device diagnostic: every device reaches the same
+/// verdict, membership, history and repair plans, but not always the same
+/// reason (a device left out of the wraps reports [`Invalid::Wraps`] where
+/// others may report [`Invalid::OpsMismatch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Invalid {

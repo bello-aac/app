@@ -5,10 +5,10 @@
 //! Opening, in the check order of encryption.md's content envelopes
 //! section.
 //!
-//! The checks that need the membership log (chunk 5) or epoch keys (chunk 6)
-//! ask for what they need through small traits, [`LogView`], [`EpochKeys`]
-//! and [`DeviceSeqs`], so those chunks plug in without changing this code.
-//! [`crate::memory`] has in-memory implementations for tests.
+//! The checks that need the membership log (`bello-log`, chunk 5) or epoch
+//! keys (chunk 6) ask for what they need through small traits, [`LogView`],
+//! [`EpochKeys`] and [`DeviceSeqs`], so those plug in without changing this
+//! code. [`crate::memory`] has in-memory implementations for tests.
 
 use bello_crypto::kdf::{self, EpochKey, EpochKeyId};
 use bello_crypto::sign::{SignedPayload, VerifyingKey};
@@ -46,7 +46,7 @@ pub struct EpochCommitment {
 }
 
 /// The membership log as this device has verified it, for one space.
-/// Provided by the membership log (encryption chunk 5).
+/// Provided by the membership log (`bello-log`'s `MembershipLog`).
 ///
 /// A position means the membership state just after the entry at that seq.
 /// Every method must be a pure function of the verified log, so every device
@@ -57,9 +57,10 @@ pub trait LogView {
     ///
     /// Check 2 runs before the signature check, so the position an envelope
     /// names is unauthenticated when it is compared here. A mismatch is not
-    /// by itself fork evidence; chunk 5 decides that (for example after
-    /// verifying the sender's signature against this device's own entry at
-    /// that seq).
+    /// by itself fork evidence: it is only if, in the receiver's own log,
+    /// the sender is a member device at that position, has not been removed
+    /// since, and its signature verifies (`bello-log`'s
+    /// `MembershipLog::is_fork_evidence`).
     fn entry_hash(&self, seq: u64) -> Option<EntryHash>;
 
     /// Check 3: the content signing key of `sender` if it is a member device
@@ -104,17 +105,17 @@ pub enum SeqStatus {
     New,
     /// This exact envelope (same envelope hash). Dropped.
     Duplicate,
-    /// A different envelope at the same device seq. After decryption the
-    /// caller compares plaintexts: the same plaintext under a newer epoch is
-    /// an honest re-seal after a stale-epoch rejection; different plaintexts
-    /// are equivocation, and both envelopes are quarantined.
-    ///
-    /// Note for chunk 5: an honest device can also re-seal the same seq in
-    /// the same epoch with the same plaintext, after a crash between sealing
-    /// and recording the upload. Acceptance must be a pure function of the
-    /// envelopes and the log, so for equal epochs and equal plaintexts the
-    /// tie-break keeps the envelope with the lower envelope hash. (To be
-    /// recorded in the design with chunk 5.)
+    /// A different envelope at the same device seq. Telling an honest
+    /// re-seal from equivocation needs both plaintexts, so the caller
+    /// compares them after decryption (wire format 6.4, check 7). If they
+    /// match (same kind, document id and plaintext), it is a re-seal: the
+    /// receiver keeps the envelope with the newer epoch (a re-seal after a
+    /// stale-epoch rejection), or with the lower envelope hash when the
+    /// epochs are equal (a re-seal after a crash between upload and
+    /// recording the sealed bytes), so every device makes the same choice,
+    /// and raises no alert. Anything else at the same seq is equivocation:
+    /// both envelopes are quarantined and admins are alerted to remove the
+    /// device. `bello-log`'s `accept::evaluate` applies this rule.
     Reused {
         /// The hash of the envelope already accepted at this device seq.
         accepted: EnvelopeHash,
@@ -122,8 +123,8 @@ pub enum SeqStatus {
 }
 
 /// Device sequence numbers already seen in one space. Provided by the
-/// membership log layer (encryption chunk 5), which records an envelope only
-/// once it is accepted.
+/// membership log layer (`bello-log`'s `accept::AcceptedSeqs`), which
+/// records an envelope only once it is accepted.
 pub trait DeviceSeqs {
     /// Check 7: the status of `device_seq` from `sender` for an envelope
     /// with hash `envelope_hash`.

@@ -147,8 +147,10 @@ pub enum OpenError {
     /// Check 2: the envelope names a log seq beyond the local verified head.
     /// Hold it until the log catches up. The position is unauthenticated at
     /// this point (the signature is check 4), so this result alone doesn't
-    /// start the design's 7-day warning; chunk 5 decides when a held
-    /// envelope counts towards it.
+    /// start the design's 7-day warning: a held envelope counts towards it
+    /// only if its sender is a member device at the verified head and its
+    /// signature verifies (`bello-log`'s
+    /// `MembershipLog::hold_counts_towards_warning`).
     HoldForLog {
         /// The log seq the envelope names.
         log_seq: u64,
@@ -156,9 +158,10 @@ pub enum OpenError {
     /// Check 2: the local entry at the named seq has a different hash than
     /// the envelope claims. The claim is unauthenticated at this point (the
     /// signature is check 4), so this is not by itself fork evidence and the
-    /// caller must not raise a fork alert on it alone: chunk 5 decides
-    /// whether it is, for example after verifying the sender's signature
-    /// against this device's own entry at that seq.
+    /// caller must not raise a fork alert on it alone. It is fork evidence
+    /// only if, in the receiver's own log, the sender is a member device at
+    /// that position, has not been removed since, and its signature
+    /// verifies (`bello-log`'s `MembershipLog::is_fork_evidence`).
     Fork {
         /// The log seq the envelope names.
         log_seq: u64,
@@ -253,8 +256,9 @@ pub enum Disposition {
     /// tell admins. It carries a valid signature from a member at its
     /// position, so it is attributable.
     Quarantine,
-    /// Possible fork evidence, not yet confirmed. Chunk 5 decides whether
-    /// to raise a fork alert; until then treat it as rejected.
+    /// Possible fork evidence, not yet confirmed: rejected either way, and a
+    /// fork alert only if the authenticated fork-evidence rule holds
+    /// (`bello-log`'s `MembershipLog::is_fork_evidence`).
     ForkAlertCandidate,
     /// Hold it and tell the user to update: it is from a later suite.
     UpdateNotice,

@@ -19,12 +19,15 @@
 //! | [`membership`] | Membership in the valid log, and its history by position |
 //! | [`validate`] | The permission matrix and invariants for one entry |
 //! | [`log`] | A client's verified log: the forgery test, no-op classification, alerts, forks, repair |
+//! | [`view`] | Authorisation by log position: the log as `bello-envelope`'s `LogView`, fork evidence and the hold warning |
+//! | [`accept`] | Which envelopes are accepted: holds, cuts, quarantine, re-seals and equivocation, as a pure function |
 //!
 //! The sync server and every client run exactly the same code on everything
 //! the server checks ([`wire`], [`state`], [`rules`]), so a client
 //! classifies an entry as a forgery exactly when the honest server would
 //! have refused it.
 
+pub mod accept;
 pub mod body;
 pub mod entry;
 pub mod log;
@@ -32,6 +35,7 @@ pub mod membership;
 pub mod rules;
 pub mod state;
 pub mod validate;
+pub mod view;
 pub mod wire;
 
 pub use log::{

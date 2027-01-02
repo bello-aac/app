@@ -31,8 +31,9 @@
 //! | 9 | Derive the content key, decrypt, unpad | this crate, key from [`EpochKeys`] |
 //!
 //! Check 10, handing the plaintext to the CRDT layer, is the caller's. The
-//! traits are implemented by the membership log (chunk 5) and key hierarchy
-//! (chunk 6); [`memory`] has in-memory versions for tests.
+//! log traits are implemented by the membership log (`bello-log`) and
+//! [`EpochKeys`] by the key hierarchy (chunk 6); [`memory`] has in-memory
+//! versions for tests.
 
 mod envelope;
 mod error;

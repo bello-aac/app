@@ -9,20 +9,20 @@ Content envelopes for Bello AAC: encryption chunk 4 of [the encryption design](.
 | `seal(&SealParams, &EpochKey, &SigningKey, plaintext) -> Envelope` | Builds the header (the epoch key commitment and the sender's device id are derived from the keys given, the nonce is drawn from the OS), pads, encrypts with `header_bytes` as associated data and signs `H(header_bytes) \|\| H(ciphertext)` under `bello/envelope/v1`. Refuses device seq 0, publish counters outside 1 to 2^53 and envelopes over 4 MiB. |
 | `Envelope::decode(bytes)` | Strict decoding with no keys (the server can use it): size, then the outer array read in place with the pull decoder, then the header (suite first, then the whole header within 32 items). No tree is built for the outer array and the input is copied once, so hostile input can't make it allocate much beyond its size. The envelope keeps its exact bytes: `as_bytes()` and `to_bytes()` give `enc(Envelope)` and `hash()` hashes those bytes, with no re-encoding. `Envelope::decode_vec(bytes)` does the same for a `Vec` the caller owns and keeps it instead of copying (the sync server uses it). |
 | `open(bytes, &OpenContext) -> Opened` | The receiver's checks in encryption.md's order, stopping at the first failure with a distinct `OpenError` (`check()` gives its number, `code()` a stable code). |
-| `LogView`, `EpochKeys`, `DeviceSeqs` | What opening needs from later chunks: log positions, membership, cuts and permissions (`authorise` takes the whole header), and epochs (chunk 5); epoch keys, returned owned so they can be unwrapped on demand (chunk 6); device seqs already accepted (chunk 5). |
-| `OpenError::disposition()` | What to do with a failure: `Hold`, `Drop` (unauthenticated or duplicate), `Quarantine` (signed by a member at its position), `ForkAlertCandidate` (needs chunk 5's confirmation) or `UpdateNotice` (later suite). |
+| `LogView`, `EpochKeys`, `DeviceSeqs` | What opening needs from other crates: log positions, membership, cuts and permissions (`authorise` takes the whole header), and epochs (`bello-log`'s `MembershipLog`); epoch keys, returned owned so they can be unwrapped on demand (chunk 6); device seqs already accepted (`bello-log`'s `accept::AcceptedSeqs`). |
+| `OpenError::disposition()` | What to do with a failure: `Hold`, `Drop` (unauthenticated or duplicate), `Quarantine` (signed by a member at its position), `ForkAlertCandidate` (rejected; a fork alert only under `bello-log`'s authenticated fork-evidence rule) or `UpdateNotice` (later suite). |
 | `memory::{MemoryLog, MemoryEpochKeys, MemoryDeviceSeqs}` | In-memory implementations of those traits, for tests here and in the data model (chunk D4) until chunks 5 and 6 land. |
 | `PublishOrder` | The publish ordering key `(log seq, counter, sender, envelope hash)`, with `Ord`. |
 
 | Check | What | `OpenError` |
 | --- | --- | --- |
 | 1 | Decode strictly; size, suite, space | `Decode(..)`, `WrongSpace` |
-| 2 | Log position (unauthenticated at this point; chunk 5 decides whether a mismatch is fork evidence) | `HoldForLog`, `Fork` |
+| 2 | Log position (unauthenticated at this point; `bello-log` decides whether a mismatch is fork evidence and whether a hold counts towards the warning) | `HoldForLog`, `Fork` |
 | 3 | Sender is a member at that position | `UnknownSender` |
 | 4 | Signature (`verify_strict`) | `BadSignature` |
 | 5 | Cuts, permission for the kind | `AboveCut`, `KindNotPermitted` |
 | 6 | Epoch in effect and its commitment | `UntrustedEpoch`, `WrongEpoch`, `EpochKeyIdMismatch` |
-| 7 | Device seq | `Duplicate`; a reused seq opens with `SeqStatus::Reused { accepted }` for the caller to compare plaintexts (`Opened` is `#[must_use]`) |
+| 7 | Device seq | `Duplicate`; a reused seq opens with `SeqStatus::Reused { accepted }` for the caller to compare plaintexts (`Opened` is `#[must_use]`): a matching plaintext keeps the newer epoch, or the lower envelope hash in the same epoch; anything else is equivocation |
 | 8 | Publish ordering | never fails; `Opened::publish_order` |
 | 9 | Content key, decrypt, unpad | `MissingEpochKey`, `EpochKeyMismatch`, `Decryption`, `BadPadding` |
 
