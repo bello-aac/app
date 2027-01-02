@@ -97,69 +97,122 @@ fn same_zone_fields(a: &Zone, b: &Zone) -> bool {
     a.kind == b.kind && a.size == b.size && a.content == b.content && a.trashed == b.trashed
 }
 
-/// A rough size of an entity write in bytes, used only to split large
-/// actions into commits well under the 1 MiB limit.
-pub(crate) fn estimate(w: EntityWrite, new: &Vocabulary) -> usize {
-    const FIELD: usize = 24;
-    fn text(t: &LocalText) -> usize {
-        t.0.iter()
-            .map(|(l, s)| l.as_str().len() + s.len() + FIELD)
-            .sum()
+/// Bytes charged for each field or entry written, on top of its key and
+/// value: Loro's per-operation encoding is far smaller.
+const OP: usize = 32;
+/// Bytes charged for each container created.
+const CONTAINER: usize = 64;
+/// Loro stores a commit as changes of about this many bytes each, and
+/// repeats the commit message in every change.
+pub(crate) const LORO_BLOCK: usize = 4096;
+
+/// An upper bound on the encoded size of a plain value.
+fn vsize(v: &LoroValue) -> usize {
+    match v {
+        LoroValue::Null | LoroValue::Bool(_) => 1,
+        LoroValue::I64(_) | LoroValue::Double(_) => 10,
+        LoroValue::String(s) => s.len() + 5,
+        LoroValue::Binary(b) => b.len() + 5,
+        LoroValue::List(l) => 5 + l.iter().map(vsize).sum::<usize>(),
+        LoroValue::Map(m) => 5 + m.iter().map(|(k, v)| k.len() + 5 + vsize(v)).sum::<usize>(),
+        LoroValue::Container(_) => CONTAINER,
     }
-    fn cell(c: &Cell) -> usize {
-        let k = &c.content;
-        16 * FIELD
-            + text(&k.label)
-            + text(&k.speak)
-            + k.forms
-                .values()
-                .flatten()
-                .map(|f| {
-                    f.tag.len()
-                        + f.label.len()
-                        + f.speak.as_ref().map_or(0, String::len)
-                        + 3 * FIELD
-                })
-                .sum::<usize>()
-            + k.pos.as_ref().map_or(0, String::len)
-            + k.note.as_ref().map_or(0, String::len)
-            + k.actions.len() * 3 * FIELD
-            + k.obf
-                .iter()
-                .map(|(a, b)| a.len() + b.len() + FIELD)
-                .sum::<usize>()
-            + k.origin.as_ref().map_or(0, |o| o.label.len() + 8 * FIELD)
-    }
+}
+
+fn field<T: LoroConv>(key: &str, v: Option<&T>) -> usize {
+    v.map_or(0, |v| OP + key.len() + vsize(&v.to_loro()))
+}
+
+fn flag(key: &str, b: bool) -> usize {
+    if b { OP + key.len() + 1 } else { 0 }
+}
+
+fn text(t: &LocalText) -> usize {
+    t.0.iter()
+        .map(|(l, s)| OP + l.as_str().len() + s.len() + 5)
+        .sum()
+}
+
+fn keyed<K, V: LoroConv>(m: &BTreeMap<K, V>, key_len: impl Fn(&K) -> usize) -> usize {
+    m.iter()
+        .map(|(k, v)| OP + key_len(k) + vsize(&v.to_loro()))
+        .sum()
+}
+
+fn cell_size(c: &Cell) -> usize {
+    let k = &c.content;
+    let actions = (!k.actions.is_empty()).then(|| k.actions.clone());
+    (1 + CELL_CHILDREN.len()) * CONTAINER
+        + field("rect", c.rect.as_ref())
+        + field("area", c.area.as_ref())
+        + field("state", Some(&c.state))
+        + flag("explore", k.explore)
+        + text(&k.label)
+        + text(&k.speak)
+        + keyed(&k.forms, |l| l.as_str().len())
+        + field("pos", k.pos.as_ref())
+        + field("image", k.image.as_ref())
+        + field("audio", k.audio.as_ref())
+        + field("actions", actions.as_ref())
+        + field("style", k.style.as_ref())
+        + field("scan_group", k.scan_group.as_ref())
+        + field("origin", k.origin.as_ref())
+        + keyed(&k.obf, String::len)
+        + field("note", k.note.as_ref())
+        + field("suggestion", c.suggestion.as_ref())
+        + flag("trashed", c.trashed)
+}
+
+fn page_size(p: &Page) -> usize {
+    let c = &p.content;
+    (1 + PAGE_CHILDREN.len()) * CONTAINER
+        + text(&c.name)
+        + field("kind", Some(&p.kind))
+        + field("grid", p.grid.as_ref())
+        + field("background", c.background.as_ref())
+        + field("auto_return", Some(&c.auto_return))
+        + field("colour_scheme", Some(&c.colour_scheme))
+        + keyed(&p.zones, |_| ID_LEN)
+        + keyed(&c.scan_groups, |_| ID_LEN)
+        + field("link", p.link.as_ref())
+        + text(&c.description)
+        + field("origin", c.origin.as_ref())
+        + keyed(&c.obf, String::len)
+        + flag("trashed", p.trashed)
+}
+
+fn zone_size(z: &Zone) -> usize {
+    (1 + ZONE_CHILDREN.len()) * CONTAINER
+        + text(&z.content.name)
+        + field("kind", Some(&z.kind))
+        + field("size", Some(&z.size))
+        + field("origin", z.content.origin.as_ref())
+        + flag("trashed", z.trashed)
+}
+
+fn board_size(b: &Board) -> usize {
+    3 * CONTAINER
+        + field("home_page", Some(&b.home_page))
+        + field("keyboard_page", b.keyboard_page.as_ref())
+        + field("colour_scheme", Some(&b.colour_scheme))
+        + field("auto_return", Some(&b.auto_return))
+        + b.page_order.len() * (OP + ID_LEN + 5)
+        + keyed(&b.schemes, |_| ID_LEN)
+}
+
+const ID_LEN: usize = crate::ids::ID_TEXT_LEN;
+
+/// An upper bound on the encoded size of one entity write, not counting the
+/// commit message: the full size of the entity before and after, whatever
+/// the diff writes. Every string is counted, so a single entity that can't
+/// fit a commit is caught before anything is written.
+pub(crate) fn estimate(w: EntityWrite, old: &Vocabulary, new: &Vocabulary) -> usize {
+    let both = |f: &dyn Fn(&Vocabulary) -> usize| f(old) + f(new);
     match w {
-        EntityWrite::Cell(at) => new.cell(at).map_or(FIELD, cell),
-        EntityWrite::Page(id) => new.pages.get(&id).map_or(FIELD, |p| {
-            16 * FIELD
-                + text(&p.content.name)
-                + text(&p.content.description)
-                + p.zones.len() * 2 * FIELD
-                + p.content
-                    .scan_groups
-                    .values()
-                    .map(|g| g.name.len() + 2 * FIELD)
-                    .sum::<usize>()
-                + p.content
-                    .obf
-                    .iter()
-                    .map(|(a, b)| a.len() + b.len() + FIELD)
-                    .sum::<usize>()
-        }),
-        EntityWrite::Zone(id) => new
-            .zones
-            .get(&id)
-            .map_or(FIELD, |z| 8 * FIELD + text(&z.content.name)),
-        EntityWrite::Board => new.board.as_ref().map_or(FIELD, |b| {
-            8 * FIELD
-                + b.page_order.len() * 2 * FIELD
-                + b.schemes
-                    .values()
-                    .map(|s| text(&s.name) + s.colours.len() * 2 * FIELD)
-                    .sum::<usize>()
-        }),
+        EntityWrite::Cell(at) => both(&|v| v.cell(at).map_or(0, cell_size)),
+        EntityWrite::Page(id) => both(&|v| v.pages.get(&id).map_or(0, page_size)),
+        EntityWrite::Zone(id) => both(&|v| v.zones.get(&id).map_or(0, zone_size)),
+        EntityWrite::Board => both(&|v| v.board.as_ref().map_or(0, board_size)),
     }
 }
 

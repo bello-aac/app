@@ -56,7 +56,7 @@ fn depth_limit_stops_at_level_17() {
     // The root map is level 1 and each root container level 2, so a root
     // holding 14 nested maps reaches level 16.
     fn nested(depth: usize) -> LoroDoc {
-        let doc = new_doc(PeerId(1));
+        let doc = new_doc(PeerId::new(1).unwrap());
         let mut m = doc.get_map("pages");
         for _ in 0..depth {
             m = m.insert_container("x", LoroMap::new()).unwrap();
@@ -74,7 +74,7 @@ fn depth_limit_stops_at_level_17() {
         Err(StateError::TooDeep)
     );
     // Plain nested values count the same way.
-    let doc = new_doc(PeerId(1));
+    let doc = new_doc(PeerId::new(1).unwrap());
     let mut v = LoroValue::Null;
     for _ in 0..15 {
         v = LoroValue::from(vec![v]);
@@ -85,7 +85,7 @@ fn depth_limit_stops_at_level_17() {
         document_roots(&doc, DocumentType::Vocabulary),
         Err(StateError::TooDeep)
     );
-    let doc = new_doc(PeerId(1));
+    let doc = new_doc(PeerId::new(1).unwrap());
     let LoroValue::List(inner) = v else { panic!() };
     doc.get_map("pages").insert("x", inner[0].clone()).unwrap();
     doc.commit();
@@ -94,7 +94,7 @@ fn depth_limit_stops_at_level_17() {
 
 #[test]
 fn unsupported_containers_are_reported_not_flattened() {
-    let doc = new_doc(PeerId(1));
+    let doc = new_doc(PeerId::new(1).unwrap());
     let pages = doc.get_map("pages");
     pages
         .insert_container("t", LoroText::new())
@@ -124,14 +124,14 @@ fn unsupported_containers_are_reported_not_flattened() {
 
 #[test]
 fn lists_and_movable_lists_hash_alike() {
-    let a = new_doc(PeerId(1));
+    let a = new_doc(PeerId::new(1).unwrap());
     let l = a
         .get_map("board")
         .insert_container("x", LoroList::new())
         .unwrap();
     l.push("p").unwrap();
     a.commit();
-    let b = new_doc(PeerId(1));
+    let b = new_doc(PeerId::new(1).unwrap());
     let l = b
         .get_map("board")
         .insert_container("x", LoroMovableList::new())
@@ -150,7 +150,7 @@ fn rebuild_from_updates_and_snapshot_import_agree() {
     for i in 0..6 {
         s.add_word(&format!("w{i}"), rect(i % 4, i));
     }
-    let mut b = VocabularyDraft::new(PeerId(53));
+    let mut b = VocabularyDraft::new(PeerId::new(53).unwrap());
     b.import(&s.draft.export_updates(&VersionVector::new()))
         .unwrap();
     // Concurrent work: a new word here, a relabel there.
@@ -170,12 +170,12 @@ fn rebuild_from_updates_and_snapshot_import_agree() {
     let _ = s.draft.doc().get_map("scratch");
     let expected = s.draft.state_hash().unwrap();
 
-    let mut rebuilt = VocabularyDraft::new(PeerId(60));
+    let mut rebuilt = VocabularyDraft::new(PeerId::new(60).unwrap());
     rebuilt
         .import(&s.draft.export_updates(&VersionVector::new()))
         .unwrap();
     let snapshot = s.draft.export_snapshot();
-    let loaded = VocabularyDraft::from_snapshot(PeerId(61), &snapshot).unwrap();
+    let loaded = VocabularyDraft::from_snapshot(PeerId::new(61).unwrap(), &snapshot).unwrap();
     assert_eq!(rebuilt.state_hash().unwrap(), expected);
     assert_eq!(loaded.state_hash().unwrap(), expected);
     assert_eq!(loaded.model(), rebuilt.model());
@@ -206,10 +206,10 @@ fn an_accessed_text_root_travels_in_snapshots_only() {
     let _ = s.draft.doc().get_text("oops");
     let snapshot = s.draft.export_snapshot();
     assert!(matches!(
-        VocabularyDraft::from_snapshot(PeerId(62), &snapshot),
+        VocabularyDraft::from_snapshot(PeerId::new(62).unwrap(), &snapshot),
         Err(LoadError::Invalid(StateError::UnknownRoot))
     ));
-    let mut rebuilt = VocabularyDraft::new(PeerId(63));
+    let mut rebuilt = VocabularyDraft::new(PeerId::new(63).unwrap());
     rebuilt
         .import(&s.draft.export_updates(&VersionVector::new()))
         .unwrap();
@@ -230,7 +230,7 @@ fn snapshot_import_checks_container_kinds() {
     page.insert("name", "Home").unwrap();
     doc.commit();
     let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    match VocabularyDraft::from_snapshot(PeerId(64), &snapshot) {
+    match VocabularyDraft::from_snapshot(PeerId::new(64).unwrap(), &snapshot) {
         Err(LoadError::Unreadable(e)) => {
             assert_eq!(e.kind, ReadErrorKind::ContainerKind);
             assert!(e.path.ends_with(".name"), "{}", e.path);
@@ -249,7 +249,7 @@ fn snapshot_import_checks_container_kinds() {
     doc.commit();
     let snapshot = doc.export(ExportMode::Snapshot).unwrap();
     assert!(matches!(
-        VocabularyDraft::from_snapshot(PeerId(65), &snapshot),
+        VocabularyDraft::from_snapshot(PeerId::new(65).unwrap(), &snapshot),
         Err(LoadError::Unreadable(e)) if e.kind == ReadErrorKind::ContainerKind
     ));
 }
@@ -263,4 +263,47 @@ fn state_hash_label_matches_bello_crypto() {
         s.draft.state_hash().unwrap().0,
         bello_crypto::hash::state_hash(&encoding)
     );
+}
+
+#[test]
+fn snapshot_import_checks_every_root_in_history() {
+    let s = Setup::new(57);
+    let with = |f: &dyn Fn(&LoroDoc)| {
+        let doc = LoroDoc::new();
+        doc.import(&s.draft.export_snapshot()).unwrap();
+        f(&doc);
+        doc.commit();
+        VocabularyDraft::from_snapshot(
+            PeerId::new(66).unwrap(),
+            &doc.export(ExportMode::Snapshot).unwrap(),
+        )
+    };
+    // A second "pages" root of another kind.
+    assert!(matches!(
+        with(&|d| d.get_list("pages").push(1).unwrap()),
+        Err(LoadError::Invalid(StateError::RootKind))
+    ));
+    // A mergeable child container, whose synthetic root get_value hides.
+    assert!(matches!(
+        with(&|d| {
+            d.get_map("board")
+                .ensure_mergeable_map("extra")
+                .unwrap()
+                .insert("k", 1)
+                .unwrap();
+        }),
+        Err(LoadError::Invalid(StateError::UnknownRoot))
+    ));
+    // A shallow snapshot can't be checked yet.
+    let shallow = s
+        .draft
+        .doc()
+        .export(ExportMode::shallow_snapshot(
+            &s.draft.doc().oplog_frontiers(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        VocabularyDraft::from_snapshot(PeerId::new(67).unwrap(), &shallow),
+        Err(LoadError::ShallowSnapshot)
+    ));
 }

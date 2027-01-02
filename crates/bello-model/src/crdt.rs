@@ -42,7 +42,7 @@
 
 use std::collections::BTreeMap;
 
-use loro::{Container, LoroDoc, LoroValue, ValueOrContainer};
+use loro::{Container, ContainerID, ContainerType, ID, LoroDoc, LoroValue, ValueOrContainer};
 
 use crate::cbor::MAX_DEPTH;
 use crate::deep::{DeepValue, DocumentRoots, DocumentType, StateHash};
@@ -58,17 +58,13 @@ pub fn configure(doc: &LoroDoc) {
     doc.set_record_timestamp(true);
 }
 
-/// A new, configured Loro document that writes under `peer`.
-///
-/// # Panics
-///
-/// If `peer` is `u64::MAX`, which Loro refuses; derived peers never are
-/// (see [`crate::peer::is_reserved`]).
+/// A new, configured Loro document that writes under `peer`. A [`PeerId`]
+/// is never reserved, so Loro always accepts it.
 pub fn new_doc(peer: PeerId) -> LoroDoc {
     let doc = LoroDoc::new();
     configure(&doc);
-    doc.set_peer_id(peer.0)
-        .expect("a derived peer id is never reserved");
+    doc.set_peer_id(peer.get())
+        .expect("a PeerId is never a value Loro reserves");
     doc
 }
 
@@ -93,6 +89,50 @@ pub fn document_roots(doc: &LoroDoc, doc_type: DocumentType) -> Result<DocumentR
         roots.insert(name.to_string(), walked);
     }
     Ok(DocumentRoots { doc_type, roots })
+}
+
+/// Checks every root container any operation in `doc`'s history touched:
+/// each must be one of `doc_type`'s schema roots, of kind map.
+///
+/// Loro lists roots by name, and when two roots share a name with different
+/// kinds, which one `get_value` shows depends on the order they were
+/// registered, that is on import order. The deep value is only defined when
+/// every root name has one kind, so a document that breaks this is invalid:
+/// [`StateError::RootKind`] for a schema root name with another kind,
+/// [`StateError::UnknownRoot`] for any other root, including the synthetic
+/// roots behind Loro's mergeable child containers, which `get_value` hides.
+///
+/// This reads the operation history, so it covers a full snapshot or a
+/// rebuilt document; a shallow snapshot's trimmed history needs another way
+/// (chunk D10). Receiving change payloads runs the same check on each
+/// imported span (chunk D4).
+pub fn check_roots(doc: &LoroDoc, doc_type: DocumentType) -> Result<(), StateError> {
+    let schema = doc_type.roots();
+    let start = doc.shallow_since_vv();
+    for (peer, end) in doc.oplog_vv().iter() {
+        let from = start.get(peer).copied().unwrap_or(0);
+        if *end <= from {
+            continue;
+        }
+        let changed = doc
+            .try_get_changed_containers_in(ID::new(*peer, from), (*end - from) as usize)
+            .map_err(|_| StateError::UnknownRoot)?;
+        for id in changed {
+            if let ContainerID::Root {
+                name,
+                container_type,
+            } = &id
+            {
+                if !schema.contains(&name.as_str()) {
+                    return Err(StateError::UnknownRoot);
+                }
+                if *container_type != ContainerType::Map {
+                    return Err(StateError::RootKind);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The state hash of `doc` as a document of `doc_type`, or why it is

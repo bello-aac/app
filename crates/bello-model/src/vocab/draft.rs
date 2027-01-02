@@ -48,13 +48,15 @@ use super::write::{self, EntityWrite};
 /// The most encoded update bytes one commit may hold.
 pub const MAX_COMMIT_BYTES: usize = 1 << 20;
 
-/// The estimated size at which a large action starts a new commit. Loro's
-/// encoding of the fixture is several times smaller than this estimate, so
-/// commits stay well under [`MAX_COMMIT_BYTES`]; `tests/vocab_split.rs`
-/// checks it.
+/// The size bound at which a large action starts a new commit. The bound
+/// counts every string and charges generous overheads, so Loro's encoding
+/// of a commit is smaller; a commit holding one large item may exceed this
+/// budget but never [`MAX_COMMIT_BYTES`]. `tests/vocab_split.rs` and the
+/// unit tests below check the bound against real encodings.
 pub const PART_BUDGET: usize = 256 * 1024;
 
-/// Why an action was not applied. A refused action changes nothing.
+/// Why an action was not applied. Every error but [`ActionError::Loro`]
+/// changes nothing.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ActionError {
@@ -78,7 +80,9 @@ pub enum ActionError {
     TooLarge,
     /// The draft couldn't be read after an import, so it can't be edited.
     Unreadable(ReadError),
-    /// Loro reported an error while writing; the draft was re-read.
+    /// Loro reported an error while writing. Unlike a refusal, this may
+    /// leave a partly applied action committed under its record; the draft
+    /// was re-read.
     Loro(LoroError),
 }
 
@@ -123,8 +127,12 @@ pub enum LoadError {
     Loro(LoroError),
     /// The resulting document isn't a readable vocabulary draft.
     Unreadable(ReadError),
-    /// The resulting document has no state hash.
+    /// The resulting document has no state hash, or touches a root outside
+    /// its schema.
     Invalid(StateError),
+    /// A shallow snapshot: verifying its roots needs the trimmed history
+    /// (chunk D10).
+    ShallowSnapshot,
 }
 
 impl core::fmt::Display for LoadError {
@@ -133,6 +141,7 @@ impl core::fmt::Display for LoadError {
             LoadError::Loro(e) => write!(f, "loro error: {e}"),
             LoadError::Unreadable(e) => write!(f, "{e}"),
             LoadError::Invalid(e) => write!(f, "invalid document: {e}"),
+            LoadError::ShallowSnapshot => f.write_str("shallow snapshots are not supported yet"),
         }
     }
 }
@@ -190,12 +199,17 @@ impl VocabularyDraft {
         Self::from_doc(crdt::new_doc(peer)).expect("an empty document reads as an empty draft")
     }
 
-    /// A draft loaded from a snapshot, writing under `peer`. The document's
-    /// containers are checked against the schema and its state hash must
-    /// exist.
+    /// A draft loaded from a full snapshot, writing under `peer`. Every root
+    /// its history touches must be a vocabulary schema root of kind map
+    /// ([`crdt::check_roots`]), its state hash must exist, and its
+    /// containers must match the schema.
     pub fn from_snapshot(peer: PeerId, snapshot: &[u8]) -> std::result::Result<Self, LoadError> {
         let doc = crdt::new_doc(peer);
         doc.import(snapshot).map_err(LoadError::Loro)?;
+        if doc.is_shallow() {
+            return Err(LoadError::ShallowSnapshot);
+        }
+        crdt::check_roots(&doc, DocumentType::Vocabulary).map_err(LoadError::Invalid)?;
         crdt::state_hash(&doc, DocumentType::Vocabulary).map_err(LoadError::Invalid)?;
         Self::from_doc(doc)
     }
@@ -382,7 +396,18 @@ impl VocabularyDraft {
     }
 
     /// Writes the difference between the model and `next`, split into
-    /// commits by estimated size.
+    /// commits by an upper bound on their encoded size.
+    ///
+    /// Each entity write is charged its size bound plus the commit message
+    /// once per 4 KiB of that bound, because Loro stores a commit as changes
+    /// of about 4 KiB and repeats the message in each. A part closes before
+    /// it would pass [`PART_BUDGET`]; a single write that couldn't fit
+    /// [`MAX_COMMIT_BYTES`] on its own refuses the action with
+    /// [`ActionError::TooLarge`] before anything is written.
+    ///
+    /// If Loro reports an error part way through, the operations already
+    /// written stay committed under the current part's record, and the
+    /// action returns [`ActionError::Loro`] with the model re-read.
     fn commit(
         &mut self,
         action: &'static str,
@@ -391,18 +416,29 @@ impl VocabularyDraft {
         meta: bool,
     ) -> Result<()> {
         let writes = write::diff(&self.model, next);
+        // The longest record any part carries: with the note and a part
+        // number.
+        let message = ActionRecord {
+            action,
+            items: items.clone(),
+            note: self.note.clone(),
+            part: Some((u32::MAX, u32::MAX)),
+        }
+        .to_json()
+        .len();
+        let part_overhead = message + 1024;
         let mut parts: Vec<Vec<EntityWrite>> = vec![Vec::new()];
-        let mut size = 0;
+        let mut size = part_overhead;
         for w in writes {
-            let est = write::estimate(w, next);
-            if est > MAX_COMMIT_BYTES / 2 {
+            let cost = write_cost(write::estimate(w, &self.model, next), message);
+            if cost + part_overhead > MAX_COMMIT_BYTES {
                 return Err(ActionError::TooLarge);
             }
-            if size + est > PART_BUDGET && !parts.last().is_some_and(Vec::is_empty) {
+            if size + cost > PART_BUDGET && !parts.last().is_some_and(Vec::is_empty) {
                 parts.push(Vec::new());
-                size = 0;
+                size = part_overhead;
             }
-            size += est;
+            size += cost;
             parts.last_mut().expect("never empty").push(w);
         }
         let n = u32::try_from(parts.len()).unwrap_or(u32::MAX);
@@ -426,8 +462,13 @@ impl VocabularyDraft {
             })();
             self.doc.commit();
             if let Err(e) = written {
-                // Keep what was written as its own change, and re-read so the
-                // model matches the document again.
+                // Loro has no way to drop uncommitted operations, so what
+                // this part wrote before the error is committed, under this
+                // part's record, and later parts are not written. The record
+                // then describes more than happened; history (chunk D7)
+                // shows the operations, which are the truth. This only
+                // follows a bug: every write was checked before it started.
+                // Re-read so the model matches the document again.
                 let _ = self.refresh();
                 return Err(ActionError::Loro(e));
             }
@@ -450,6 +491,10 @@ impl VocabularyDraft {
         if self.model.board.is_some() {
             return Err(ActionError::AlreadyCreated);
         }
+        check_new(
+            &zones.iter().map(|(_, z)| z).collect::<Vec<_>>(),
+            &pages.iter().map(|(_, p)| p).collect::<Vec<_>>(),
+        )?;
         let mut seen = BTreeSet::new();
         for id in new_ids(&zones, &pages) {
             if !seen.insert(*id) {
@@ -491,6 +536,7 @@ impl VocabularyDraft {
     /// Adds a page at the end of the authors' page list (`page.add`).
     pub fn add_page(&mut self, id: Id, page: Page) -> Result<()> {
         self.board()?;
+        check_new(&[], &[&page])?;
         self.fresh(id)?;
         for cid in page.cells.keys() {
             self.fresh(*cid)?;
@@ -579,6 +625,7 @@ impl VocabularyDraft {
     /// [`place_zone`](Self::place_zone).
     pub fn add_zone(&mut self, id: Id, zone: Zone) -> Result<()> {
         self.board()?;
+        check_new(&[&zone], &[])?;
         self.fresh(id)?;
         for cid in zone.cells.keys() {
             self.fresh(*cid)?;
@@ -727,10 +774,12 @@ impl VocabularyDraft {
         self.insert_cell("cell.reserve", at, cell)
     }
 
-    fn insert_cell(&mut self, action: &'static str, at: CellRef, mut cell: Cell) -> Result<()> {
+    fn insert_cell(&mut self, action: &'static str, at: CellRef, cell: Cell) -> Result<()> {
         self.board()?;
+        if cell.trashed {
+            return Err(ActionError::InvalidArgument(NEW_TRASHED));
+        }
         self.fresh(at.cell)?;
-        cell.trashed = false;
         self.run(action, vec![at.cell], Kind::Content, None, |v| {
             live_cells(v, at.home)?.insert(at.cell, cell);
             Ok(())
@@ -858,6 +907,10 @@ impl VocabularyDraft {
         pages: Vec<(Id, Page)>,
     ) -> Result<()> {
         self.board()?;
+        check_new(
+            &zones.iter().map(|(_, z)| z).collect::<Vec<_>>(),
+            &pages.iter().map(|(_, p)| p).collect::<Vec<_>>(),
+        )?;
         let mut seen = BTreeSet::new();
         for id in new_ids(&zones, &pages) {
             self.fresh(*id)?;
@@ -877,6 +930,36 @@ impl VocabularyDraft {
             Ok(())
         })
     }
+}
+
+/// What a write of size bound `est` costs in a commit whose message is
+/// `message` bytes long.
+fn write_cost(est: usize, message: usize) -> usize {
+    est + est.div_ceil(write::LORO_BLOCK).max(1) * message
+}
+
+const NEW_TRASHED: &str = "a new item can't be trashed";
+const NEW_SUGGESTION: &str = "an unsettled suggestion comes only from suggest_cell";
+
+/// Refuses new zones and pages that are trashed or hold trashed cells or
+/// unsettled suggestions.
+fn check_new<'a>(zones: &[&'a Zone], pages: &[&'a Page]) -> Result<()> {
+    if zones.iter().any(|z| z.trashed) || pages.iter().any(|p| p.trashed) {
+        return Err(ActionError::InvalidArgument(NEW_TRASHED));
+    }
+    let cells = zones
+        .iter()
+        .flat_map(|z| z.cells.values())
+        .chain(pages.iter().flat_map(|p| p.cells.values()));
+    for c in cells {
+        if c.trashed {
+            return Err(ActionError::InvalidArgument(NEW_TRASHED));
+        }
+        if c.suggestion.as_ref().is_some_and(|s| !s.settled) {
+            return Err(ActionError::InvalidArgument(NEW_SUGGESTION));
+        }
+    }
+    Ok(())
 }
 
 /// Every Id a batch of new zones and pages introduces.
@@ -920,4 +1003,123 @@ fn live_cell(v: &mut Vocabulary, at: CellRef) -> Result<&mut Cell> {
         .get_mut(&at.cell)
         .filter(|c| !c.trashed)
         .ok_or(ActionError::NotFound(at.cell))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::values::{Licence, Provenance, ProvenanceKind};
+    use crate::vocab::fixture::{IdSource, generate};
+    use crate::vocab::model::{Action, CellContent, CellState, GridSize, Page, PageContent};
+    use crate::{ImageRef, Rect};
+
+    fn draft() -> (VocabularyDraft, Id, IdSource) {
+        let mut ids = IdSource::new(3);
+        let home = ids.next_id();
+        let mut d = VocabularyDraft::new(PeerId::new(3).unwrap());
+        let page = Page::grid(GridSize { rows: 8, cols: 8 }, PageContent::default());
+        d.create(home, vec![], vec![(home, page)]).unwrap();
+        (d, home, ids)
+    }
+
+    /// Adds `cell`, then checks that its encoded update is within the bound
+    /// the commit split uses.
+    fn check_bound(d: &mut VocabularyDraft, home: Id, id: Id, cell: Cell) -> Result<()> {
+        let at = CellRef {
+            home: CellHome::Page(home),
+            cell: id,
+        };
+        let before_model = d.model().clone();
+        let before = d.version();
+        d.add_cell(at, cell)?;
+        let actual = d.export_updates(&before).len();
+        let message = ActionRecord::new("cell.add", vec![id]).to_json().len();
+        let bound = write_cost(
+            write::estimate(EntityWrite::Cell(at), &before_model, d.model()),
+            message,
+        );
+        assert!(actual <= bound, "{actual} > {bound}");
+        assert!(actual <= MAX_COMMIT_BYTES);
+        Ok(())
+    }
+
+    fn at(n: u32) -> Placement {
+        Placement::Rect(Rect {
+            row: n / 8,
+            col: n % 8,
+            rows: 1,
+            cols: 1,
+        })
+    }
+
+    #[test]
+    fn the_bound_covers_real_encodings() {
+        let (mut d, home, mut ids) = draft();
+        let f = generate(2, 60, 9);
+        let cells: Vec<Cell> = f.pages[0].1.cells.values().cloned().collect();
+        for (n, mut cell) in cells.into_iter().take(30).enumerate() {
+            cell.content.actions.clear();
+            cell.set_placement(at(n as u32));
+            check_bound(&mut d, home, ids.next_id(), cell).unwrap();
+        }
+        // Large strings in every kind of field, under the limit.
+        let big = "x".repeat(200 * 1024);
+        let mut image = ImageRef::new(ids.next_id());
+        image.crop = Some(crate::Area {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+        });
+        let content = CellContent {
+            actions: vec![Action::Unknown(big.clone()), Action::Letters("abc".into())],
+            image: Some(image),
+            origin: Some(Provenance {
+                kind: ProvenanceKind::Import,
+                label: big.clone(),
+                source_id: Some("s".repeat(1000)),
+                licence: Some(Licence {
+                    text: Some(big.clone()),
+                    ..Licence::default()
+                }),
+                obf_id: None,
+            }),
+            ..CellContent::default()
+        };
+        let cell = Cell::new(at(40), CellState::Visible, content);
+        check_bound(&mut d, home, ids.next_id(), cell).unwrap();
+    }
+
+    #[test]
+    fn one_item_over_the_limit_is_refused() {
+        let (mut d, home, mut ids) = draft();
+        let huge = "x".repeat(2 << 20);
+        let cases = [
+            CellContent {
+                actions: vec![Action::Unknown(huge.clone())],
+                ..CellContent::default()
+            },
+            CellContent {
+                origin: Some(Provenance {
+                    kind: ProvenanceKind::Copy,
+                    label: huge.clone(),
+                    source_id: None,
+                    licence: None,
+                    obf_id: None,
+                }),
+                ..CellContent::default()
+            },
+            CellContent {
+                pos: Some(huge.clone()),
+                ..CellContent::default()
+            },
+        ];
+        let version = d.version();
+        for content in cases {
+            let cell = Cell::new(at(0), CellState::Visible, content);
+            let e = check_bound(&mut d, home, ids.next_id(), cell).unwrap_err();
+            assert!(matches!(e, ActionError::TooLarge), "{e:?}");
+        }
+        assert_eq!(d.version(), version);
+    }
 }

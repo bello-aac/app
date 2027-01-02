@@ -179,11 +179,37 @@ fn check_scheme(c: &mut Checker, v: &Vocabulary, scheme: ColourScheme) {
     }
 }
 
-/// Something occupying grid positions, for the overlap check.
+/// Something occupying grid positions, for the overlap check: a zone
+/// placement (no cell) or a cell.
 #[derive(Clone, Copy)]
-enum Occupant<'a> {
-    Zone,
-    Cell(&'a Cell),
+struct Occupant<'a> {
+    id: Id,
+    cell: Option<&'a Cell>,
+}
+
+impl Occupant<'_> {
+    fn unsettled(&self) -> bool {
+        self.cell.is_some_and(unsettled)
+    }
+}
+
+/// Reports an overlap between the value at the current path and each of
+/// `others`, one violation per pair, at the current path followed by the
+/// other occupant's Id. A new overlapping pair is therefore always a new
+/// violation, even when the same item already overlapped something else.
+fn report_overlaps<'a>(
+    c: &mut Checker,
+    who: Occupant<'a>,
+    others: impl IntoIterator<Item = Occupant<'a>>,
+) {
+    for other in others {
+        c.within(Segment::Key(other.id.to_base32()), |c| {
+            c.report(&NO_OVERLAP);
+            if who.unsettled() || other.unsettled() {
+                c.report(&SUGGESTION_EMPTY_POSITION);
+            }
+        });
+    }
 }
 
 impl VocabularyCheck<'_> {
@@ -200,7 +226,14 @@ impl VocabularyCheck<'_> {
                     if let Some(r) = &cell.rect {
                         c.within("rect", |c| {
                             c.check(&CELL_INSIDE, || rect_inside(r, z.size));
-                            grid.place(c, r, Occupant::Cell(cell));
+                            grid.place(
+                                c,
+                                r,
+                                Occupant {
+                                    id: *id,
+                                    cell: Some(cell),
+                                },
+                            );
                         });
                     }
                 });
@@ -252,11 +285,18 @@ impl VocabularyCheck<'_> {
                     c.check(&CELL_INSIDE, || {
                         p.kind == PageKind::Grid && rect_inside(&r, size)
                     });
-                    grid.place(c, &r, Occupant::Zone);
+                    grid.place(
+                        c,
+                        &r,
+                        Occupant {
+                            id: *zid,
+                            cell: None,
+                        },
+                    );
                 });
             }
         });
-        let mut areas: Vec<(&crate::values::Area, &Cell)> = Vec::new();
+        let mut areas: Vec<(&crate::values::Area, Occupant<'_>)> = Vec::new();
         c.within("cells", |c| {
             for (id, cell) in p.cells.iter().filter(|(_, x)| !x.trashed) {
                 c.within(Segment::Key(id.to_base32()), |c| {
@@ -269,7 +309,14 @@ impl VocabularyCheck<'_> {
                             if let Some(r) = &cell.rect {
                                 c.within("rect", |c| {
                                     c.check(&CELL_INSIDE, || rect_inside(r, size));
-                                    grid.place(c, r, Occupant::Cell(cell));
+                                    grid.place(
+                                        c,
+                                        r,
+                                        Occupant {
+                                            id: *id,
+                                            cell: Some(cell),
+                                        },
+                                    );
                                 });
                             }
                         }
@@ -278,18 +325,18 @@ impl VocabularyCheck<'_> {
                                 c.within("rect", |c| c.report(&CELL_INSIDE));
                             }
                             if let Some(a) = &cell.area {
+                                let me = Occupant {
+                                    id: *id,
+                                    cell: Some(cell),
+                                };
                                 c.within("area", |c| {
-                                    for (other, oc) in &areas {
-                                        if areas_overlap(a, other) {
-                                            c.report(&NO_OVERLAP);
-                                            if unsettled(cell) || unsettled(oc) {
-                                                c.report(&SUGGESTION_EMPTY_POSITION);
-                                            }
-                                            break;
-                                        }
-                                    }
+                                    let others = areas
+                                        .iter()
+                                        .filter(|(other, _)| areas_overlap(a, other))
+                                        .map(|(_, o)| *o);
+                                    report_overlaps(c, me, others);
                                 });
-                                areas.push((a, cell));
+                                areas.push((a, me));
                             }
                         }
                     }
@@ -348,11 +395,11 @@ fn areas_overlap(a: &crate::values::Area, b: &crate::values::Area) -> bool {
     u64::from(a.x) < bx2 && u64::from(b.x) < ax2 && u64::from(a.y) < by2 && u64::from(b.y) < ay2
 }
 
-/// Which positions of a grid are taken. Positions outside the grid are
-/// ignored here (rule 4 reports them).
+/// Which positions of a grid are taken, and by what. Positions outside the
+/// grid are ignored here (rule 4 reports them).
 struct Occupancy<'a> {
     cols: usize,
-    slots: Vec<Option<Occupant<'a>>>,
+    slots: Vec<Vec<Occupant<'a>>>,
 }
 
 impl<'a> Occupancy<'a> {
@@ -361,15 +408,15 @@ impl<'a> Occupancy<'a> {
         let cols = size.cols.min(MAX_GRID) as usize;
         Self {
             cols,
-            slots: vec![None; rows * cols],
+            slots: vec![Vec::new(); rows * cols],
         }
     }
 
-    /// Marks `r`, reporting an overlap at the current path if any position
-    /// is already taken.
+    /// Marks `r`, reporting an overlap with every earlier occupant of any
+    /// of its positions.
     fn place(&mut self, c: &mut Checker, r: &Rect, who: Occupant<'a>) {
         let rows = self.slots.len() / self.cols.max(1);
-        let mut clash: Option<Occupant<'a>> = None;
+        let mut clash: Vec<Occupant<'a>> = Vec::new();
         let row_end = (r.row as usize).saturating_add(r.rows as usize).min(rows);
         let col_end = (r.col as usize)
             .saturating_add(r.cols as usize)
@@ -377,19 +424,16 @@ impl<'a> Occupancy<'a> {
         for row in (r.row as usize)..row_end {
             for col in (r.col as usize)..col_end {
                 let slot = &mut self.slots[row * self.cols + col];
-                match slot {
-                    Some(other) => clash = clash.or(Some(*other)),
-                    None => *slot = Some(who),
+                for other in slot.iter() {
+                    if !clash.iter().any(|o| o.id == other.id) {
+                        clash.push(*other);
+                    }
                 }
+                slot.push(who);
             }
         }
-        if let Some(other) = clash {
-            c.report(&NO_OVERLAP);
-            let suggested = |o: Occupant<'_>| matches!(o, Occupant::Cell(x) if unsettled(x));
-            if suggested(who) || suggested(other) {
-                c.report(&SUGGESTION_EMPTY_POSITION);
-            }
-        }
+        clash.sort_by_key(|o| o.id);
+        report_overlaps(c, who, clash);
     }
 }
 

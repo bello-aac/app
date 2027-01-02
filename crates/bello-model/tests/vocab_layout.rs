@@ -16,6 +16,10 @@ use bello_model::vocab::{
 };
 use common::*;
 
+fn keys(i: &LayoutImpact) -> BTreeSet<(bello_model::Id, bello_model::Id)> {
+    i.moved.keys().copied().collect()
+}
+
 fn needs(e: ActionError) -> LayoutImpact {
     match e {
         ActionError::NeedsConfirmation(i) => i,
@@ -29,17 +33,30 @@ fn moving_an_established_cell_needs_confirmation() {
     let more = s.add_word("more", rect(0, 0));
     s.draft.set_established(BTreeSet::from([more.cell]));
     let impact = needs(s.draft.move_cell(more, rect(2, 2), None).unwrap_err());
-    assert_eq!(impact.moved, BTreeSet::from([(more.cell, s.home)]));
+    assert_eq!(
+        impact.moved,
+        BTreeMap::from([((more.cell, s.home), (rect(0, 0), Some(rect(2, 2))))])
+    );
     assert!(impact.rescaled.is_empty());
     // A confirmation for some other change doesn't count.
     let wrong = LayoutImpact {
-        moved: BTreeSet::from([(s.id(), s.home)]),
+        moved: BTreeMap::from([((s.id(), s.home), (rect(0, 0), Some(rect(2, 2))))]),
         ..LayoutImpact::default()
     };
     assert!(matches!(
         s.draft.move_cell(more, rect(2, 2), Some(&wrong)),
         Err(ActionError::NeedsConfirmation(_))
     ));
+    // Nor does one for the same cell going somewhere else.
+    let elsewhere = needs(
+        s.draft
+            .move_cell(more, rect(3, 5), Some(&impact))
+            .unwrap_err(),
+    );
+    assert_eq!(
+        elsewhere.moved[&(more.cell, s.home)],
+        (rect(0, 0), Some(rect(3, 5)))
+    );
     assert_eq!(s.draft.model().cell(more).unwrap().placement(), rect(0, 0));
     s.draft.move_cell(more, rect(2, 2), Some(&impact)).unwrap();
     assert_eq!(s.draft.model().cell(more).unwrap().placement(), rect(2, 2));
@@ -81,8 +98,17 @@ fn grid_resize_confirms_pages_showing_established_cells() {
     s.draft.set_established(BTreeSet::from([more.cell]));
     let back = GridSize { rows: 4, cols: 6 };
     let impact = needs(s.draft.resize_grid(s.home, back, None).unwrap_err());
-    assert_eq!(impact.rescaled, BTreeSet::from([s.home]));
+    assert_eq!(
+        impact.rescaled,
+        BTreeMap::from([(s.home, (Some(bigger), Some(back)))])
+    );
     assert!(impact.moved.is_empty());
+    // The same page at another size asks again.
+    let other = GridSize { rows: 24, cols: 24 };
+    assert!(matches!(
+        s.draft.resize_grid(s.home, other, Some(&impact)),
+        Err(ActionError::NeedsConfirmation(_))
+    ));
     s.draft.resize_grid(s.home, back, Some(&impact)).unwrap();
     // Growing needs it too: every cell on the page is rescaled.
     let impact = needs(s.draft.resize_grid(s.home, bigger, None).unwrap_err());
@@ -135,7 +161,7 @@ fn zone_layout_actions_list_every_affected_page() {
     // Editing a shared zone's cell rectangle moves it on every page.
     let impact = needs(s.draft.move_cell(refs[0], rect(2, 0), None).unwrap_err());
     assert_eq!(
-        impact.moved,
+        keys(&impact),
         BTreeSet::from([(refs[0].cell, s.home), (refs[0].cell, food)])
     );
     s.draft
@@ -148,7 +174,7 @@ fn zone_layout_actions_list_every_affected_page() {
             .unwrap_err(),
     );
     assert_eq!(
-        impact.moved,
+        keys(&impact),
         BTreeSet::from([(refs[0].cell, food), (refs[1].cell, food)])
     );
     s.draft
@@ -157,9 +183,10 @@ fn zone_layout_actions_list_every_affected_page() {
     // Removing it from a page takes both cells off that page.
     let impact = needs(s.draft.remove_zone(s.home, z, None).unwrap_err());
     assert_eq!(
-        impact.moved,
+        keys(&impact),
         BTreeSet::from([(refs[0].cell, s.home), (refs[1].cell, s.home)])
     );
+    assert!(impact.moved.values().all(|(_, after)| after.is_none()));
     s.draft.remove_zone(s.home, z, Some(&impact)).unwrap();
     // Placing a zone on a new page adds positions and moves nothing.
     let drinks = s.id();
@@ -172,4 +199,45 @@ fn zone_layout_actions_list_every_affected_page() {
         .resize_zone(z, GridSize { rows: 3, cols: 1 }, None)
         .unwrap();
     s.assert_consistent();
+}
+
+#[test]
+fn a_merge_between_prompt_and_confirmation_asks_again() {
+    use bello_model::peer::PeerId;
+    use bello_model::vocab::VocabularyDraft;
+    use loro::VersionVector;
+    let mut s = Setup::new(25);
+    let (z, zone, refs) = zone_with(&s, &[("what", 0)]);
+    s.draft.add_zone(z, zone).unwrap();
+    s.draft
+        .place_zone(s.home, z, ZonePlacement { row: 0, col: 5 }, None)
+        .unwrap();
+    let established: BTreeSet<_> = refs.iter().map(|r| r.cell).collect();
+    s.draft.set_established(established.clone());
+    let mut b = VocabularyDraft::new(PeerId::new(26).unwrap());
+    b.import(&s.draft.export_updates(&VersionVector::new()))
+        .unwrap();
+    // The UI asks to move the zone cell down one row...
+    let impact = needs(s.draft.move_cell(refs[0], rect(1, 0), None).unwrap_err());
+    // ...while another device, confirming its own prompt, moves the zone.
+    b.set_established(established);
+    let theirs = needs(
+        b.place_zone(s.home, z, ZonePlacement { row: 0, col: 4 }, None)
+            .unwrap_err(),
+    );
+    b.place_zone(s.home, z, ZonePlacement { row: 0, col: 4 }, Some(&theirs))
+        .unwrap();
+    s.draft
+        .import(&b.export_updates(&s.draft.version()))
+        .unwrap();
+    // The first confirmation no longer names the result: ask again.
+    let again = needs(
+        s.draft
+            .move_cell(refs[0], rect(1, 0), Some(&impact))
+            .unwrap_err(),
+    );
+    assert_ne!(again, impact);
+    s.draft
+        .move_cell(refs[0], rect(1, 0), Some(&again))
+        .unwrap();
 }

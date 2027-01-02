@@ -380,7 +380,7 @@ proptest! {
             let _ = apply(&mut a, zone, op);
         }
         let mut b = Setup {
-            draft: VocabularyDraft::new(PeerId(82)),
+            draft: VocabularyDraft::new(PeerId::new(82).unwrap()),
             ids: std::cell::RefCell::new(bello_model::vocab::fixture::IdSource::new(82)),
             home: a.home,
         };

@@ -18,7 +18,7 @@ use loro::VersionVector;
 
 /// A second device's draft, loaded from the first's updates.
 fn second(s: &Setup, peer: u64) -> VocabularyDraft {
-    let mut d = VocabularyDraft::new(PeerId(peer));
+    let mut d = VocabularyDraft::new(PeerId::new(peer).unwrap());
     d.import(&s.draft.export_updates(&VersionVector::new()))
         .unwrap();
     d
@@ -131,7 +131,8 @@ fn two_words_in_one_position_are_kept_and_reported() {
             word("third", rect(1, 1)),
         )
         .unwrap_err();
-    assert_eq!(refused(e), vec!["no-overlap"]);
+    // One violation per new pair: the third word against each of the two.
+    assert_eq!(refused(e), vec!["no-overlap", "no-overlap"]);
     b.move_cell(theirs, rect(2, 2), None).unwrap();
     assert!(b.current_violations().is_empty());
 }
@@ -204,7 +205,7 @@ fn merge_order_doesnt_matter() {
     ];
     let mut hashes = BTreeSet::new();
     for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
-        let mut d = VocabularyDraft::new(PeerId(99));
+        let mut d = VocabularyDraft::new(PeerId::new(99).unwrap());
         for i in order {
             d.import(&updates[i]).unwrap();
         }
@@ -235,4 +236,34 @@ fn a_merge_never_moves_an_established_cell() {
     sync(&mut s.draft, &mut b);
     assert_eq!(on_screen_positions(b.model(), &established), before);
     assert_same(&s.draft, &b);
+}
+
+#[test]
+fn a_conflicted_cell_cant_move_onto_another_cell() {
+    // After a merge leaves L overlapping F, moving L onto G adds a new
+    // overlapping pair, which is refused even though L already overlapped
+    // something. G's Id sorts below L's, the case a single report per cell
+    // would miss.
+    let mut s = Setup::new(46);
+    let mut b = second(&s, 47);
+    s.add_word("swing", rect(1, 1));
+    let l = CellRef {
+        home: CellHome::Page(s.home),
+        cell: bello_model::Id([0xff; 16]),
+    };
+    b.add_cell(l, word("slide", rect(1, 1))).unwrap();
+    sync(&mut s.draft, &mut b);
+    let g = CellRef {
+        home: CellHome::Page(s.home),
+        cell: bello_model::Id([0; 16]),
+    };
+    b.add_cell(g, word("ball", rect(2, 2))).unwrap();
+    assert_eq!(b.current_violations().len(), 1);
+    let e = b.move_cell(l, rect(2, 2), None).unwrap_err();
+    assert_eq!(refused(e), vec!["no-overlap"]);
+    // Also when G is established: refused, not merely a confirmation.
+    b.set_established(BTreeSet::from([g.cell]));
+    let e = b.move_cell(l, rect(2, 2), None).unwrap_err();
+    assert_eq!(refused(e), vec!["no-overlap"]);
+    assert_eq!(b.model().cell(l).unwrap().placement(), rect(1, 1));
 }

@@ -47,9 +47,39 @@ pub const CRDT_PEER_LABEL: &str = "bello/crdt-peer/v1";
 /// derived value lands there with probability 2^-56.
 pub const RESERVED_PEERS: u64 = 256;
 
-/// A Loro peer id derived for one device, document and session.
+/// A Loro peer id that isn't reserved: the only kind the core writes under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PeerId(pub u64);
+pub struct PeerId(pub(crate) u64);
+
+/// A peer id that Loro, or Bello's margin around Loro's sentinels, reserves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservedPeer(pub u64);
+
+impl core::fmt::Display for ReservedPeer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "peer id {} is reserved", self.0)
+    }
+}
+
+impl std::error::Error for ReservedPeer {}
+
+impl PeerId {
+    /// `peer`, if it isn't reserved. Derived peers come from
+    /// [`first_usable_session`] or [`SpaceStore::begin_session`]; this
+    /// constructor is for peers read from elsewhere and for tests.
+    pub fn new(peer: u64) -> Result<Self, ReservedPeer> {
+        if is_reserved(peer) {
+            Err(ReservedPeer(peer))
+        } else {
+            Ok(Self(peer))
+        }
+    }
+
+    /// The peer id as Loro uses it.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// True if Loro, or Bello's margin around Loro's sentinels, reserves `peer`.
 pub fn is_reserved(peer: u64) -> bool {
@@ -114,6 +144,9 @@ pub enum StoreError {
     CorruptSession(DocumentId),
     /// The session counter can't advance.
     SessionsExhausted(DocumentId),
+    /// [`SpaceStore::end_session`] was called for a session that isn't the
+    /// document's open session.
+    NotOpen(DocumentId),
     /// A filesystem error.
     Io(io::Error),
 }
@@ -124,6 +157,7 @@ impl core::fmt::Display for StoreError {
             StoreError::Locked => f.write_str("another writer holds the space store lock"),
             StoreError::CorruptSession(doc) => write!(f, "session record for {doc} is corrupt"),
             StoreError::SessionsExhausted(doc) => write!(f, "sessions for {doc} are exhausted"),
+            StoreError::NotOpen(doc) => write!(f, "no such open session for {doc}"),
             StoreError::Io(e) => write!(f, "space store I/O error: {e}"),
         }
     }
@@ -213,9 +247,15 @@ impl SpaceStore {
 
     /// Records a clean shutdown of the document's session. Call only after
     /// every commit of the session is persisted; the next
-    /// [`begin_session`](Self::begin_session) then reuses it.
+    /// [`begin_session`](Self::begin_session) then reuses it. Fails with
+    /// [`StoreError::NotOpen`] unless the record holds this session, open.
     pub fn end_session(&self, document: &DocumentId, session: &Session) -> Result<(), StoreError> {
-        self.write_record(document, session.session, CLEAN)
+        match self.read_record(document)? {
+            Some((s, OPEN)) if s == session.session => {
+                self.write_record(document, session.session, CLEAN)
+            }
+            _ => Err(StoreError::NotOpen(*document)),
+        }
     }
 
     fn record_path(&self, document: &DocumentId) -> PathBuf {
@@ -322,6 +362,8 @@ mod tests {
         assert!(is_reserved(u64::MAX - 255));
         assert!(!is_reserved(u64::MAX - 256));
         assert!(!is_reserved(0));
+        assert_eq!(PeerId::new(u64::MAX - 2), Err(ReservedPeer(u64::MAX - 2)));
+        assert_eq!(PeerId::new(7).map(PeerId::get), Ok(7));
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -347,6 +389,21 @@ mod tests {
             // Clean shutdown: the session is reused.
             let again = store.begin_session(&space, &doc, &device).unwrap();
             assert_eq!(again, s0);
+            // Ending a session twice, or a session that isn't open, fails.
+            store.end_session(&doc, &again).unwrap();
+            assert!(matches!(
+                store.end_session(&doc, &again),
+                Err(StoreError::NotOpen(_))
+            ));
+            let again = store.begin_session(&space, &doc, &device).unwrap();
+            let stale = Session {
+                session: 5,
+                peer: again.peer,
+            };
+            assert!(matches!(
+                store.end_session(&doc, &stale),
+                Err(StoreError::NotOpen(_))
+            ));
             // No end_session: an unclean shutdown.
         }
         let store = SpaceStore::open(&dir).unwrap();

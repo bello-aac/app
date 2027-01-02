@@ -22,7 +22,7 @@ use loro::{ID, ToJson};
 
 /// The commit message of the draft's latest change.
 fn last_record(d: &VocabularyDraft) -> String {
-    let peer = d.peer().0;
+    let peer = d.peer().get();
     let end = *d.version().get(&peer).unwrap();
     d.doc()
         .get_change(ID::new(peer, end - 1))
@@ -61,7 +61,7 @@ fn create_writes_meta_board_and_home() {
 
 #[test]
 fn actions_need_a_created_draft() {
-    let mut d = VocabularyDraft::new(PeerId(5));
+    let mut d = VocabularyDraft::new(PeerId::new(5).unwrap());
     let id = bello_model::Id([1; 16]);
     assert!(matches!(
         d.add_page(id, grid_page("P", 2, 2)),
@@ -742,4 +742,53 @@ fn refused_actions_change_nothing() {
     assert_eq!(s.draft.state_hash().unwrap(), hash);
     assert_eq!(s.draft.version(), vv);
     s.assert_consistent();
+}
+
+#[test]
+fn new_items_cant_arrive_trashed_or_as_unsettled_suggestions() {
+    let mut s = Setup::new(18);
+    let mut trashed = word("gone", rect(0, 0));
+    trashed.trashed = true;
+    let at = CellRef {
+        home: CellHome::Page(s.home),
+        cell: s.id(),
+    };
+    assert!(matches!(
+        s.draft.add_cell(at, trashed.clone()),
+        Err(ActionError::InvalidArgument(_))
+    ));
+    let mut page = grid_page("Food", 2, 2);
+    page.cells.insert(s.id(), trashed);
+    assert!(matches!(
+        s.draft.add_page(s.id(), page),
+        Err(ActionError::InvalidArgument(_))
+    ));
+    let mut page = grid_page("Food", 2, 2);
+    page.trashed = true;
+    assert!(matches!(
+        s.draft
+            .add_many("vocab.import", vec![], vec![(s.id(), page)]),
+        Err(ActionError::InvalidArgument(_))
+    ));
+    let mut suggested = word("swing", rect(0, 0));
+    suggested.suggestion = Some(Suggestion {
+        source: SuggestionSource::Ai,
+        model: None,
+        settled: false,
+    });
+    let mut page = grid_page("Play", 2, 2);
+    page.cells.insert(s.id(), suggested.clone());
+    assert!(matches!(
+        s.draft
+            .add_many("vocab.import", vec![], vec![(s.id(), page)]),
+        Err(ActionError::InvalidArgument(_))
+    ));
+    // A settled suggestion, for example copied from another board, may come
+    // in with a page.
+    suggested.suggestion.as_mut().unwrap().settled = true;
+    let mut page = grid_page("Play", 2, 2);
+    page.cells.insert(s.id(), suggested);
+    s.draft
+        .add_many("vocab.import", vec![], vec![(s.id(), page)])
+        .unwrap();
 }

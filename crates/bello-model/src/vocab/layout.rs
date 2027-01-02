@@ -24,18 +24,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ids::Id;
 use crate::values::Rect;
 
-use super::model::{Placement, Vocabulary};
+use super::model::{GridSize, Placement, Vocabulary};
 
 /// What a change does to established cells' on-screen positions. The UI
 /// shows it, offering hide or an empty cell first, and passes it back
-/// unchanged to confirm.
+/// unchanged to confirm. It names the exact result, before and after, so a
+/// confirmation never covers a different destination, a different size or
+/// a state that changed in between (for example through a merge).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutImpact {
-    /// `(cell, page)`: established cells whose position on the page changes
-    /// or that stop appearing on it.
-    pub moved: BTreeSet<(Id, Id)>,
-    /// Pages whose grid size changes while they show an established cell.
-    pub rescaled: BTreeSet<Id>,
+    /// `(cell, page)` to `(before, after)`: established cells whose position
+    /// on the page changes, or that stop appearing on it (`after` is
+    /// `None`).
+    pub moved: BTreeMap<(Id, Id), (Placement, Option<Placement>)>,
+    /// Page to `(before, after)` grid size: pages whose grid changes while
+    /// they show an established cell.
+    pub rescaled: BTreeMap<Id, (Option<GridSize>, Option<GridSize>)>,
 }
 
 impl LayoutImpact {
@@ -110,12 +114,12 @@ pub fn impact(before: &Vocabulary, after: &Vocabulary, established: &BTreeSet<Id
     for (key, at) in &old {
         match new.get(key) {
             Some(now) if now == at => {}
-            Some(_) => {
-                out.moved.insert(*key);
+            Some(now) => {
+                out.moved.insert(*key, (*at, Some(*now)));
             }
             None => {
                 if !trashed_away(after, key.0, key.1) {
-                    out.moved.insert(*key);
+                    out.moved.insert(*key, (*at, None));
                 }
             }
         }
@@ -126,7 +130,7 @@ pub fn impact(before: &Vocabulary, after: &Vocabulary, established: &BTreeSet<Id
             continue;
         };
         if !b.trashed && a.grid != b.grid {
-            out.rescaled.insert(pid);
+            out.rescaled.insert(pid, (a.grid, b.grid));
         }
     }
     out

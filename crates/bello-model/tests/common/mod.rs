@@ -72,7 +72,7 @@ impl Setup {
     pub fn new(peer: u64) -> Self {
         let mut ids = IdSource::new(peer);
         let home = ids.next_id();
-        let mut draft = VocabularyDraft::new(PeerId(peer));
+        let mut draft = VocabularyDraft::new(PeerId::new(peer).unwrap());
         draft
             .create(home, vec![], vec![(home, grid_page("Home", 4, 6))])
             .unwrap();

@@ -54,7 +54,7 @@ fn kib(n: usize) -> String {
 }
 
 fn built(f: &Fixture, peer: u64) -> VocabularyDraft {
-    let mut d = VocabularyDraft::new(PeerId(peer));
+    let mut d = VocabularyDraft::new(PeerId::new(peer).unwrap());
     d.create(f.home, f.zones.clone(), f.pages.clone()).unwrap();
     d
 }
@@ -66,7 +66,7 @@ fn last_action_bytes(d: &VocabularyDraft, before: &VersionVector) -> usize {
 
 /// Commits of the draft's own peer, by commit message, as `(span, bytes)`.
 fn commits(d: &VocabularyDraft) -> Vec<usize> {
-    let peer = d.peer().0;
+    let peer = d.peer().get();
     let end = *d.version().get(&peer).unwrap_or(&0);
     let mut spans: Vec<(IdSpan, String)> = Vec::new();
     let mut counter = 0;
@@ -104,10 +104,10 @@ fn main() {
     let updates = d.export_updates(&VersionVector::new());
 
     let snapshot_load = time(5, || {
-        VocabularyDraft::from_snapshot(PeerId(2), &snapshot).unwrap()
+        VocabularyDraft::from_snapshot(PeerId::new(2).unwrap(), &snapshot).unwrap()
     });
     let rebuild = time(5, || {
-        let mut r = VocabularyDraft::new(PeerId(3));
+        let mut r = VocabularyDraft::new(PeerId::new(3).unwrap());
         r.import(&updates).unwrap();
         r
     });
@@ -301,7 +301,7 @@ fn main() {
 
     // Concurrent edits from two peers.
     let mut a = built(&fixture, 10);
-    let mut b = VocabularyDraft::new(PeerId(11));
+    let mut b = VocabularyDraft::new(PeerId::new(11).unwrap());
     b.import(&a.export_updates(&VersionVector::new())).unwrap();
     let base = a.version();
     for (i, at) in cells.iter().enumerate().take(40) {
@@ -353,7 +353,7 @@ fn main() {
                     &DeviceKeyId([dev as u8 + 10; 16]),
                     sess as u64,
                 );
-                let mut w = VocabularyDraft::new(PeerId(peer));
+                let mut w = VocabularyDraft::new(PeerId::new(peer).unwrap());
                 w.import(&main.export_updates(&VersionVector::new()))
                     .unwrap();
                 for _ in 0..20 {

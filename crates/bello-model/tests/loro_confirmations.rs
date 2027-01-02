@@ -39,26 +39,46 @@ fn only_a_negative_interval_stops_local_change_merging() {
     assert_eq!(doc.len_changes(), 3);
 }
 
+/// Three commits with the same message, at the given timestamps.
+fn timed_commits(peer: u64, times: [i64; 3]) -> LoroDoc {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(peer).unwrap();
+    doc.set_change_merge_interval(NO_CHANGE_MERGING);
+    for (i, t) in times.into_iter().enumerate() {
+        doc.set_next_commit_message("same");
+        doc.set_next_commit_timestamp(t);
+        doc.get_map("m").insert(&format!("k{i}"), 1).unwrap();
+        doc.commit();
+    }
+    assert_eq!(doc.len_changes(), 3);
+    doc
+}
+
 #[test]
 fn imported_changes_merge_when_message_and_second_match() {
     // On import Loro merges a peer's consecutive changes with the same
     // message and the same timestamp second, whatever the receiver's
     // interval. Nothing is lost: every operation and ID span is kept.
-    let doc = new_doc(PeerId(7));
-    three_commits(&doc, "same");
-    assert_eq!(doc.len_changes(), 3);
-    let receiver = new_doc(PeerId(8));
+    let doc = timed_commits(7, [1_000, 1_000, 1_000]);
+    let receiver = new_doc(PeerId::new(8).unwrap());
     receiver
         .import(&doc.export(ExportMode::all_updates()).unwrap())
         .unwrap();
-    assert!(receiver.len_changes() <= 3);
+    assert_eq!(receiver.len_changes(), 1);
     assert_eq!(receiver.oplog_vv(), doc.oplog_vv());
-    // A span inside a merged change still exports exactly.
+    // A span inside the merged change still exports exactly.
     let one = receiver
         .export(ExportMode::updates_in_range(vec![IdSpan::new(7, 1, 2)]))
         .unwrap();
     let meta = LoroDoc::decode_import_blob_meta(&one, true).unwrap();
     assert_eq!(meta.change_num, 1);
+    // One second apart, they stay apart.
+    let apart = timed_commits(9, [1_000, 1_001, 1_002]);
+    let receiver = new_doc(PeerId::new(10).unwrap());
+    receiver
+        .import(&apart.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    assert_eq!(receiver.len_changes(), 3);
     // A snapshot keeps the changes as stored.
     let snapshot = LoroDoc::new();
     configure(&snapshot);
@@ -67,18 +87,63 @@ fn imported_changes_merge_when_message_and_second_match() {
         .unwrap();
     assert_eq!(snapshot.len_changes(), 3);
     // Distinct messages keep changes apart on import too.
-    let distinct = new_doc(PeerId(9));
+    let distinct = new_doc(PeerId::new(11).unwrap());
     for i in 0..3 {
         distinct.set_next_commit_message(&format!("m{i}"));
+        distinct.set_next_commit_timestamp(1_000);
         distinct.get_map("m").insert("k", i).unwrap();
         distinct.commit();
     }
-    let receiver = new_doc(PeerId(10));
+    let receiver = new_doc(PeerId::new(12).unwrap());
     receiver
         .import(&distinct.export(ExportMode::all_updates()).unwrap())
         .unwrap();
     assert_eq!(receiver.len_changes(), 3);
-    assert_eq!(receiver.get_change(ID::new(9, 1)).unwrap().message(), "m1");
+    assert_eq!(receiver.get_change(ID::new(11, 1)).unwrap().message(), "m1");
+}
+
+#[test]
+fn roots_sharing_a_name_depend_on_import_order() {
+    // A map root and a list root both named "pages": which one get_value
+    // shows depends on import order, so the deep value is only defined when
+    // every root name has one kind. check_roots refuses such a document.
+    use bello_model::DocumentType;
+    use bello_model::crdt::{check_roots, document_roots};
+    let a = new_doc(PeerId::new(1).unwrap());
+    a.get_map("pages").insert("x", 1).unwrap();
+    a.commit();
+    let b = new_doc(PeerId::new(2).unwrap());
+    b.get_list("pages").push(1).unwrap();
+    b.commit();
+    let (ua, ub) = (
+        a.export(ExportMode::all_updates()).unwrap(),
+        b.export(ExportMode::all_updates()).unwrap(),
+    );
+    let walk = |first: &[u8], second: &[u8]| {
+        let d = new_doc(PeerId::new(3).unwrap());
+        d.import(first).unwrap();
+        d.import(second).unwrap();
+        assert_eq!(
+            check_roots(&d, DocumentType::Vocabulary),
+            Err(bello_model::StateError::RootKind)
+        );
+        document_roots(&d, DocumentType::Vocabulary).and_then(|r| r.state_hash())
+    };
+    assert_ne!(walk(&ua, &ub).is_ok(), walk(&ub, &ua).is_ok());
+    // Loro's mergeable child containers live under synthetic roots that
+    // get_value hides; check_roots still sees them.
+    let m = new_doc(PeerId::new(4).unwrap());
+    m.get_map("pages")
+        .ensure_mergeable_map("x")
+        .unwrap()
+        .insert("k", 1)
+        .unwrap();
+    m.commit();
+    assert_eq!(m.get_value().as_map().unwrap().len(), 1);
+    assert_eq!(
+        check_roots(&m, DocumentType::Vocabulary),
+        Err(bello_model::StateError::UnknownRoot)
+    );
 }
 
 #[test]
@@ -86,7 +151,7 @@ fn a_large_commit_is_stored_as_several_changes() {
     // Loro stores a commit whose operations exceed its 4 KiB block size as
     // several consecutive changes with the same message. Commits, not
     // changes, are the unit the core splits and seals, tracked by ID span.
-    let doc = new_doc(PeerId(11));
+    let doc = new_doc(PeerId::new(11).unwrap());
     doc.set_next_commit_message("big");
     let m = doc.get_map("m");
     for i in 0..2_000 {
