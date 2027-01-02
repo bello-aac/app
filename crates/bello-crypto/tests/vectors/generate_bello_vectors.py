@@ -185,6 +185,10 @@ def signature_messages():
             "device_record_hash": h2.hex(),
             "message": info("bello/invite/v1", h1, h2).hex(),
         },
+        "up_to_date": {
+            "body_hash": h1.hex(),
+            "message": info("bello/up-to-date/v1", h1).hex(),
+        },
     }
 
 
@@ -240,6 +244,10 @@ def hash_labels():
             labelled_hash("bello/pairing/transcript/v1", id_16, sha(xwing_public_key), encapsulation, sha(data)),
         ),
         ("bello/pairing/space/v1", labelled_hash("bello/pairing/space/v1", hash_1, SPACE_ID)),
+        (
+            "bello/pairing/code/v1",
+            labelled_hash("bello/pairing/code/v1", id_16, u64(session), sha(data), sha(hash_1)),
+        ),
         ("bello/kit/v1", labelled_hash("bello/kit/v1", data)[:4]),
         ("bello/envelope-hash/v1", labelled_hash("bello/envelope-hash/v1", data)),
         ("bello/kit-words/v1", labelled_hash("bello/kit-words/v1", RECOVERY_SEED)[:1]),

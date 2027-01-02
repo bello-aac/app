@@ -33,7 +33,7 @@
 
 use hpke_rs::hpke_types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
 use hpke_rs::libcrux::HpkeLibcrux;
-use hpke_rs::{Hpke, HpkePrivateKey, HpkePublicKey, Mode};
+use hpke_rs::{Hpke, HpkePrivateKey, Mode};
 use hpke_rs_crypto::HpkeCrypto;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -339,6 +339,23 @@ impl PartialEq for ChannelKey {
 
 impl Eq for ChannelKey {}
 
+impl ChannelKey {
+    pub(crate) fn bytes(&self) -> &[u8; CHANNEL_KEY_LEN] {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes_for_tests(bytes: [u8; CHANNEL_KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// The key's bytes, only for writing known-answer vectors.
+    #[cfg(feature = "known-answer-tests")]
+    pub fn bytes_for_known_answer_tests(&self) -> [u8; CHANNEL_KEY_LEN] {
+        self.0
+    }
+}
+
 /// The two channel keys both pairing devices export after the first message.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PairingChannelKeys {
@@ -370,24 +387,6 @@ fn channel_keys(context: &hpke_rs::Context<Crypto>) -> Result<PairingChannelKeys
 
 /// A PSK and its PSK id, for PSK mode.
 type PskInput<'a> = Option<(&'a [u8], &'a [u8])>;
-
-fn setup_sender_raw(
-    kem: KemAlgorithm,
-    public_key: &[u8],
-    info: &[u8],
-    mode: Mode,
-    psk: PskInput<'_>,
-) -> Result<(Vec<u8>, hpke_rs::Context<Crypto>), Error> {
-    let mut hpke = Hpke::<Crypto>::try_new(mode, kem, KDF, AEAD).map_err(|_| Error::Rng)?;
-    hpke.setup_sender(
-        &HpkePublicKey::new(public_key.to_vec()),
-        info,
-        psk.map(|p| p.0),
-        psk.map(|p| p.1),
-        None,
-    )
-    .map_err(|_| Error::Hpke)
-}
 
 fn setup_receiver_raw(
     kem: KemAlgorithm,
@@ -497,15 +496,35 @@ fn seal_base_derand(
     plaintext: &[u8],
     seed: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let (enc, sealed, _) = seal_derand(public_key, info, None, aad, plaintext, seed)?;
+    Ok((enc, sealed))
+}
+
+/// `(enc, ciphertext, context)` from [`seal_derand`].
+type SealedWithContext = (Vec<u8>, Vec<u8>, hpke_rs::Context<Crypto>);
+
+/// Single-shot seal with derandomized X-Wing encapsulation, in base mode
+/// (`psk` is `None`) or PSK mode. Returns `(enc, ciphertext, context)`; the
+/// context is kept for the exporter.
+fn seal_derand(
+    public_key: &[u8],
+    info: &[u8],
+    psk: PskInput<'_>,
+    aad: &[u8],
+    plaintext: &[u8],
+    seed: &[u8],
+) -> Result<SealedWithContext, Error> {
     let (shared_secret, enc) =
         Crypto::kem_encaps_derand(XWING, public_key, seed).map_err(|_| Error::Hpke)?;
     let shared_secret = Zeroizing::new(shared_secret);
-    let hpke = Hpke::<Crypto>::try_new(Mode::Base, XWING, KDF, AEAD).map_err(|_| Error::Rng)?;
+    let mode = if psk.is_some() { Mode::Psk } else { Mode::Base };
+    let hpke = Hpke::<Crypto>::try_new(mode, XWING, KDF, AEAD).map_err(|_| Error::Rng)?;
+    let (psk, psk_id) = psk.unwrap_or((&[], &[]));
     let mut context = hpke
-        .key_schedule(&shared_secret, info, &[], &[])
+        .key_schedule(&shared_secret, info, psk, psk_id)
         .map_err(|_| Error::Hpke)?;
     let sealed = context.seal(aad, plaintext).map_err(|_| Error::Hpke)?;
-    Ok((enc, sealed))
+    Ok((enc, sealed, context))
 }
 
 /// Unwraps an epoch key. The caller must still check it against the
@@ -532,20 +551,50 @@ pub fn unwrap_epoch_key(
 /// The scanning device's side of pairing: seals the first message to the
 /// displaying device's ephemeral KEM key in PSK mode, with empty associated
 /// data, and returns the encapsulation, the ciphertext and the channel keys.
+///
+/// The encapsulation is X-Wing's `EncapsulateDerand` with 64 fresh random
+/// bytes, which is exactly draft -11's `Encapsulate`. Going through the
+/// derandomized function means the known-answer vectors
+/// (`pairing_seal_with_seed_for_known_answer_tests`) run the same code.
 pub fn pairing_seal(
     public_key: &KemPublicKey,
     info: &PairingInfo,
     psk: &HpkePsk,
     first_message: &[u8],
 ) -> Result<(Encapsulation, Vec<u8>, PairingChannelKeys), Error> {
-    let (enc, mut context) = setup_sender_raw(
-        XWING,
+    let mut seed = Zeroizing::new([0u8; ENCAPSULATION_SEED_LEN]);
+    crate::rng::fill(seed.as_mut())?;
+    pairing_seal_with_seed(public_key, info, psk, first_message, &seed)
+}
+
+/// [`pairing_seal`] with a fixed encapsulation seed, only for known-answer
+/// vectors.
+#[cfg(feature = "known-answer-tests")]
+pub fn pairing_seal_with_seed_for_known_answer_tests(
+    public_key: &KemPublicKey,
+    info: &PairingInfo,
+    psk: &HpkePsk,
+    first_message: &[u8],
+    seed: &[u8; ENCAPSULATION_SEED_LEN],
+) -> Result<(Encapsulation, Vec<u8>, PairingChannelKeys), Error> {
+    pairing_seal_with_seed(public_key, info, psk, first_message, seed)
+}
+
+fn pairing_seal_with_seed(
+    public_key: &KemPublicKey,
+    info: &PairingInfo,
+    psk: &HpkePsk,
+    first_message: &[u8],
+    seed: &[u8; ENCAPSULATION_SEED_LEN],
+) -> Result<(Encapsulation, Vec<u8>, PairingChannelKeys), Error> {
+    let (enc, ciphertext, context) = seal_derand(
         public_key.as_bytes(),
         info.as_bytes(),
-        Mode::Psk,
         Some((psk.secret_bytes().as_slice(), PAIRING_PSK_ID)),
+        &[],
+        first_message,
+        seed,
     )?;
-    let ciphertext = context.seal(&[], first_message).map_err(|_| Error::Hpke)?;
     Ok((to_encapsulation(&enc)?, ciphertext, channel_keys(&context)?))
 }
 

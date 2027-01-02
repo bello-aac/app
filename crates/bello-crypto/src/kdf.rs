@@ -148,17 +148,28 @@ secret_type!(
     storable
 );
 
-/// The session key a PAKE run produced. Its length depends on the PAKE, which
-/// is chosen in a later chunk.
+/// The session key a PAKE run produced: in suite 1, CPace's 64-byte ISK
+/// ([`crate::pake`]). It is used only as the IKM of [`pairing_psk`].
 pub struct PakeSessionKey(Zeroizing<Vec<u8>>);
 
+/// The shortest PAKE session key accepted (wire format section 8.7). CPace
+/// with SHA-512 gives 64 bytes; the floor keeps a future PAKE from feeding
+/// the PSK derivation less than 256 bits.
+pub const PAKE_SESSION_KEY_MIN_LEN: usize = 32;
+
 impl PakeSessionKey {
-    /// Wraps the PAKE's output. At least 32 bytes are required.
+    /// Wraps the PAKE's output. At least [`PAKE_SESSION_KEY_MIN_LEN`] bytes
+    /// are required.
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < 32 {
+        if bytes.len() < PAKE_SESSION_KEY_MIN_LEN {
             return Err(Error::InvalidInput);
         }
         Ok(Self(Zeroizing::new(bytes.to_vec())))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn secret_bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 

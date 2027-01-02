@@ -19,6 +19,7 @@
 //! | `bello/invite/transcript/v1` | H(M1), H(M2), nonce (32) | [`invitation_transcript`] |
 //! | `bello/pairing/transcript/v1` | rendezvous id, H(public key), enc (1120), H(P1 ciphertext) | [`pairing_transcript`] |
 //! | `bello/pairing/space/v1` | pairing transcript hash, space id | [`pairing_space_transcript`] |
+//! | `bello/pairing/code/v1` | mailbox id, u64(nameplate), H(slot 0), H(slot 1) | [`pake_transcript`] |
 //! | `bello/kit/v1` | kit_bytes | [`kit_checksum`] (4 bytes) |
 //! | `bello/envelope-hash/v1` | envelope_bytes | [`envelope_hash`] |
 //! | `bello/kit-words/v1` | seed | [`kit_words_checksum`] (1 byte) |
@@ -51,6 +52,7 @@ pub(crate) enum HashLabel {
     InviteTranscript,
     PairingTranscript,
     PairingSpace,
+    PairingCode,
     Kit,
     EnvelopeHash,
     KitWords,
@@ -64,7 +66,7 @@ pub(crate) enum HashLabel {
 
 impl HashLabel {
     #[cfg(test)]
-    pub(crate) const ALL: [HashLabel; 16] = [
+    pub(crate) const ALL: [HashLabel; 17] = [
         HashLabel::KeyId,
         HashLabel::LogEntry,
         HashLabel::Wraps,
@@ -72,6 +74,7 @@ impl HashLabel {
         HashLabel::InviteTranscript,
         HashLabel::PairingTranscript,
         HashLabel::PairingSpace,
+        HashLabel::PairingCode,
         HashLabel::Kit,
         HashLabel::EnvelopeHash,
         HashLabel::KitWords,
@@ -92,6 +95,7 @@ impl HashLabel {
             HashLabel::InviteTranscript => "bello/invite/transcript/v1",
             HashLabel::PairingTranscript => "bello/pairing/transcript/v1",
             HashLabel::PairingSpace => "bello/pairing/space/v1",
+            HashLabel::PairingCode => "bello/pairing/code/v1",
             HashLabel::Kit => "bello/kit/v1",
             HashLabel::EnvelopeHash => "bello/envelope-hash/v1",
             HashLabel::KitWords => "bello/kit-words/v1",
@@ -206,6 +210,27 @@ pub fn pairing_transcript(
 /// stored in that space's log.
 pub fn pairing_space_transcript(pairing_transcript: &[u8; 32], space_id: &SpaceId) -> [u8; 32] {
     labelled(HashLabel::PairingSpace, &[pairing_transcript, &space_id.0])
+}
+
+/// `bello/pairing/code/v1`: the PAKE transcript hash of a pairing by code
+/// (wire format section 8.7). It covers the mailbox id, the nameplate
+/// number and both PAKE slots as posted, so the ephemeral X-Wing key in
+/// slot 0 too; the slot contents are hashed with plain SHA-256.
+pub fn pake_transcript(
+    mailbox_id: &[u8; 16],
+    nameplate: u64,
+    slot_0: &[u8],
+    slot_1: &[u8],
+) -> [u8; 32] {
+    labelled(
+        HashLabel::PairingCode,
+        &[
+            mailbox_id,
+            &nameplate.to_be_bytes(),
+            &sha256(slot_0),
+            &sha256(slot_1),
+        ],
+    )
 }
 
 /// `bello/kit/v1`: the 4-byte checksum of a recovery kit's `kit_bytes`.
@@ -334,6 +359,10 @@ mod tests {
                 "bello/pairing/space/v1",
                 pairing_space_transcript(&h1, &space).to_vec(),
             ),
+            (
+                "bello/pairing/code/v1",
+                pake_transcript(&id16, session, &bytes, &h1).to_vec(),
+            ),
             ("bello/kit/v1", kit_checksum(&bytes).to_vec()),
             ("bello/envelope-hash/v1", envelope_hash(&bytes).0.to_vec()),
             ("bello/kit-words/v1", vec![kit_words_checksum(&seed)]),
@@ -394,6 +423,7 @@ mod tests {
                 m1_hash: [0; 32],
                 device_record_hash: [0; 32],
             },
+            SignedPayload::UpToDate { body_hash: [0; 32] },
         ]
         .map(|p| p.context().to_string());
 
@@ -407,12 +437,13 @@ mod tests {
         all.extend(
             [
                 "bello/invite/msg/v1",
+                "bello/pairing/cpace/v1",
                 "bello/keyblob/v1",
                 "bello/test-key-wrapper/v1",
             ]
             .map(String::from),
         );
-        assert_eq!(all.len(), 5 + 12 + 5 + 16 + 3);
+        assert_eq!(all.len(), 6 + 12 + 5 + 17 + 4);
 
         let mut seen = std::collections::HashSet::new();
         for label in &all {

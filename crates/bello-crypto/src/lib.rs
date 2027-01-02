@@ -17,6 +17,8 @@
 //! | [`kdf`] | HKDF-SHA256 with the design's label registry |
 //! | [`hash`] | SHA-256 with the wire format's hash labels (key ids, entry and envelope hashes, transcripts, checksums) |
 //! | [`padding`] | Padmé padding with the design's `0x80 0x00*` format |
+//! | [`pake`] | CPace (draft-irtf-cfrg-cpace-21, ristretto255 and SHA-512) for pairing by code |
+//! | [`channel`] | The pairing channel: ChaCha20-Poly1305 with counter nonces the channel owns |
 //!
 //! The API is built to be hard to misuse:
 //!
@@ -31,12 +33,14 @@
 //!   details that could act as an oracle.
 
 pub mod aead;
+pub mod channel;
 mod error;
 pub mod hash;
 pub mod hpke;
 mod ids;
 pub mod kdf;
 pub mod padding;
+pub mod pake;
 mod rng;
 mod secret;
 pub mod sign;
