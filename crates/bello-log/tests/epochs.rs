@@ -362,6 +362,65 @@ fn a_joining_device_passes_over_an_epoch_a_no_op_started() {
     );
     keyring.confirm_with_record(&log, &stored).unwrap();
     assert_eq!(keyring.join_state(&log), JoinState::Joined);
+    // Confirming only after the replay, as above, has already raised the
+    // alert again.
+    assert!(
+        log.take_alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::JoinNeedsConfirmation { .. }))
+    );
+
+    // Given back before the replay, the stored record confirms the join as
+    // soon as the log reaches its head, with no alert (issue 39, F1).
+    let replay = |record: bello_log::epochs::JoinRecord| {
+        let mut keyring = Keyring::new(net.world.space, newcomer_dev.kem_id());
+        keyring.restore_confirmation(record);
+        keyring.join(&served, &newcomer_dev.kem_private).unwrap();
+        let mut log = MembershipLog::new(net.world.space);
+        let mut states = Vec::new();
+        for (e, t) in &net.world.served {
+            let arrival = Arrival {
+                received_at: *t,
+                local_time: None,
+            };
+            keyring
+                .append(&mut log, e.clone(), arrival, &newcomer_dev.kem_private)
+                .unwrap();
+            states.push(keyring.join_state(&log));
+        }
+        let alerted = log
+            .take_alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::JoinNeedsConfirmation { .. }));
+        (keyring, log, states, alerted)
+    };
+    let (keyring, log, states, alerted) = replay(stored);
+    assert!(!alerted);
+    assert_eq!(keyring.join_state(&log), JoinState::Joined);
+    assert_eq!(keyring.confirmation(), Some(stored));
+    assert!(keyring.sealing_key(&log).is_some());
+    // It acted on nothing before reaching the record's head.
+    assert!(
+        states[..stored.head_seq as usize]
+            .iter()
+            .all(|s| *s != JoinState::Joined)
+    );
+    // A stored record that doesn't confirm the view (altered, or from a
+    // misled run) alerts once the log reaches it, and the device stays
+    // unconfirmed.
+    let (keyring, log, _, alerted) = replay(forged);
+    assert!(alerted);
+    assert!(matches!(
+        keyring.join_state(&log),
+        JoinState::NeedsConfirmation { .. }
+    ));
+    assert_eq!(keyring.confirmation(), None);
+    let (keyring, log, _, alerted) = replay(too_early);
+    assert!(alerted);
+    assert!(matches!(
+        keyring.join_state(&log),
+        JoinState::NeedsConfirmation { .. }
+    ));
     let n = net.node("newcomer");
     assert_eq!(
         n.log.entries()[seq as usize].status,

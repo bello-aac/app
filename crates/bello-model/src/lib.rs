@@ -18,7 +18,7 @@
 //! | [`deep`] | Document types and their schema roots, the Loro deep value mapping and the state hash |
 //! | [`invariants`] | The design's rules, the invariant registry and [`Validate`] |
 //! | [`crdt`] | Loro configuration, and the walker from a Loro document to [`DocumentRoots`] |
-//! | [`peer`] | Peer id derivation, sessions and the single-writer store lock |
+//! | [`peer`] | Peer id derivation and sessions (the local store in `bello-store` keeps session records and the single-writer lock) |
 //! | [`record`] | Action records, the commit message of every change |
 //! | [`vocab`] | The vocabulary draft: entities, the action API, invariants 2 to 10, layout confirmations |
 //! | [`media`] | The media library: media items, metadata stripping, renditions and thumbnails, AI approval from history, sealing behind a trait |

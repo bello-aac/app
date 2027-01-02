@@ -375,6 +375,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bello-store"
+version = "0.0.0"
+dependencies = [
+ "bello-core",
+ "bello-crypto",
+ "bello-log",
+ "bello-model",
+ "loro",
+ "rusqlite",
+ "zeroize",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

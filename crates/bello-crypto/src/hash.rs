@@ -403,16 +403,18 @@ mod tests {
         all.extend(crate::hpke::registry_labels());
         all.extend(HashLabel::ALL.map(|l| l.as_str().to_string()));
         // Defined outside this crate: section 4.5 and the device-local
-        // labels of section 4.6 (bello-core).
+        // labels of section 4.6 (bello-core and bello-store).
         all.extend(
             [
                 "bello/invite/msg/v1",
                 "bello/keyblob/v1",
                 "bello/test-key-wrapper/v1",
+                "bello/local-key/v1",
+                "bello/local-record/v1",
             ]
             .map(String::from),
         );
-        assert_eq!(all.len(), 5 + 12 + 5 + 16 + 3);
+        assert_eq!(all.len(), 5 + 13 + 5 + 16 + 5);
 
         let mut seen = std::collections::HashSet::new();
         for label in &all {

@@ -70,6 +70,7 @@ RECORD_ID = pattern(0x10, 16)
 KIND = 3  # publish
 EPOCH = 7
 TABLE_ID = 0x0102
+INDEX_ROLE = 2  # a group index
 WRAP_LOG_SEQ = 42
 WRAP_PREV_HASH = bytes([0x11]) * 32
 WRAP_RECIPIENT_KEY_ID = bytes([0x22]) * 16
@@ -95,6 +96,8 @@ def hkdf_vectors():
         ("bello/recovery/sign/v1", RECOVERY_SEED, SPACE_ID, [], 32),
         ("bello/recovery/kem/v1", RECOVERY_SEED, SPACE_ID, [], 32),
         ("bello/local/v1", LOCAL_STORAGE_KEY, b"", [u16(TABLE_ID), RECORD_ID], 32),
+        # The natural key here is the document id, as for a group index.
+        ("bello/local-index/v1", LOCAL_STORAGE_KEY, b"", [u16(TABLE_ID), u8(INDEX_ROLE), DOCUMENT_ID], 16),
     ]
     out = []
     for label, ikm, salt, fields, length in rows:
@@ -287,6 +290,7 @@ def main():
             "kind": KIND,
             "epoch": EPOCH,
             "table_id": TABLE_ID,
+            "index_role": INDEX_ROLE,
         },
         "hkdf": hkdf_vectors(),
         "safety_code": safety_code(),
