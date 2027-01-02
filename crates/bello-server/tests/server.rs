@@ -15,7 +15,7 @@ use bello_server::rules::PROPOSAL_DELAY;
 use bello_server::status::Detail;
 use bello_server::store::SqliteStore;
 use bello_server::wire::{AccessOp, Flag, InnerOp, ProposalRef, entry_hash, sha256};
-use common::net::{TestServer, detail, field};
+use common::net::{Client, TestServer, detail, field};
 use common::{Dev, Log, envelope, random};
 
 const D1: [u8; 16] = [0xd1; 16];
@@ -983,54 +983,134 @@ async fn connection_caps() {
     assert!(common::net::try_tls_stream(&server).await.is_err());
 }
 
-/// Past quota plus the log margin, only entries that keep removal
-/// possible are accepted.
-#[tokio::test]
-async fn log_appends_over_quota() {
-    let server = TestServer::start_with(|c| {
+/// A server with a 4 KiB quota and 4 KiB log margin.
+async fn small_quota_server() -> TestServer {
+    TestServer::start_with(|c| {
         c.space_quota_bytes = 4 * 1024;
         c.log_margin_bytes = 4 * 1024;
     })
-    .await;
-    let admin = Dev::admin();
-    let mut log = Log::new();
-    let mut a = server.create(&mut log, &admin).await;
-    let (m1, m2) = (Dev::member(), Dev::member());
-    let e = log.entry(&admin, vec![m1.add(), m2.add()]);
-    assert_eq!(a.append(&e).await.0, 0);
-    log.accepted(&e);
-    // Fill past quota plus margin with large bodies.
-    let mut refused = None;
-    for _ in 0..10 {
-        let mut d = log.draft(&admin, vec![]);
+    .await
+}
+
+/// Appends large empty entries until the server refuses one for quota.
+async fn fill_past_quota(c: &mut Client, log: &mut Log, admin: &Dev) {
+    for _ in 0..20 {
+        let mut d = log.draft(admin, vec![]);
         d.body = vec![0; 2000];
-        let e = d.sign(&admin);
-        let (status, body) = a.append(&e).await;
+        let e = d.sign(admin);
+        let (status, body) = c.append(&e).await;
         if status == 0 {
             log.accepted(&e);
         } else {
-            refused = Some((status, detail(&body)));
-            break;
+            assert_eq!((status, detail(&body)), (11, code(Detail::Quota)));
+            return;
         }
     }
-    assert_eq!(refused, Some((11, code(Detail::Quota))));
-    // A removal is still accepted.
+    panic!("never reached the quota");
+}
+
+/// Past quota plus the log margin, removals are accepted but can't carry
+/// adds, so the log can't be churned to grow without bound.
+#[tokio::test]
+async fn over_quota_removals_but_no_churn() {
+    let server = small_quota_server().await;
+    let admin = Dev::admin();
+    let mut log = Log::new();
+    let mut a = server.create(&mut log, &admin).await;
+    let (m1, m2, m3) = (Dev::member(), Dev::member(), Dev::member());
+    let e = log.entry(&admin, vec![m1.add(), m2.add(), m3.add()]);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    fill_past_quota(&mut a, &mut log, &admin).await;
+
+    // Churn: a removal that also adds a key is refused.
+    let e = log
+        .draft(&admin, vec![AccessOp::Remove(m1.id()), Dev::member().add()])
+        .new_epoch()
+        .sign(&admin);
+    assert_eq!(a.append(&e).await.0, 11);
+    // A plain removal is accepted.
     let e = log
         .draft(&admin, vec![AccessOp::Remove(m1.id())])
         .new_epoch()
         .sign(&admin);
     assert_eq!(a.append(&e).await.0, 0);
     log.accepted(&e);
-    // So is a self-removal, and the new epoch it requires.
+    // A self-removal, then the new epoch it requires; that entry can't add.
     let mut mc = server.authed(&log, &m2).await;
     let e = log.entry(&m2, vec![AccessOp::Remove(m2.id())]);
     assert_eq!(mc.append(&e).await.0, 0);
     log.accepted(&e);
+    let adding = log
+        .draft(&admin, vec![Dev::member().add()])
+        .new_epoch()
+        .sign(&admin);
+    assert_eq!(a.append(&adding).await.0, 11);
     let rotate = log.draft(&admin, vec![]).new_epoch().sign(&admin);
     assert_eq!(a.append(&rotate).await.0, 0);
     log.accepted(&rotate);
-    // Anything else is still refused.
+    // Anything else is refused, including a proposal.
     assert_eq!(a.append(&log.entry(&admin, vec![])).await.0, 11);
+    let e = log.entry(&admin, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])]);
+    assert_eq!(a.append(&e).await.0, 11);
+}
+
+/// A kit recovery can still be started and activated past quota.
+#[tokio::test]
+async fn over_quota_recovery_still_works() {
+    let server = small_quota_server().await;
+    let admin = Dev::admin();
+    let mut log = Log::new();
+    let mut a = server.create(&mut log, &admin).await;
+    let rec = Dev::recovery();
+    let e = log.entry(&admin, vec![rec.add()]);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    fill_past_quota(&mut a, &mut log, &admin).await;
+
+    let mut rc = server.authed(&log, &rec).await;
+    let pending = Dev::member();
+    let e = log.entry(
+        &rec,
+        vec![
+            pending.add(),
+            AccessOp::Propose(vec![InnerOp::SetFlag(pending.id(), Flag::Admin)]),
+        ],
+    );
+    assert_eq!(rc.append(&e).await.0, 0);
+    log.accepted(&e);
+    let r = ProposalRef {
+        seq: log.head_seq,
+        hash: log.head_hash,
+    };
+    server.clock.advance(PROPOSAL_DELAY);
+    let mut pc = server.authed(&log, &pending).await;
+    let e = log.entry(&pending, vec![AccessOp::Execute(r)]);
+    assert_eq!(pc.append(&e).await.0, 0);
+}
+
+/// Past quota, an admin can still cancel another admin's proposal.
+#[tokio::test]
+async fn over_quota_cancel_still_works() {
+    let server = small_quota_server().await;
+    let admin = Dev::admin();
+    let mut log = Log::new();
+    let mut a = server.create(&mut log, &admin).await;
+    let thief = Dev::admin();
+    let e = log.entry(&admin, vec![thief.add()]);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    let mut tc = server.authed(&log, &thief).await;
+    let e = log.entry(&thief, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])]);
+    assert_eq!(tc.append(&e).await.0, 0);
+    log.accepted(&e);
+    let r = ProposalRef {
+        seq: log.head_seq,
+        hash: log.head_hash,
+    };
+    fill_past_quota(&mut a, &mut log, &admin).await;
+    let e = log.entry(&admin, vec![AccessOp::Cancel(r)]);
+    assert_eq!(a.append(&e).await.0, 0);
 }
 
 #[tokio::test]

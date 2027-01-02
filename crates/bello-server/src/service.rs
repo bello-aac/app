@@ -25,7 +25,7 @@ use crate::state::SpaceState;
 use crate::status::{Detail, Refusal, Status};
 use crate::store::{NewEnvelope, PurgePolicy, Store, StoreError, StoredEntry};
 use crate::wire::{
-    DeviceId, Envelope, Flag, Hash32, LogEntry, SpaceId, entry_hash, signing_key_value,
+    AccessOp, DeviceId, Envelope, Flag, Hash32, LogEntry, SpaceId, entry_hash, signing_key_value,
 };
 
 /// Protocol versions this server speaks.
@@ -525,17 +525,16 @@ impl Service {
             .map(|e| e.device_id)
             .collect();
         let stored = stored_entry(&entry, now);
-        // Over quota plus the log margin, accept only what keeps removal
-        // possible: an entry that removes a key, or the new epoch a
-        // self-removal requires.
+        // Over quota plus the log margin, accept only entries that keep the
+        // space manageable without letting it grow without bound (wire
+        // format 11.5, "Storage quota").
         let used = self.store.bytes_used(&s.space).map_err(internal)?;
         let limit = self
             .config
             .space_quota_bytes
             .saturating_add(self.config.log_margin_bytes);
         if used.saturating_add(stored.size()) > limit
-            && removed.is_empty()
-            && state.self_removed.is_none()
+            && !allowed_over_quota(&state, &entry, !removed.is_empty())
         {
             return Err(Refusal::new(Status::QuotaExceeded, Detail::Quota));
         }
@@ -1347,4 +1346,38 @@ impl Owners {
             }
         }
     }
+}
+
+/// Whether a space past its quota plus the log margin may still take
+/// `entry` (already accepted by the append checks against `state`).
+///
+/// Accepted: the recovery key's entry (its shape is fixed by the rules: one
+/// `add` and its activation proposal, one pending at a time); otherwise an
+/// entry with no top-level `add` or `propose` that removes a key, is the
+/// new-epoch entry a self-removal requires, or cancels or executes a
+/// proposal. Each kind is bounded: removals consume a finite list that no
+/// entry here can refill, and cancels and executes consume at most the 64
+/// pending admin proposals, which can't be replenished while proposing is
+/// refused. So the space stays manageable (a lost device can be removed, a
+/// thief's proposal cancelled, a kit recovery started and activated) and
+/// its growth past quota stays bounded.
+fn allowed_over_quota(state: &SpaceState, entry: &LogEntry, removes_a_key: bool) -> bool {
+    let ops = &entry.header.ops;
+    if state
+        .log_signer(&entry.header.signer)
+        .is_some_and(|e| e.flag == Flag::Recovery)
+    {
+        return true;
+    }
+    if ops
+        .iter()
+        .any(|op| matches!(op, AccessOp::Add(_) | AccessOp::Propose(_)))
+    {
+        return false;
+    }
+    removes_a_key
+        || state.self_removed.is_some()
+        || ops
+            .iter()
+            .any(|op| matches!(op, AccessOp::Cancel(_) | AccessOp::Execute(_)))
 }
