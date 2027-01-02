@@ -21,7 +21,7 @@ use bello_model::{
 };
 
 fn map(entries: Vec<(u64, Value)>) -> Value {
-    Value::Map(entries.into_iter().collect::<BTreeMap<_, _>>())
+    Value::from(entries.into_iter().collect::<BTreeMap<_, _>>())
 }
 
 fn pairs(key: Value, value: Value) -> Value {

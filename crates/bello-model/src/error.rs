@@ -8,34 +8,16 @@ use core::fmt;
 ///
 /// Every variant has a stable [`code`](DecodeError::code), the `error` string
 /// used by the vector files in `docs/design/vectors/`, so decoders in other
-/// languages can report the same result. Decoding is all or nothing: an error
-/// means no part of the input was accepted.
+/// languages can report the same result. Profile errors come from
+/// `bello-cbor` and keep its codes, the ones `docs/design/vectors/cbor.json`
+/// defines. Decoding is all or nothing: an error means no part of the input
+/// was accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeError {
-    // Profile errors: the bytes are not deterministic CBOR under the wire
-    // format's profile (section 1.2).
-    /// The input ended inside an item.
-    Truncated,
-    /// Bytes remain after the top-level item.
-    TrailingBytes,
-    /// An integer or length was not in its shortest form.
-    NonMinimal,
-    /// An indefinite length (additional information 31) or a break byte.
-    IndefiniteLength,
-    /// A negative integer, a tag, a float or a simple value other than
-    /// `false`, `true` and `null`, or reserved additional information.
-    ForbiddenType,
-    /// A map key that is not an unsigned integer.
-    MapKeyType,
-    /// Map keys out of ascending order.
-    UnsortedKeys,
-    /// The same map key twice.
-    DuplicateKey,
-    /// More than 16 levels of arrays and maps.
-    TooDeep,
-    /// A text string that is not valid UTF-8.
-    InvalidUtf8,
+    /// The bytes are not deterministic CBOR under the wire format's profile
+    /// (section 1.2), or exceed the decoder's [`bello_cbor::Limits`].
+    Cbor(bello_cbor::Error),
 
     // Schema errors: valid profile CBOR that doesn't match the structure.
     /// An item of the wrong major type for its place in the structure.
@@ -77,16 +59,7 @@ impl DecodeError {
     /// The stable error code used in the vector files.
     pub fn code(self) -> &'static str {
         match self {
-            DecodeError::Truncated => "truncated",
-            DecodeError::TrailingBytes => "trailing-bytes",
-            DecodeError::NonMinimal => "non-minimal",
-            DecodeError::IndefiniteLength => "indefinite-length",
-            DecodeError::ForbiddenType => "forbidden-type",
-            DecodeError::MapKeyType => "map-key-type",
-            DecodeError::UnsortedKeys => "unsorted-keys",
-            DecodeError::DuplicateKey => "duplicate-key",
-            DecodeError::TooDeep => "too-deep",
-            DecodeError::InvalidUtf8 => "invalid-utf8",
+            DecodeError::Cbor(e) => e.code(),
             DecodeError::WrongType => "wrong-type",
             DecodeError::Null => "null",
             DecodeError::UnknownKey => "unknown-key",
@@ -111,15 +84,28 @@ impl fmt::Display for DecodeError {
     }
 }
 
-impl std::error::Error for DecodeError {}
+impl std::error::Error for DecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DecodeError::Cbor(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<bello_cbor::Error> for DecodeError {
+    fn from(e: bello_cbor::Error) -> Self {
+        DecodeError::Cbor(e)
+    }
+}
 
 /// Why a value could not be encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncodeError {
-    /// The value nests more than 16 levels of arrays and maps, which the
-    /// profile forbids.
-    TooDeep,
+    /// The value breaks the profile: it nests more than 16 levels of arrays
+    /// and maps, or holds a map with keys out of order or repeated.
+    Cbor(bello_cbor::Error),
     /// The value is encoded by omitting its field (an empty collection, list
     /// or LocalText, or an unknown Licence) and has no encoding of its own.
     Omitted,
@@ -127,23 +113,39 @@ pub enum EncodeError {
 
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            EncodeError::TooDeep => "value nests more than 16 levels",
-            EncodeError::Omitted => "value is omitted and has no encoding of its own",
-        })
+        match self {
+            EncodeError::Cbor(e) => write!(f, "{e}"),
+            EncodeError::Omitted => f.write_str("value is omitted and has no encoding of its own"),
+        }
     }
 }
 
-impl std::error::Error for EncodeError {}
+impl std::error::Error for EncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EncodeError::Cbor(e) => Some(e),
+            EncodeError::Omitted => None,
+        }
+    }
+}
+
+impl From<bello_cbor::Error> for EncodeError {
+    fn from(e: bello_cbor::Error) -> Self {
+        EncodeError::Cbor(e)
+    }
+}
 
 /// Why a document's deep value has no state hash: the document is invalid.
+///
+/// The codes name Loro's value types (`negative-i64`, `double`), so they
+/// don't collide with the CBOR profile's `negative-integer` and `float`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StateError {
-    /// A negative integer.
-    NegativeInteger,
-    /// A floating-point value.
-    Float,
+    /// A negative `I64`.
+    NegativeI64,
+    /// A `Double`.
+    Double,
     /// A container type Bello doesn't use (text, tree, counter or unknown).
     UnsupportedContainer,
     /// More than 16 levels of nesting.
@@ -158,8 +160,8 @@ impl StateError {
     /// The stable error code used in the vector files.
     pub fn code(self) -> &'static str {
         match self {
-            StateError::NegativeInteger => "negative-integer",
-            StateError::Float => "float",
+            StateError::NegativeI64 => "negative-i64",
+            StateError::Double => "double",
             StateError::UnsupportedContainer => "unsupported-container",
             StateError::TooDeep => "too-deep",
             StateError::UnknownRoot => "unknown-root",
@@ -171,8 +173,8 @@ impl StateError {
 impl fmt::Display for StateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            StateError::NegativeInteger => "document holds a negative integer",
-            StateError::Float => "document holds a floating-point value",
+            StateError::NegativeI64 => "document holds a negative integer",
+            StateError::Double => "document holds a floating-point value",
             StateError::UnsupportedContainer => "document holds an unsupported container type",
             StateError::TooDeep => "document nests more than 16 levels",
             StateError::UnknownRoot => "document has content in a root outside its schema",

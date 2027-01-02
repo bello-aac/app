@@ -13,7 +13,8 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use crate::cbor::Value;
+use bello_cbor::Value;
+
 use crate::codec::{
     CollectionKey, Decode, Encode, MapReader, MapWriter, Required, expect_fixed_array, expect_text,
     uint_in,

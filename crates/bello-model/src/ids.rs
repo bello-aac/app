@@ -11,7 +11,8 @@
 
 use core::fmt;
 
-use crate::cbor::Value;
+use bello_cbor::Value;
+
 use crate::codec::{CollectionKey, Decode, Encode, Required, expect_bytes};
 use crate::error::DecodeError;
 

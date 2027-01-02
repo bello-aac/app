@@ -2,7 +2,7 @@
  "spec": "data-model-wire-format",
  "file_format": 1,
  "name": "state-hash",
- "description": "Loro deep values, their encodings and state hashes, SHA-256('bello/state/v1' || 0x00 || encoding). A deep value is JSON with one key naming its type: map (an object), list, string, binary_hex, bool, null, i64 (i64_dec for values above 2^53 - 1), double, or container (a container type Bello doesn't use). Document cases give a document type and its root containers by name; their outputs give the root map the state hash covers (exactly the type's schema roots, absent ones as empty maps). Invalid deep values and documents give the reason the document is invalid: negative-integer, float, unsupported-container, too-deep, unknown-root or root-kind. Invalid encodings give the error a strict decoder of the deep value encoding reports, with the codes of data-model-values.json.",
+ "description": "Loro deep values, their encodings and state hashes, SHA-256('bello/state/v1' || 0x00 || encoding). A deep value is JSON with one key naming its type: map (an object), list, string, binary_hex, bool, null, i64 (i64_dec for values above 2^53 - 1), double, or container (a container type Bello doesn't use). Document cases give a document type and its root containers by name; their outputs give the root map the state hash covers (exactly the type's schema roots, absent ones as empty maps). Invalid deep values and documents give the reason the document is invalid: negative-i64, double, unsupported-container, too-deep, unknown-root or root-kind. Invalid encodings give the error a strict decoder of the deep value encoding reports, with the codes of data-model-values.json.",
  "cases": [
   {
    "name": "empty document",
@@ -509,7 +509,7 @@
      }
     }
    },
-   "error": "negative-integer"
+   "error": "negative-i64"
   },
   {
    "name": "double",
@@ -523,7 +523,7 @@
      ]
     }
    },
-   "error": "float"
+   "error": "double"
   },
   {
    "name": "text container",
@@ -806,7 +806,7 @@
    "inputs": {
     "encoding_hex": "1817"
    },
-   "error": "non-minimal"
+   "error": "non-shortest"
   },
   {
    "name": "indefinite-length list",
@@ -822,7 +822,7 @@
    "inputs": {
     "encoding_hex": "fa3f000000"
    },
-   "error": "forbidden-type"
+   "error": "float"
   },
   {
    "name": "17 levels",

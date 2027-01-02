@@ -2,11 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Checks bello-model against the vector files in `docs/design/vectors/`,
-//! which an independent Python implementation generates.
+//! Checks bello-model against the vector files in `docs/design/vectors/`:
+//! the data model files, which an independent Python implementation
+//! generates, and the CBOR profile's file, whose error codes the data model's
+//! decoders report unchanged.
 
 use std::collections::BTreeMap;
 
+use bello_cbor::{Limits, MAX_DEPTH};
+use bello_model::codec::from_bytes_with_limits;
 use bello_model::deep::{self, DeepValue, DocumentRoots, DocumentType};
 use bello_model::{
     Area, CivilDate, CivilTime, Colour, Decode, DecodeError, Encode, Fit, Id, ImageRef, Lang,
@@ -16,6 +20,7 @@ use serde_json::Value as Json;
 
 const VALUES: &str = include_str!("../../../docs/design/vectors/data-model-values.json");
 const STATE_HASH: &str = include_str!("../../../docs/design/vectors/data-model-state-hash.json");
+const CBOR: &str = include_str!("../../../docs/design/vectors/cbor.json");
 
 fn load(text: &str) -> Vec<Json> {
     let file: Json = serde_json::from_str(text).expect("vector file is JSON");
@@ -304,5 +309,71 @@ fn state_hash_vectors() {
     assert!(
         valid >= 11 && invalid >= 19,
         "{valid} valid, {invalid} invalid"
+    );
+}
+
+/// Every input the profile rejects is rejected by the data model's decoders
+/// with the profile's own code, before any structure check: cbor.json is the
+/// one source of profile error codes.
+#[test]
+fn profile_errors_pass_through() {
+    let file: Json = serde_json::from_str(CBOR).expect("vector file is JSON");
+    assert_eq!(file["name"], "cbor");
+    let mut rejected = 0;
+    for case in file["cases"].as_array().expect("cases") {
+        if case["valid"].as_bool().unwrap() {
+            continue;
+        }
+        rejected += 1;
+        let name = case["name"].as_str().unwrap();
+        let code = case["error"].as_str().unwrap();
+        let bytes = hex(&case["inputs"]["cbor_hex"]);
+        for err in [
+            from_bytes::<ImageRef>(&bytes).expect_err(name),
+            from_bytes::<LocalText>(&bytes).expect_err(name),
+            from_bytes::<Colour>(&bytes).expect_err(name),
+            deep::decode(&bytes).expect_err(name),
+        ] {
+            assert!(matches!(err, DecodeError::Cbor(_)), "{name}: {err:?}");
+            assert_eq!(err.code(), code, "{name}");
+        }
+    }
+    assert!(rejected >= 30, "{rejected} rejected");
+}
+
+#[test]
+fn limits_bound_untrusted_input() {
+    // A LocalText with one entry: the array, the pair, the tag and the text.
+    let bytes = to_bytes(&LocalText::new().with(Lang::parse("en").unwrap(), "more")).unwrap();
+    let limits = |max_items| Limits {
+        max_items,
+        max_depth: MAX_DEPTH,
+    };
+    assert!(from_bytes_with_limits::<LocalText>(&bytes, limits(4)).is_ok());
+    let err = from_bytes_with_limits::<LocalText>(&bytes, limits(3)).unwrap_err();
+    assert_eq!(err, DecodeError::Cbor(bello_cbor::Error::TooManyItems));
+    assert_eq!(err.code(), "too-many-items");
+
+    // A deep value list [2, [2, null]] is five items, two levels deep.
+    let nested = deep::encode(&DeepValue::List(vec![DeepValue::List(vec![
+        DeepValue::Null,
+    ])]))
+    .unwrap();
+    assert!(deep::decode_with_limits(&nested, limits(5)).is_ok());
+    assert_eq!(
+        deep::decode_with_limits(&nested, limits(4))
+            .unwrap_err()
+            .code(),
+        "too-many-items"
+    );
+    let shallow = Limits {
+        max_items: usize::MAX,
+        max_depth: 1,
+    };
+    assert_eq!(
+        deep::decode_with_limits(&nested, shallow)
+            .unwrap_err()
+            .code(),
+        "too-deep"
     );
 }

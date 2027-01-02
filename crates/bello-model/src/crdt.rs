@@ -42,9 +42,9 @@
 
 use std::collections::BTreeMap;
 
+use bello_cbor::MAX_DEPTH;
 use loro::{Container, ContainerID, ContainerType, ID, LoroDoc, LoroValue, ValueOrContainer};
 
-use crate::cbor::MAX_DEPTH;
 use crate::deep::{DeepValue, DocumentRoots, DocumentType, StateHash};
 use crate::error::StateError;
 use crate::peer::PeerId;

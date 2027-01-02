@@ -13,7 +13,8 @@ mapping and the strict decoders), written from that document using only the
 Python standard library. Every vector is checked against this script's own
 decoder before it is written: valid encodings must decode, and each rejected
 encoding must fail with the error the file gives, in the order section 9
-makes normative. The Rust tests in crates/bello-model check the Rust
+makes normative. Profile errors use the codes of cbor.json, and the profile
+decoder is first checked against every case in that file. The Rust tests in crates/bello-model check the Rust
 implementation against the output, so a mistake in either shows up as a
 mismatch.
 
@@ -222,10 +223,10 @@ def cbor_deep(j):
         n = int(v)
         assert -(1 << 63) <= n < 1 << 63
         if n < 0:
-            raise Invalid("negative-integer")
+            raise Invalid("negative-i64")
         return n
     if kind == "double":
-        raise Invalid("float")
+        raise Invalid("double")
     if kind == "container":
         raise Invalid("unsupported-container")
     raise ValueError(kind)
@@ -280,7 +281,13 @@ MAX_DEPTH = 16
 
 
 def cbor_decode(data):
-    """Decode one item under the profile. Maps become dicts, in key order."""
+    """Decode one item under the profile. Maps become dicts, in key order.
+
+    Profile errors use the codes of cbor.json (wire format sections 1.2 and
+    1.3), checked in the order a reader meets them, left to right: the
+    initial byte, then the argument, then the length against the input left.
+    The depth of an array or map is checked before its length.
+    """
     pos = [0]
 
     def take(n):
@@ -290,36 +297,53 @@ def cbor_decode(data):
         pos[0] += n
         return out
 
+    def argument(info):
+        if info < 24:
+            return info
+        if info in (28, 29, 30):
+            raise Reject("reserved")
+        if info == 31:
+            raise Reject("indefinite-length")
+        size = {24: 1, 25: 2, 26: 4, 27: 8}[info]
+        arg = int.from_bytes(take(size), "big")
+        if arg < (24 if size == 1 else 1 << (4 * size)):
+            raise Reject("non-shortest")
+        return arg
+
+    def length(info, unit):
+        n = argument(info)
+        if n * unit > len(data) - pos[0]:
+            raise Reject("truncated")
+        return n
+
+    def simple(info):
+        if info == 20:
+            return False
+        if info == 21:
+            return True
+        if info == 22:
+            return None
+        if info in (25, 26, 27):
+            raise Reject("float")
+        if info in (28, 29, 30):
+            raise Reject("reserved")
+        if info == 31:
+            raise Reject("indefinite-length")
+        raise Reject("simple-value")
+
     def item(level):
         ib = take(1)[0]
         major, info = ib >> 5, ib & 0x1F
-        if major in (1, 6):
-            raise Reject("forbidden-type")
-        if major == 7:
-            if ib == 0xF4:
-                return False
-            if ib == 0xF5:
-                return True
-            if ib == 0xF6:
-                return None
-            raise Reject("indefinite-length" if ib == 0xFF else "forbidden-type")
-        if info < 24:
-            arg = info
-        elif info in (24, 25, 26, 27):
-            size = {24: 1, 25: 2, 26: 4, 27: 8}[info]
-            arg = int.from_bytes(take(size), "big")
-            if arg < (24 if size == 1 else 1 << (4 * size)):
-                raise Reject("non-minimal")
-        elif info == 31 and major != 0:
-            raise Reject("indefinite-length")
-        else:
-            raise Reject("forbidden-type")
         if major == 0:
-            return arg
+            return argument(info)
+        if major == 1:
+            raise Reject("negative-integer")
+        if major == 6:
+            raise Reject("tag")
+        if major == 7:
+            return simple(info)
         if major in (2, 3):
-            if arg > len(data) - pos[0]:
-                raise Reject("truncated")
-            raw = take(arg)
+            raw = take(length(info, 1))
             if major == 2:
                 return bytes(raw)
             try:
@@ -329,16 +353,13 @@ def cbor_decode(data):
         if level > MAX_DEPTH:
             raise Reject("too-deep")
         if major == 4:
-            if arg > len(data) - pos[0]:
-                raise Reject("truncated")
-            return [item(level + 1) for _ in range(arg)]
-        if 2 * arg > len(data) - pos[0]:
-            raise Reject("truncated")
+            return [item(level + 1) for _ in range(length(info, 1))]
         out, last = {}, None
-        for _ in range(arg):
-            k = item(level + 1)
-            if type(k) is not int:
-                raise Reject("map-key-type")
+        for _ in range(length(info, 2)):
+            kb = take(1)[0]
+            if kb >> 5 != 0:
+                raise Reject("non-integer-key")
+            k = argument(kb & 0x1F)
             if last is not None and k == last:
                 raise Reject("duplicate-key")
             if last is not None and k < last:
@@ -351,6 +372,21 @@ def cbor_decode(data):
     if pos[0] != len(data):
         raise Reject("trailing-bytes")
     return v
+
+
+def check_profile():
+    """Check cbor_decode against cbor.json, the one source of profile error
+    codes: every accepted input re-encodes to itself, and every rejected one
+    fails with the file's code."""
+    with open("cbor.json", encoding="utf-8") as f:
+        cases = json.load(f)["cases"]
+    for case in cases:
+        data = bytes.fromhex(case["inputs"]["cbor_hex"])
+        try:
+            got = enc(cbor_decode(data)) == data or "re-encodes differently"
+        except Reject as err:
+            got = err.code
+        assert got == (True if case["valid"] else case["error"]), (case["name"], got)
 
 
 def kind_error(v):
@@ -714,12 +750,14 @@ MIN_IMAGE_PAIRS = sorted(cbor_image_ref(MIN_IMAGE).items())
 
 INVALID_VALUES = [
     # Profile errors.
-    ("Rect", "non-minimal integer", hx("84", "1800", "00", "01", "01"), "non-minimal"),
-    ("Rect", "non-minimal length", hx("9804", "00", "00", "01", "01"), "non-minimal"),
+    ("Rect", "non-minimal integer", hx("84", "1800", "00", "01", "01"), "non-shortest"),
+    ("Rect", "non-minimal length", hx("9804", "00", "00", "01", "01"), "non-shortest"),
     ("Rect", "indefinite-length array", hx("9f", "00", "00", "01", "01", "ff"), "indefinite-length"),
-    ("Area", "float component", hx("84", "00", "00", "f93c00", "01"), "forbidden-type"),
-    ("Area", "negative component", hx("84", "20", "00", "01", "01"), "forbidden-type"),
-    ("Rect", "tagged item", hx("c1", "84", "00", "00", "01", "01"), "forbidden-type"),
+    ("Area", "float component", hx("84", "00", "00", "f93c00", "01"), "float"),
+    ("Area", "negative component", hx("84", "20", "00", "01", "01"), "negative-integer"),
+    ("Rect", "tagged item", hx("c1", "84", "00", "00", "01", "01"), "tag"),
+    ("Rect", "undefined element", hx("84", "f7", "00", "01", "01"), "simple-value"),
+    ("Rect", "reserved additional information", hx("84", "1c", "00", "01", "01"), "reserved"),
     ("Rect", "truncated", hx("84", "00", "00", "01"), "truncated"),
     ("Rect", "trailing byte", hx("84", "00", "00", "01", "01", "00"), "trailing-bytes"),
     (
@@ -740,7 +778,7 @@ INVALID_VALUES = [
         hx("bf", b"".join(enc(k) + enc(v) for k, v in MIN_IMAGE_PAIRS), "ff"),
         "indefinite-length",
     ),
-    ("ImageRef", "text map key", hx(raw_map(MIN_IMAGE_PAIRS + [("x", 1)])), "map-key-type"),
+    ("ImageRef", "text map key", hx(raw_map(MIN_IMAGE_PAIRS + [("x", 1)])), "non-integer-key"),
     ("LocalText", "invalid UTF-8", hx("81", "82", "62656e", "62c328"), "invalid-utf8"),
     # Null is always omitted.
     ("ImageRef", "null crop present", hx(enc(img_map(k2=None))), "null"),
@@ -834,7 +872,7 @@ INVALID_VALUES = [
         "ImageRef",
         "precedence: profile before structure",
         hx("a1", "00", "1800"),
-        "non-minimal",
+        "non-shortest",
     ),
 ]
 
@@ -1027,8 +1065,8 @@ INVALID_DOCUMENTS = [
 ]
 
 INVALID_DEEP = [
-    ("negative integer", {"map": {"x": {"i64": -1}}}, "negative-integer"),
-    ("double", {"list": [{"double": 0.5}]}, "float"),
+    ("negative integer", {"map": {"x": {"i64": -1}}}, "negative-i64"),
+    ("double", {"list": [{"double": 0.5}]}, "double"),
     ("text container", {"map": {"note": {"container": "text"}}}, "unsupported-container"),
     ("17 levels", nest_lists(17), "too-deep"),
 ]
@@ -1044,9 +1082,9 @@ INVALID_DEEP_ENCODINGS = [
     ("marker not an integer", hx(enc(["a", 1])), "wrong-type"),
     ("CBOR map", hx(enc({})), "wrong-type"),
     ("integer above i64", hx(enc(1 << 63)), "out-of-range"),
-    ("non-minimal integer", hx("1817"), "non-minimal"),
+    ("non-minimal integer", hx("1817"), "non-shortest"),
     ("indefinite-length list", hx("9f02ff"), "indefinite-length"),
-    ("float", hx("fa3f000000"), "forbidden-type"),
+    ("float", hx("fa3f000000"), "float"),
     # Each level is [2, inner]: 0x82 0x02, so the innermost null sits 17 deep.
     ("17 levels", "8202" * 17 + "f6", "too-deep"),
 ]
@@ -1104,9 +1142,11 @@ def values_file():
             "value_hex. Invalid cases give an encoding and the error a strict "
             "decoder reports for that type, in the order of section 9 of the "
             "data model wire format where a case has several faults. Error "
-            "codes: truncated, trailing-bytes, non-minimal, indefinite-length, "
-            "forbidden-type, map-key-type, unsorted-keys, duplicate-key, "
-            "too-deep, invalid-utf8, wrong-type, null, unknown-key, missing-key, "
+            "codes for the CBOR profile are those of cbor.json: truncated, "
+            "trailing-bytes, non-shortest, indefinite-length, reserved, "
+            "negative-integer, tag, float, simple-value, non-integer-key, "
+            "duplicate-key, unsorted-keys, too-deep, invalid-utf8. Error codes "
+            "for the structure: wrong-type, null, unknown-key, missing-key, "
             "wrong-length, wrong-size, empty-list, empty-structure, bad-enum, "
             "out-of-range, unsorted-collection, duplicate-collection-key, "
             "bad-text."
@@ -1196,7 +1236,7 @@ def state_hash_file():
             "outputs give the root map the state hash covers (exactly the type's "
             "schema roots, absent ones as empty maps). Invalid deep values and "
             "documents give the reason the document is invalid: "
-            "negative-integer, float, unsupported-container, too-deep, "
+            "negative-i64, double, unsupported-container, too-deep, "
             "unknown-root or root-kind. Invalid "
             "encodings give the error a strict decoder of the deep value "
             "encoding reports, with the codes of data-model-values.json."
@@ -1212,5 +1252,6 @@ def write(path, obj):
 
 
 if __name__ == "__main__":
+    check_profile()
     write("data-model-values.json", values_file())
     write("data-model-state-hash.json", state_hash_file())

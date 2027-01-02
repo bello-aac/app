@@ -309,12 +309,12 @@ dependencies = [
 name = "bello-model"
 version = "0.0.0"
 dependencies = [
+ "bello-cbor",
  "bello-crypto",
  "hex",
  "loro",
  "proptest",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
