@@ -325,6 +325,7 @@ Rules:
 - Field 8 is `true` for genesis (body epoch 0) and otherwise exactly when body epoch equals the current epoch plus one. When `false`, body epoch equals the current epoch. The current epoch counts every entry with field 8 `true`, valid or not (encryption.md, [forged and invalid entries](encryption.md#forged-and-invalid-entries)).
 - When field 8 is `false`, field 7 equals field 7 of the entry that started the current epoch. When field 8 is `true`, field 7 is the commitment of the new key. The honest server tracks field 7 of the entry that started the current epoch and refuses a mismatch (section 11.5), so a mismatch is a forgery.
 - Field 10 is an unlabelled SHA-256 so the server can check it without any key; see [D1](#14-discrepancies-with-encryptionmd).
+- Decoding checks, in this order: the suite, if the map's first key is 1 holding an unsigned integer (read first, as for envelope headers, section 6.4); then the whole header under the CBOR profile, within 4096 data items (map keys count; the largest valid header has under 1000); then that it holds no key other than 1 to 12; then each field in key order, access operations and their keys (section 2.1) included. As in every suite, the header is a map whose first key is 1, the suite, so a header from a later suite is reported as an unsupported suite (section 12; status 8 from the server) and not as malformed, whatever else it contains, while a header with a key 0 is malformed.
 
 ### 5.3 Wraps
 
@@ -983,7 +984,7 @@ Genesis rules the server checks: the header's space id equals request field 2, s
 | 7 | `ListDocuments` | `{1: after cursor}` | `{1: [* [document-id, cursor]], 2: cursor}` | Documents with envelopes after the cursor, each with its latest cursor; field 2 is the space's latest cursor. |
 | 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Connection flag is admin or member; parts non-empty and in order; a part at offset 0 restarts an incomplete upload; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; if a complete blob with that address and length is already stored, the server answers complete without storing the part; quota. |
 | 9 | `GetMedia` | `{1: content address, 2: offset, 3: length}` | `{1: bstr, 2: total length}` | Length at most 1 MiB. |
-| 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. Field 2 lists every pending proposal and at most the 64 most recent others (cancelled, executed or lapsed, by the seq of the proposing entry), in log order. |
+| 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. Field 2 lists every pending proposal, the latest recovery proposal whatever its state, and at most the 64 most recent other cancelled, executed or lapsed proposals (by the seq of the proposing entry), in log order. The server keeps the recovery proposal to limit kit recoveries on a space over its quota (section 11.5). |
 | 11 | `RegisterPush` | `{1: platform, ? 2: bstr}` | `{}` | Platform 1 APNs, 2 FCM, 3 other. Absent token unregisters. |
 
 ```cddl

@@ -1105,3 +1105,57 @@ fn pruning_keeps_the_latest_recovery_proposal() {
     );
     assert_eq!(h.state.proposals.len(), KEPT_RESOLVED_PROPOSALS + 1);
 }
+
+/// When the latest recovery proposal is itself among the most recent
+/// resolved ones, it doesn't take one of their places: the server keeps it
+/// and the 64 most recent others, 65 resolved in all (wire format 11.4,
+/// type 10 field 2).
+#[test]
+fn pruning_keeps_a_recent_recovery_proposal_and_64_others() {
+    use bello_server::rules::KEPT_RESOLVED_PROPOSALS;
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let (a2, rec) = (Dev::admin(), Dev::recovery());
+    h.ops(&admin, vec![a2.add(), rec.add()]).unwrap();
+    for _ in 0..KEPT_RESOLVED_PROPOSALS + 5 {
+        h.ops(&admin, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+            .unwrap();
+        let p = h.head_ref();
+        h.ops(&a2, vec![AccessOp::Cancel(p)]).unwrap();
+    }
+    let pending = Dev::member();
+    h.ops(
+        &rec,
+        vec![
+            pending.add(),
+            AccessOp::Propose(vec![InnerOp::SetFlag(pending.id(), Flag::Admin)]),
+        ],
+    )
+    .unwrap();
+    let r = h.head_ref();
+    let e = h
+        .log
+        .draft(
+            &admin,
+            vec![AccessOp::Cancel(r), AccessOp::Remove(pending.id())],
+        )
+        .new_epoch()
+        .sign(&admin);
+    h.apply(&e).unwrap();
+    let proposals = &h.state.proposals;
+    assert_eq!(proposals.len(), KEPT_RESOLVED_PROPOSALS + 1);
+    assert!(
+        proposals
+            .iter()
+            .all(|p| p.status == bello_server::state::ProposalStatus::Cancelled)
+    );
+    let last = proposals.last().unwrap();
+    assert_eq!((last.reference, last.proposer_flag), (r, Flag::Recovery));
+    assert_eq!(
+        proposals
+            .iter()
+            .filter(|p| p.proposer_flag == Flag::Admin)
+            .count(),
+        KEPT_RESOLVED_PROPOSALS
+    );
+}

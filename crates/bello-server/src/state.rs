@@ -6,9 +6,11 @@
 //! the log head, the current epoch and its commitment, the access list and
 //! the proposals. None of it is user content.
 
-use crate::cbor::{self, DecodeError, Value};
+use bello_cbor::{Limits, MAX_DEPTH, Value};
+
 use crate::wire::{
-    DeviceId, Flag, Hash32, InnerOp, KeyId, ProposalRef, decode_signing_key, signing_key_value,
+    DeviceId, Flag, Hash32, InnerOp, KeyId, ProposalRef, WireError, decode_signing_key,
+    ed25519_key_id, signing_key_value,
 };
 
 /// One key on a space's access list (encryption.md, access list).
@@ -78,13 +80,13 @@ impl ProposalStatus {
         }
     }
 
-    fn from_code(c: u64) -> Result<Self, DecodeError> {
+    fn from_code(c: u64) -> Result<Self, WireError> {
         Ok(match c {
             1 => ProposalStatus::Pending,
             2 => ProposalStatus::Cancelled,
             3 => ProposalStatus::Executed,
             4 => ProposalStatus::Lapsed,
-            _ => return Err(DecodeError("unknown proposal status")),
+            _ => return Err(WireError::Malformed("unknown proposal status")),
         })
     }
 }
@@ -205,7 +207,7 @@ impl SpaceState {
                 ])
             })
             .collect();
-        cbor::encode(&Value::Array(vec![
+        bello_cbor::encode(&Value::Array(vec![
             Value::Uint(1),
             Value::Uint(self.head_seq),
             Value::Bytes(self.head_hash.to_vec()),
@@ -217,54 +219,49 @@ impl SpaceState {
             opt_bytes(self.self_removed.as_ref().map(|s| s.as_slice())),
             self.deleted_at.map_or(Value::Null, Value::Uint),
         ]))
+        .expect("no maps, and nesting is shallow")
     }
 
     /// Reads a state written by [`SpaceState::encode`].
-    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        fn opt16(v: Value) -> Result<Option<[u8; 16]>, DecodeError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        fn opt16(v: Value) -> Result<Option<[u8; 16]>, WireError> {
             match v {
                 Value::Null => Ok(None),
-                v => v.into_array_bytes().map(Some),
-            }
-        }
-        fn wire(e: crate::wire::WireError) -> DecodeError {
-            match e {
-                crate::wire::WireError::Malformed(r) => DecodeError(r),
-                _ => DecodeError("invalid stored state"),
+                v => Ok(Some(v.into_fixed()?)),
             }
         }
         // The server wrote this itself; its size is bounded by the key and
         // proposal caps, well inside this limit.
-        let limits = cbor::Limits {
+        let limits = Limits {
             max_items: 1 << 20,
-            max_depth: cbor::MAX_DEPTH,
+            max_depth: MAX_DEPTH,
         };
-        let mut it = cbor::decode_with(bytes, limits)?
+        let mut it = bello_cbor::decode_with_limits(bytes, limits)?
             .into_array_n(10)?
             .into_iter();
-        let mut next = || it.next().ok_or(DecodeError("short state"));
+        let mut next = || it.next().ok_or(WireError::Malformed("short state"));
         if next()?.into_uint()? != 1 {
-            return Err(DecodeError("unknown state version"));
+            return Err(WireError::Malformed("unknown state version"));
         }
         let head_seq = next()?.into_uint()?;
-        let head_hash = next()?.into_array_bytes()?;
+        let head_hash = next()?.into_fixed()?;
         let epoch = next()?.into_uint()?;
-        let epoch_key_id = next()?.into_array_bytes()?;
+        let epoch_key_id = next()?.into_fixed()?;
         let epoch_started_seq = next()?.into_uint()?;
         let mut access = Vec::new();
         for e in next()?.into_array()? {
             let mut f = e.into_array_n(6)?.into_iter();
-            let mut n = || f.next().ok_or(DecodeError("short entry"));
-            let content_key = decode_signing_key(n()?).map_err(wire)?;
+            let mut n = || f.next().ok_or(WireError::Malformed("short entry"));
+            let content_key = decode_signing_key(n()?)?;
             let log_key = match n()? {
                 Value::Null => None,
-                v => Some(decode_signing_key(v).map_err(wire)?),
+                v => Some(decode_signing_key(v)?),
             };
-            let flag = Flag::from_code(n()?.into_uint()?).map_err(wire)?;
+            let flag = Flag::from_code(n()?.into_uint()?)?;
             access.push(AccessEntry {
-                device_id: crate::wire::ed25519_key_id(&content_key),
+                device_id: ed25519_key_id(&content_key),
                 content_key,
-                log_key_id: log_key.as_ref().map(crate::wire::ed25519_key_id),
+                log_key_id: log_key.as_ref().map(ed25519_key_id),
                 log_key,
                 flag,
                 sponsor: opt16(n()?)?,
@@ -275,23 +272,26 @@ impl SpaceState {
         let mut proposals = Vec::new();
         for p in next()?.into_array()? {
             let mut f = p.into_array_n(7)?.into_iter();
-            let mut n = || f.next().ok_or(DecodeError("short proposal"));
+            let mut n = || f.next().ok_or(WireError::Malformed("short proposal"));
             let mut r = n()?.into_array_n(2)?.into_iter();
             let reference = ProposalRef {
-                seq: r.next().ok_or(DecodeError("short ref"))?.into_uint()?,
+                seq: r
+                    .next()
+                    .ok_or(WireError::Malformed("short ref"))?
+                    .into_uint()?,
                 hash: r
                     .next()
-                    .ok_or(DecodeError("short ref"))?
-                    .into_array_bytes()?,
+                    .ok_or(WireError::Malformed("short ref"))?
+                    .into_fixed()?,
             };
-            let proposer = n()?.into_array_bytes()?;
-            let proposer_flag = Flag::from_code(n()?.into_uint()?).map_err(wire)?;
+            let proposer = n()?.into_fixed()?;
+            let proposer_flag = Flag::from_code(n()?.into_uint()?)?;
             let received_at = n()?.into_uint()?;
             let status = ProposalStatus::from_code(n()?.into_uint()?)?;
             let ops = n()?
                 .into_array()?
                 .into_iter()
-                .map(|v| InnerOp::from_value(v).map_err(wire))
+                .map(InnerOp::from_value)
                 .collect::<Result<_, _>>()?;
             let recovery_target = opt16(n()?)?;
             proposals.push(Proposal {

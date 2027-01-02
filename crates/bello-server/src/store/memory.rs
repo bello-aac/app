@@ -7,8 +7,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
 
-use sha2::{Digest, Sha256};
-
 use super::{
     MailboxInfo, MediaStatus, NewEnvelope, PurgePolicy, Store, StoreError, StoreResult,
     StoredEntry, StoredEnvelope,
@@ -278,7 +276,7 @@ impl Store for MemoryStore {
             .get(space)
             .and_then(|s| s.media.get(address))
             .ok_or_else(|| StoreError::Backend("no such upload".into()))?;
-        Ok(Sha256::digest(&blob.data).into())
+        Ok(crate::wire::sha256(&blob.data))
     }
 
     fn media_complete(&self, space: &SpaceId, address: &Hash32) -> StoreResult<()> {

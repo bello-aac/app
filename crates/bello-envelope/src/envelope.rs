@@ -31,6 +31,14 @@ pub struct Envelope {
     signature: Signature,
 }
 
+/// What decoding found, before the envelope takes its bytes.
+struct Parts {
+    header: EnvelopeHeader,
+    header_range: Range<usize>,
+    ciphertext_range: Range<usize>,
+    signature: Signature,
+}
+
 /// An error in the outer structure: a well-formed item of the wrong type is
 /// a shape error, anything else breaks the CBOR profile.
 fn outer(e: CborError) -> DecodeError {
@@ -50,18 +58,42 @@ impl Envelope {
     /// the input is copied once, so decoding allocates little more than the
     /// input's size whatever it contains.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let parts = Self::parts(bytes)?;
+        Ok(Self::assemble(bytes.to_vec(), parts))
+    }
+
+    /// [`Envelope::decode`] for bytes the caller already owns, which the
+    /// envelope keeps instead of copying (an envelope can be 4 MiB). The
+    /// checks and results are the same.
+    pub fn decode_vec(bytes: Vec<u8>) -> Result<Self, DecodeError> {
+        let parts = Self::parts(&bytes)?;
+        Ok(Self::assemble(bytes, parts))
+    }
+
+    /// The size check, the outer array and the header, as
+    /// [`Envelope::decode`] describes.
+    fn parts(bytes: &[u8]) -> Result<Parts, DecodeError> {
         if bytes.len() > MAX_ENVELOPE_LEN {
             return Err(DecodeError::TooLarge);
         }
         let (header_range, ciphertext_range, signature) = Self::layout(bytes)?;
         let header = EnvelopeHeader::decode(&bytes[header_range.clone()])?;
-        Ok(Self {
-            bytes: bytes.to_vec(),
+        Ok(Parts {
             header,
             header_range,
             ciphertext_range,
             signature,
         })
+    }
+
+    fn assemble(bytes: Vec<u8>, parts: Parts) -> Self {
+        Self {
+            bytes,
+            header: parts.header,
+            header_range: parts.header_range,
+            ciphertext_range: parts.ciphertext_range,
+            signature: parts.signature,
+        }
     }
 
     /// Reads the outer array, returning where the header and ciphertext are

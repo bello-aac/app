@@ -14,18 +14,20 @@
 //!
 //! | Module | Role |
 //! | --- | --- |
-//! | [`cbor`] | Strict deterministic CBOR (wire format sections 1.2 and 1.3) |
-//! | [`wire`] | Server-visible structures: log headers, access ops, wraps, envelope headers |
+//! | [`wire`] | Server-visible structures: log headers, access ops, wraps, envelope decoding |
 //! | [`rules`] | Genesis and append checks, and the access list rules |
 //! | [`state`] | What the server tracks per space |
 //! | [`store`] | Storage trait, in-memory and SQLite implementations |
 //! | [`service`] | The message layer: frames, authentication, requests |
 //! | [`net`] | TLS 1.3 and WebSocket transport, channel binding, notifications |
 //!
+//! The CBOR profile, the labelled hashes and envelope decoding come from the
+//! shared `bello-cbor`, `bello-crypto` and `bello-envelope` crates, so the
+//! server decodes and hashes with exactly the code clients use to judge it.
+//!
 //! The server never logs user content: request logs carry only the request
 //! type and outcome.
 
-pub mod cbor;
 pub mod clock;
 pub mod config;
 pub mod net;

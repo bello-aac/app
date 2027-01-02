@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
+use bello_cbor::Value;
 use bello_crypto::SpaceId as CryptoSpaceId;
 use bello_crypto::sign::{SignedPayload, SigningKey};
-use bello_server::cbor::{self, Value};
 use bello_server::wire::{
     AccessOp, AddOp, DeviceId, Flag, Hash32, KeyId, LogEntry, LogHeader, SpaceId, ed25519_key_id,
     entry_hash, sha256, wraps_hash,
@@ -135,7 +135,7 @@ pub struct Draft {
 pub fn wraps(n: usize) -> Vec<u8> {
     let mut ids: Vec<[u8; 16]> = (0..n).map(|_| random()).collect();
     ids.sort();
-    cbor::encode(&Value::Array(
+    bello_cbor::encode(&Value::Array(
         ids.into_iter()
             .map(|id| {
                 Value::Map(vec![
@@ -146,6 +146,7 @@ pub fn wraps(n: usize) -> Vec<u8> {
             })
             .collect(),
     ))
+    .unwrap()
 }
 
 impl Draft {
@@ -301,7 +302,7 @@ pub fn envelope(
     if kind == 3 {
         fields.push((12, Value::Uint(1)));
     }
-    let header_bytes = cbor::encode(&Value::Map(fields));
+    let header_bytes = bello_cbor::encode(&Value::Map(fields)).unwrap();
     let ciphertext = vec![0x5a; ciphertext_len];
     let signature = sender
         .content
@@ -319,7 +320,7 @@ pub fn envelope(
 
 /// A `LogEntry` as a CBOR value.
 pub fn entry_value(e: &LogEntry) -> Value {
-    cbor::decode(&e.encode()).unwrap()
+    bello_cbor::decode(&e.encode()).unwrap()
 }
 
 pub mod net {
@@ -461,7 +462,7 @@ pub mod net {
             assert_eq!(hello[0], Value::Uint(1));
             let mut m = hello[1].clone().into_map().unwrap();
             assert_eq!(m.required(1).unwrap(), Value::Array(vec![Value::Uint(1)]));
-            c.challenge = m.required(2).unwrap().into_array_bytes().unwrap();
+            c.challenge = m.required(2).unwrap().into_fixed().unwrap();
             c
         }
 
@@ -469,7 +470,7 @@ pub mod net {
         pub async fn recv(&mut self) -> Option<Value> {
             loop {
                 match self.ws.next().await? {
-                    Ok(Message::Binary(b)) => return Some(cbor::decode(&b).unwrap()),
+                    Ok(Message::Binary(b)) => return Some(bello_cbor::decode(&b).unwrap()),
                     Ok(Message::Close(_)) | Err(_) => return None,
                     Ok(_) => continue,
                 }
@@ -527,7 +528,10 @@ pub mod net {
             let id = self.next_id;
             self.next_id += 1;
             let frame = Value::Array(vec![Value::Uint(id), Value::Uint(kind), Value::Map(body)]);
-            let _ = self.ws.send(Message::binary(cbor::encode(&frame))).await;
+            let _ = self
+                .ws
+                .send(Message::binary(bello_cbor::encode(&frame).unwrap()))
+                .await;
             id
         }
 

@@ -10,7 +10,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bello_server::cbor::{self, Value};
+use bello_cbor::Value;
 use bello_server::rules::PROPOSAL_DELAY;
 use bello_server::status::Detail;
 use bello_server::store::SqliteStore;
@@ -685,11 +685,11 @@ async fn malformed_messages() {
     let (status, _) = a.append(&e).await;
     assert_eq!(status, 5);
     // A header with an unknown suite.
-    let mut v = cbor::decode(&log.entry(&admin, vec![]).header_bytes).unwrap();
+    let mut v = bello_cbor::decode(&log.entry(&admin, vec![]).header_bytes).unwrap();
     if let Value::Map(f) = &mut v {
         f[0].1 = Value::Uint(2);
     }
-    let bytes = cbor::encode(&v);
+    let bytes = bello_cbor::encode(&v).unwrap();
     let entry = Value::Array(vec![
         Value::Bytes(bytes),
         Value::Bytes(vec![0; 64]),
@@ -709,7 +709,8 @@ async fn malformed_messages() {
 
     // A frame that isn't [req-id, type, body] on the mailbox endpoint.
     let mut m = server.mailbox().await;
-    m.send_raw(cbor::encode(&Value::Array(vec![]))).await;
+    m.send_raw(bello_cbor::encode(&Value::Array(vec![])).unwrap())
+        .await;
     let (id, status, _) = m.response().await.unwrap();
     assert_eq!((id, status), (0, 5));
     assert!(m.is_closed().await);
@@ -863,7 +864,7 @@ async fn nameplates() {
     // A single claim.
     assert_eq!(m.request(24, vec![(1, Value::Uint(number))]).await.0, 3);
     // The mailbox works.
-    let id: [u8; 16] = mailbox.into_array_bytes().unwrap();
+    let id: [u8; 16] = mailbox.into_fixed().unwrap();
     assert_eq!(m.request(21, mbox_post(id, 0, b"offer")).await.0, 0);
 }
 

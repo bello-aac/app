@@ -6,7 +6,7 @@
 //! `docs/design/vectors/cbor.json` (set `BELLO_WRITE_VECTORS=1` to
 //! regenerate), plus property tests.
 
-use bello_cbor::{Error, MAX_DEPTH, Value, decode, encode};
+use bello_cbor::{Error, MAX_DEPTH, Value, Writer, decode, encode, encoded_len};
 use proptest::prelude::*;
 use serde_json::{Value as Json, json};
 
@@ -259,12 +259,29 @@ proptest! {
     }
 
     /// Arbitrary bytes never panic the decoder, and whatever it accepts
-    /// re-encodes to exactly the same bytes.
+    /// re-encodes to exactly the same bytes, whose length `encoded_len`
+    /// gives.
     #[test]
     fn accepted_bytes_are_canonical(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
         if let Ok(v) = decode(&bytes) {
+            prop_assert_eq!(encoded_len(&v), bytes.len());
             prop_assert_eq!(encode(&v).unwrap(), bytes);
         }
+    }
+
+    /// `encoded_len` is the length of the encoding, and a value written
+    /// through a `Writer`, whole or as raw parts, encodes as `encode` does.
+    #[test]
+    fn writer_and_encoded_len_agree_with_encode(v in value(), w in value()) {
+        let bytes = encode(&v).unwrap();
+        prop_assert_eq!(encoded_len(&v), bytes.len());
+        let mut writer = Writer::new();
+        writer.value(&v).unwrap();
+        prop_assert_eq!(writer.len(), bytes.len());
+        prop_assert_eq!(writer.into_bytes(), bytes.clone());
+        let mut pair = Writer::new();
+        pair.array(2).raw(&bytes).value(&w).unwrap();
+        prop_assert_eq!(pair.into_bytes(), encode(&Value::Array(vec![v, w])).unwrap());
     }
 
     /// Changing one byte of a canonical encoding gives either a rejection or

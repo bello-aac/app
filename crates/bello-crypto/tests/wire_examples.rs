@@ -36,14 +36,11 @@ fn section_16_1_padding_lengths() {
 
 #[test]
 fn section_16_2_key_id() {
-    let key = VerifyingKey::from_bytes(&hex32(
-        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-    ))
-    .unwrap();
-    assert_eq!(
-        hash::key_id_ed25519(&key).0.to_vec(),
-        hex::decode("82905c226dba1e5a368688bbbee13f32").unwrap()
-    );
+    let bytes = hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let key = VerifyingKey::from_bytes(&bytes).unwrap();
+    let expected = hex::decode("82905c226dba1e5a368688bbbee13f32").unwrap();
+    assert_eq!(hash::key_id_ed25519(&key).0.to_vec(), expected);
+    assert_eq!(hash::key_id_ed25519_bytes(&bytes).0.to_vec(), expected);
 }
 
 #[test]

@@ -14,10 +14,10 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use bello_crypto::sign::{Signature, SignedPayload, VerifyingKey};
+use bello_cbor::{MapReader, Value, Writer};
+use bello_crypto::sign::{SignedPayload, VerifyingKey};
 use subtle::ConstantTimeEq;
 
-use crate::cbor::{self, MapReader, Value, Writer};
 use crate::clock::Clock;
 use crate::config::{Config, RateLimiter, ip_key};
 use crate::rules::{self, verify_connection};
@@ -25,7 +25,8 @@ use crate::state::SpaceState;
 use crate::status::{Detail, Refusal, Status};
 use crate::store::{NewEnvelope, PurgePolicy, Store, StoreError, StoredEntry};
 use crate::wire::{
-    AccessOp, DeviceId, Envelope, Flag, Hash32, LogEntry, SpaceId, entry_hash, signing_key_value,
+    AccessOp, CLIENT_LIMITS, DeviceId, Flag, Hash32, LogEntry, SpaceId, decode_envelope,
+    entry_hash, sha256, write_signing_key,
 };
 
 /// Protocol versions this server speaks.
@@ -206,7 +207,7 @@ struct Request {
 /// Parses `[req-id, type, body]`. On failure returns the request id if it
 /// could be read (0 otherwise).
 fn parse_frame(bytes: &[u8]) -> Result<Request, u64> {
-    let v = cbor::decode(bytes).map_err(|_| 0u64)?;
+    let v = bello_cbor::decode_with_limits(bytes, CLIENT_LIMITS).map_err(|_| 0u64)?;
     let Value::Array(items) = v else {
         return Err(0);
     };
@@ -244,7 +245,7 @@ fn internal(_: StoreError) -> Refusal {
 }
 
 fn u16_id(v: Value) -> Result<[u8; 16], Refusal> {
-    Ok(v.into_array_bytes()?)
+    Ok(v.into_fixed()?)
 }
 
 /// The sync server's request handling.
@@ -425,7 +426,7 @@ impl Service {
         let version = body.required(1)?.into_uint()?;
         let space: SpaceId = u16_id(body.required(2)?)?;
         let device: DeviceId = u16_id(body.required(3)?)?;
-        let sig: [u8; 64] = body.required(4)?.into_array_bytes()?;
+        let sig: [u8; 64] = body.required(4)?.into_fixed()?;
         body.finish()?;
         if !PROTOCOL_VERSIONS.contains(&version) {
             return Err(Refusal::new(Status::Unsupported, Detail::Unsupported));
@@ -452,7 +453,7 @@ impl Service {
         let version = body.required(1)?.into_uint()?;
         let space: SpaceId = u16_id(body.required(2)?)?;
         let entry = LogEntry::from_value(body.required(3)?)?;
-        let sig: [u8; 64] = body.required(4)?.into_array_bytes()?;
+        let sig: [u8; 64] = body.required(4)?.into_fixed()?;
         let token = body.optional(5).map(Value::into_bytes).transpose()?;
         body.finish()?;
         if !PROTOCOL_VERSIONS.contains(&version) {
@@ -637,13 +638,16 @@ impl Service {
     }
 
     fn upload_envelope(&self, s: &Session, flag: Flag, mut body: MapReader) -> Handled {
-        let env = Envelope::from_value(body.required(1)?)?;
+        // Decoded by bello-envelope, as clients decode it (opening check 1);
+        // the checks after it are the honest server's extra ones (wire
+        // format 11.4, type 5).
+        let env = decode_envelope(body.required(1)?)?;
         body.finish()?;
-        let h = &env.header;
-        if h.space_id != s.space {
+        let h = env.header();
+        if h.space_id.0 != s.space {
             return Err(Refusal::malformed(Detail::WrongSpace));
         }
-        if h.sender != s.device {
+        if h.sender.0 != s.device {
             return Err(Refusal::unauthorised(Detail::SenderMismatch));
         }
         if !matches!(flag, Flag::Admin | Flag::Member) {
@@ -661,7 +665,7 @@ impl Service {
         if h.epoch != state.epoch {
             return Err(Refusal::new(Status::StaleEpoch, Detail::StaleEpoch));
         }
-        if h.epoch_key_id != state.epoch_key_id {
+        if h.epoch_key_id.0 != state.epoch_key_id {
             return Err(Refusal::malformed(Detail::EpochKeyId));
         }
         let max_seq = self
@@ -671,17 +675,15 @@ impl Service {
         if h.device_seq <= max_seq {
             return Err(Refusal::malformed(Detail::DeviceSeq));
         }
-        if h.log_seq > state.head_seq {
+        let log_seq = h.log_position.seq;
+        if log_seq > state.head_seq {
             return Err(Refusal::malformed(Detail::LogSeqAhead));
         }
-        if h.log_seq < state.epoch_started_seq {
+        if log_seq < state.epoch_started_seq {
             return Err(Refusal::malformed(Detail::EpochBeforeLogPosition));
         }
-        let named = self
-            .store
-            .entries(&s.space, h.log_seq, 1)
-            .map_err(internal)?;
-        if named.first().map(|e| entry_hash(&e.header_bytes)) != Some(h.log_hash) {
+        let named = self.store.entries(&s.space, log_seq, 1).map_err(internal)?;
+        if named.first().map(|e| entry_hash(&e.header_bytes)) != Some(h.log_position.entry_hash.0) {
             return Err(Refusal::malformed(Detail::LogHash));
         }
         let sender_key = state
@@ -689,23 +691,23 @@ impl Service {
             .map(|e| e.content_key)
             .ok_or(Refusal::unauthorised(Detail::NoLongerOnList))?;
         let payload = SignedPayload::Envelope {
-            header_hash: crate::wire::sha256(&env.header_bytes),
-            ciphertext_hash: env.ciphertext_hash,
+            header_hash: sha256(env.header_bytes()),
+            ciphertext_hash: sha256(env.ciphertext()),
         };
         let sig_ok = VerifyingKey::from_bytes(&sender_key)
-            .and_then(|k| k.verify(&payload, &Signature::from_bytes(&env.signature)))
+            .and_then(|k| k.verify(&payload, env.signature()))
             .is_ok();
         if !sig_ok {
             return Err(Refusal::malformed(Detail::BadEnvelopeSignature));
         }
         let used = self.store.bytes_used(&s.space).map_err(internal)?;
-        if used.saturating_add(env.bytes.len() as u64) > self.config.space_quota_bytes {
+        if used.saturating_add(env.as_bytes().len() as u64) > self.config.space_quota_bytes {
             return Err(Refusal::new(Status::QuotaExceeded, Detail::Quota));
         }
         // Count documents only when this envelope would start a new one.
         if !self
             .store
-            .has_document(&s.space, &h.document_id)
+            .has_document(&s.space, &h.document_id.0)
             .map_err(internal)?
             && self.store.document_count(&s.space).map_err(internal)? >= self.config.max_documents
         {
@@ -719,11 +721,11 @@ impl Service {
             .put_envelope(
                 &s.space,
                 &NewEnvelope {
-                    document_id: h.document_id,
-                    sender: h.sender,
+                    document_id: h.document_id.0,
+                    sender: h.sender.0,
                     device_seq: h.device_seq,
                     received_at: now,
-                    bytes: &env.bytes,
+                    bytes: env.as_bytes(),
                 },
             )
             .map_err(internal)?;
@@ -809,7 +811,7 @@ impl Service {
     }
 
     fn put_media(&self, s: &Session, flag: Flag, mut body: MapReader) -> Handled {
-        let address: Hash32 = body.required(1)?.into_array_bytes()?;
+        let address: Hash32 = body.required(1)?.into_fixed()?;
         let total = body.required(2)?.into_uint()?;
         let offset = body.required(3)?.into_uint()?;
         let part = body.required(4)?.into_bytes()?;
@@ -891,7 +893,7 @@ impl Service {
     }
 
     fn get_media(&self, s: &Session, mut body: MapReader) -> Handled {
-        let address: Hash32 = body.required(1)?.into_array_bytes()?;
+        let address: Hash32 = body.required(1)?.into_fixed()?;
         let offset = body.required(2)?.into_uint()?;
         let length = body.required(3)?.into_uint()?;
         body.finish()?;
@@ -923,9 +925,9 @@ impl Service {
             for e in &state.access {
                 let n = 5 + usize::from(e.log_key.is_some()) + usize::from(e.sponsor.is_some());
                 w.map(n).uint(1).bytes(&e.device_id).uint(2);
-                w.value(&signing_key_value(&e.content_key));
+                write_signing_key(w, &e.content_key);
                 if let Some(l) = &e.log_key {
-                    w.uint(3).value(&signing_key_value(l));
+                    write_signing_key(w.uint(3), l);
                 }
                 w.uint(4).uint(e.flag.code());
                 if let Some(sp) = &e.sponsor {
@@ -935,7 +937,8 @@ impl Service {
             }
             w.uint(2).array(state.proposals.len());
             for p in &state.proposals {
-                w.map(3).uint(1).value(&p.reference.to_value());
+                w.map(3).uint(1);
+                p.reference.write(w);
                 w.uint(2).uint(p.received_at).uint(3).uint(p.status.code());
             }
             w.uint(3).uint(state.head_seq);

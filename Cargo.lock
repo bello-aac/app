@@ -321,7 +321,9 @@ dependencies = [
 name = "bello-server"
 version = "0.0.0"
 dependencies = [
+ "bello-cbor",
  "bello-crypto",
+ "bello-envelope",
  "futures-util",
  "getrandom 0.4.4",
  "proptest",

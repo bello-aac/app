@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Envelope decoding never panics, anything it accepts re-encodes to exactly
-//! the input, and a decoded header re-encodes to its `header_bytes`.
+//! the input, a decoded header re-encodes to its `header_bytes`, and
+//! `decode_vec` gives the same result as `decode`.
 
 #![no_main]
 
@@ -11,7 +12,9 @@ use bello_envelope::Envelope;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(envelope) = Envelope::decode(data) {
+    let decoded = Envelope::decode(data);
+    assert_eq!(Envelope::decode_vec(data.to_vec()), decoded);
+    if let Ok(envelope) = decoded {
         assert_eq!(envelope.to_bytes(), data);
         assert_eq!(envelope.header().encode().unwrap(), envelope.header_bytes());
     }
