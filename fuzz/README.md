@@ -6,6 +6,7 @@
 | --- | --- |
 | `cbor_decode` | The CBOR profile decoder never panics, and anything it accepts re-encodes to the input. |
 | `envelope_decode` | Envelope decoding never panics, anything it accepts re-encodes to the input, and the decoded header re-encodes to `header_bytes`. |
+| `log_entry_decode` | Log entry and header decoding (shared by the sync server and clients) never panics, and anything it accepts re-encodes to the input. |
 | `envelope_open` | Opening never panics, at a receiver that matches `docs/design/vectors/envelope.json`, so seeding with those envelopes reaches every check. |
 
 ```sh

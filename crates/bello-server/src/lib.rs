@@ -21,9 +21,11 @@
 //! | [`service`] | The message layer: frames, authentication, requests |
 //! | [`net`] | TLS 1.3 and WebSocket transport, channel binding, notifications |
 //!
-//! The CBOR profile, the labelled hashes and envelope decoding come from the
-//! shared `bello-cbor`, `bello-crypto` and `bello-envelope` crates, so the
-//! server decodes and hashes with exactly the code clients use to judge it.
+//! The CBOR profile, the labelled hashes, envelope decoding, and the log's
+//! wire types and append rules come from the shared `bello-cbor`,
+//! `bello-crypto`, `bello-envelope` and `bello-log` crates, so the server
+//! decodes, hashes and judges log entries with exactly the code clients use
+//! to judge it.
 //!
 //! The server never logs user content: request logs carry only the request
 //! type and outcome.

@@ -576,6 +576,20 @@ fn delayed_demotion() {
         h.ops(&a3, vec![AccessOp::Execute(r)]),
         Err(Detail::ProposalTooEarly)
     );
+    // Clients run the same rules without the delay, which they can't
+    // check (wire format section 5.9): the early execute isn't a forgery.
+    let early = h.log.entry(&a3, vec![AccessOp::Execute(r)]);
+    assert!(
+        bello_log::rules::check_append(
+            &h.state,
+            &h.log.space,
+            &early,
+            h.now,
+            KeyLimits::default(),
+            bello_log::rules::Delay::Unchecked,
+        )
+        .is_ok()
+    );
     // Members can't execute an admin proposal.
     h.now += 1;
     assert_eq!(
