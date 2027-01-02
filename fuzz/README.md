@@ -10,6 +10,7 @@
 | `log_body_decode` | Log body decoding never panics, and anything it accepts re-encodes to the input. |
 | `log_append` | Appending a hostile entry to a small verified log (genesis and an added device) never panics, and a refused entry never advances the log. Seed it with `BELLO_FUZZ_SEED=corpus/log_append cargo +nightly fuzz run log_append -- -runs=1`, which writes a valid next entry, plus the log entry seeds. |
 | `envelope_open` | Opening never panics, at a receiver that matches `docs/design/vectors/envelope.json`, so seeding with those envelopes reaches every check. |
+| `media_strip` | Image metadata stripping never panics, and whatever it accepts strips again to the same bytes with nothing removed. Seed it with small images of each format. |
 
 ```sh
 cargo install cargo-fuzz

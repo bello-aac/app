@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The Bello AAC data model: chunk D1 (types and encoding) and chunk D2 (the
-//! vocabulary draft on Loro).
+//! The Bello AAC data model: chunk D1 (types and encoding), chunk D2 (the
+//! vocabulary draft on Loro) and chunk D3 (the media library).
 //!
 //! This crate implements `docs/design/data-model.md`; the byte-level rules
 //! are in `docs/design/data-model-wire-format.md`.
@@ -20,6 +20,7 @@
 //! | [`peer`] | Peer id derivation, sessions and the single-writer store lock |
 //! | [`record`] | Action records, the commit message of every change |
 //! | [`vocab`] | The vocabulary draft: entities, the action API, invariants 2 to 10, layout confirmations |
+//! | [`media`] | The media library: media items, metadata stripping, renditions and thumbnails, AI approval from history, sealing behind a trait |
 
 /// The wire format's deterministic CBOR profile. Re-exported because
 /// [`Encode`] and [`Decode`] work on its [`Value`](cbor::Value), and so that
@@ -32,6 +33,7 @@ pub mod deep;
 mod error;
 pub mod ids;
 pub mod invariants;
+pub mod media;
 pub mod peer;
 pub mod record;
 pub mod values;

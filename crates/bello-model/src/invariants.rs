@@ -29,6 +29,7 @@ use bello_cbor::MAX_DEPTH;
 
 use crate::deep::{DeepValue, DocumentRoots};
 use crate::ids::Id;
+use crate::media::check as media;
 use crate::values::{
     AREA_UNITS, Area, ImageRef, Lang, Licence, LocalText, MAX_PAD, Provenance, Rect,
 };
@@ -266,6 +267,13 @@ pub static REGISTRY: &[&Invariant] = &[
     &vocab::SUGGESTION_SETTLED,
     &vocab::LINK_TARGETS,
     &vocab::CELL_LABELLED,
+    &media::MEDIA_REFERENCES,
+    &media::MEDIA_DERIVED,
+    &media::MEDIA_RENDITION,
+    &media::MEDIA_FIELDS,
+    &media::MEDIA_SIZE,
+    &media::AI_MARKED,
+    &media::AI_APPROVED,
 ];
 
 /// One step of a path into a value.

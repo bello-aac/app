@@ -1,6 +1,6 @@
 [package]
 name = "bello-model"
-description = "Data model for Bello AAC: identifiers and value types, the deterministic published-state encoding, the state hash, the invariant framework and the vocabulary draft on Loro."
+description = "Data model for Bello AAC: identifiers and value types, the deterministic published-state encoding, the state hash, the invariant framework, the vocabulary draft and the media library on Loro."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,6 +21,19 @@ bello-crypto = { path = "../bello-crypto" }
 # CRDT for drafts (MIT). Pinned exactly: merge behaviour and the encoding must
 # not change silently (data model, "How the core uses Loro").
 loro = "=1.21.4"
+# Image decoding, resizing and encoding for renditions, thumbnails and the
+# re-encode fallback (MIT OR Apache-2.0). Pure Rust: JPEG (zune-jpeg), PNG,
+# GIF, WebP (image-webp) and BMP only; no default features, so no threads and
+# no C libraries. HEIC/HEIF pixels come from the platform (media::image).
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+# PNG chunk checksums for the rewritten eXIf chunk (MIT OR Apache-2.0). The
+# same version the png crate already uses.
+crc32fast = "=1.5.6"
+# zlib for PNG iCCP profiles, which are scrubbed (MIT OR Apache-2.0). The
+# same version the png crate already uses, with its pure-Rust backend.
+flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] }
+# Media keys inside MediaRef zeroize on drop.
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 hex = "=0.4.3"

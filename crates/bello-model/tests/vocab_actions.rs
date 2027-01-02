@@ -645,8 +645,17 @@ fn rule_10_is_checked_at_publish() {
         vec!["cell-labelled"]
     );
     assert!(s.draft.validate(Phase::Write, Some(&en())).is_empty());
-    // An image is enough, and so is being reserved.
-    c.image = Some(ImageRef::new(s.id()));
+    // An image is enough, and so is being reserved. (The image must be in
+    // the media library for the publish check to pass.)
+    let picture = s.id();
+    let entry = bello_model::media::CatalogEntry {
+        kind: bello_model::media::MediaKind::Image,
+        live: true,
+        original: true,
+    };
+    s.draft
+        .set_media(bello_model::media::MediaCatalog([(picture, entry)].into()));
+    c.image = Some(ImageRef::new(picture));
     s.draft.edit_cell(blank, c).unwrap();
     assert!(s.draft.validate(Phase::Publish, Some(&en())).is_empty());
     let spot = CellRef {

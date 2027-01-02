@@ -9,7 +9,10 @@
 //! `{"v":1,"a":"cell.hide","items":["..."],"note":"for swimming"}`. An
 //! action split over several commits carries `"part":[i,n]`, counting from 1.
 //! Keys are always written in the order `v`, `a`, `items`, `note`, `part`,
-//! and `items` and `note` are left out when empty. Records describe what a
+//! and `items` and `note` are left out when empty. `items` is also left out
+//! when it holds more than [`MAX_RECORD_ITEMS`] Ids: Loro repeats the record
+//! in every stored change of a commit, so a large action listing every item
+//! would multiply its size. Records describe what a
 //! person did, for history; operations are the truth, and a record is never
 //! used for a decision.
 //!
@@ -25,6 +28,9 @@ use crate::ids::Id;
 
 /// The record format version.
 pub const RECORD_VERSION: u32 = 1;
+
+/// The most items a record lists; a record about more leaves `items` out.
+pub const MAX_RECORD_ITEMS: usize = 32;
 
 /// A description of one user action, or of one part of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,12 +58,12 @@ impl ActionRecord {
 
     /// The record as the compact JSON commit message.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(32 + 29 * self.items.len());
+        let mut out = String::with_capacity(32 + 29 * self.items.len().min(MAX_RECORD_ITEMS));
         out.push_str("{\"v\":");
         out.push_str(&RECORD_VERSION.to_string());
         out.push_str(",\"a\":");
         push_json_string(&mut out, self.action);
-        if !self.items.is_empty() {
+        if !self.items.is_empty() && self.items.len() <= MAX_RECORD_ITEMS {
             out.push_str(",\"items\":[");
             for (i, id) in self.items.iter().enumerate() {
                 if i > 0 {
@@ -118,6 +124,8 @@ mod tests {
         );
         let bare = ActionRecord::new("board.edit", vec![]);
         assert_eq!(bare.to_json(), r#"{"v":1,"a":"board.edit"}"#);
+        let many = ActionRecord::new("trash", vec![Id([1; 16]); MAX_RECORD_ITEMS + 1]);
+        assert_eq!(many.to_json(), r#"{"v":1,"a":"trash"}"#);
         let ctl = ActionRecord {
             note: Some("\u{1}".into()),
             ..bare

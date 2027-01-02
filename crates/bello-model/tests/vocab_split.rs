@@ -79,7 +79,7 @@ fn the_fixture_splits_into_parts_under_the_limit() {
 }
 
 #[test]
-fn a_large_import_with_long_records_stays_under_the_limit() {
+fn a_large_import_leaves_items_out_of_its_records_and_stays_under_the_limit() {
     // add_many lists every page in its record, which Loro repeats in each
     // stored change; the split accounts for it.
     let fixture = generate(120, 5_000, 8);
@@ -116,7 +116,8 @@ fn a_large_import_with_long_records_stays_under_the_limit() {
     }
     assert!(spans.len() > 1);
     for (span, message) in &spans {
-        assert!(message.len() > 120 * 26);
+        // 120 pages are more than a record lists (MAX_RECORD_ITEMS).
+        assert!(!message.contains("items"), "{message}");
         let bytes = d.export_spans(&[*span]).len();
         assert!(bytes <= MAX_COMMIT_BYTES, "{bytes}");
     }

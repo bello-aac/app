@@ -99,15 +99,15 @@ fn same_zone_fields(a: &Zone, b: &Zone) -> bool {
 
 /// Bytes charged for each field or entry written, on top of its key and
 /// value: Loro's per-operation encoding is far smaller.
-const OP: usize = 32;
+pub(crate) const OP: usize = 32;
 /// Bytes charged for each container created.
-const CONTAINER: usize = 64;
+pub(crate) const CONTAINER: usize = 64;
 /// Loro stores a commit as changes of about this many bytes each, and
 /// repeats the commit message in every change.
 pub(crate) const LORO_BLOCK: usize = 4096;
 
 /// An upper bound on the encoded size of a plain value.
-fn vsize(v: &LoroValue) -> usize {
+pub(crate) fn vsize(v: &LoroValue) -> usize {
     match v {
         LoroValue::Null | LoroValue::Bool(_) => 1,
         LoroValue::I64(_) | LoroValue::Double(_) => 10,
@@ -119,15 +119,15 @@ fn vsize(v: &LoroValue) -> usize {
     }
 }
 
-fn field<T: LoroConv>(key: &str, v: Option<&T>) -> usize {
+pub(crate) fn field<T: LoroConv>(key: &str, v: Option<&T>) -> usize {
     v.map_or(0, |v| OP + key.len() + vsize(&v.to_loro()))
 }
 
-fn flag(key: &str, b: bool) -> usize {
+pub(crate) fn flag(key: &str, b: bool) -> usize {
     if b { OP + key.len() + 1 } else { 0 }
 }
 
-fn text(t: &LocalText) -> usize {
+pub(crate) fn text(t: &LocalText) -> usize {
     t.0.iter()
         .map(|(l, s)| OP + l.as_str().len() + s.len() + 5)
         .sum()
@@ -273,7 +273,7 @@ fn not_found(what: &str) -> LoroError {
     LoroError::NotFoundError(what.into())
 }
 
-fn entity_map(parent: &LoroMap, id: &Id) -> LoroResult<LoroMap> {
+pub(crate) fn entity_map(parent: &LoroMap, id: &Id) -> LoroResult<LoroMap> {
     child_map(parent, &id.to_base32())
 }
 
@@ -286,7 +286,7 @@ fn child_map(parent: &LoroMap, key: &str) -> LoroResult<LoroMap> {
 
 /// The map container for entity `id` in `parent`: the existing one, or a new
 /// one with the nested map containers `children`.
-fn open_or_create(
+pub(crate) fn open_or_create(
     parent: &LoroMap,
     id: &Id,
     exists: bool,
@@ -303,7 +303,7 @@ fn open_or_create(
 }
 
 /// Writes a plain value field if it changed; `None` deletes the key.
-fn set<T: LoroConv + PartialEq>(
+pub(crate) fn set<T: LoroConv + PartialEq>(
     m: &LoroMap,
     key: &str,
     old: Option<&T>,
@@ -324,7 +324,7 @@ fn set<T: LoroConv + PartialEq>(
     }
 }
 
-fn set_flag(m: &LoroMap, key: &str, old: Option<bool>, new: bool) -> LoroResult<()> {
+pub(crate) fn set_flag(m: &LoroMap, key: &str, old: Option<bool>, new: bool) -> LoroResult<()> {
     let t = true;
     let o = old.and_then(|b| b.then_some(&t));
     set(m, key, o, new.then_some(&t))
@@ -349,7 +349,7 @@ fn set_entries<K: AsRef<str> + Ord, V: LoroConv + PartialEq>(
     Ok(())
 }
 
-fn set_local_text(
+pub(crate) fn set_local_text(
     parent: &LoroMap,
     key: &str,
     old: Option<&LocalText>,

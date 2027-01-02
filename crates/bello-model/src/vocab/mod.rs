@@ -32,7 +32,7 @@ pub mod layout;
 pub mod model;
 pub mod read;
 pub mod value;
-mod write;
+pub(crate) mod write;
 
 pub use draft::{ActionError, LoadError, MAX_COMMIT_BYTES, VocabularyDraft};
 pub use layout::LayoutImpact;
