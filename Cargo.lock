@@ -183,6 +183,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bello-model"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "proptest",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
