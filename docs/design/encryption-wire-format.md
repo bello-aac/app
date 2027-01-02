@@ -259,6 +259,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/render/v1` | `H(label \|\| 0x00 \|\| enc([VoiceChoice, lang, speech text]))`, the render key of rendered speech | new; [data model](data-model.md#voice-document) |
 | `bello/link-id/v1` | `H(label \|\| 0x00 \|\| link id \|\| library id)[0..16]`, the local id of an item adopted from a library space | new; [data model](data-model.md#link-library-spaces) |
 | `bello/verdicts/v1` | `H(label \|\| 0x00 \|\| space id \|\| u64(head seq) \|\| head entry hash \|\| v(0) \|\| ... \|\| v(head seq))`, where `v(s)` is one byte for the entry at seq `s`: 1 valid, 2 no-op by a non-member signer, 3 no-op invalid by a member. The verdict digest two devices compare to confirm a join whose key history chain passed over an epoch (encryption.md, receiving epoch keys, rule 7); compared in full, through the "check this device is up to date" scan | new |
+| `bello/kit-record/v1` | `H(label \|\| 0x00 \|\| space id \|\| u64(head seq) \|\| verdict digest)[0..2]` | 10.3; new |
 | `bello/state/v1` | `H(label \|\| 0x00 \|\| enc(document deep value))`, the document state hash | new; [data model](data-model.md#encoding-published-states-and-hashes) |
 
 ### 4.5 AEAD associated data
@@ -647,12 +648,23 @@ A decryptor rejects a blob whose length does not match field 3, a segment that f
 All QR codes that Bello reads use byte mode and hold one CBOR item:
 
 ```cddl
-QrPayload = PairingQr / KitQr / InviteConfirmQr
+QrPayload = PairingQr / KitQr / InviteConfirmQr / UpToDateQr
 PairingQr       = [1, PairingQrBody]
 KitQr           = [2, kit_bytes: bstr, checksum: bstr .size 4]      ; section 10.1
 InviteConfirmQr = [3, InviteConfirmBody]                            ; section 9.6
-; 4 is reserved for the "check this device is up to date" scan
+UpToDateQr      = [4, UpToDateBody]                                 ; "check this device is up to date"
+
+UpToDateBody = {
+  1: space-id,
+  2: device-id,              ; the displaying device
+  3: uint,                   ; its verified head seq
+  4: hash32,                 ; its verified head entry hash
+  5: hash32,                 ; its verdict digest at that head (section 4.4)
+  6: 1 / 2,                  ; its join state: 1 joined (passed over no epoch, or confirmed), 2 needs confirmation
+}
 ```
+
+The scanning device compares heads and digests (encryption.md, receiving epoch keys, rule 7). It uses a body to confirm its own join only if field 6 is 1 and fields 3 and 4 equal its own verified head. The fields are not authenticated beyond the in-person scan, which is the channel. Chunk 8 (pairing) builds and reads this QR.
 
 ```cddl
 PairingQrBody = {
@@ -892,7 +904,9 @@ Kit = {
 KitSpace = {
   1: space-id,
   2: hash32,                 ; genesis entry hash
+  3: JoinRecord,             ; the printing device's verdict digest, for confirming joins (encryption.md, receiving epoch keys, rule 7)
 }
+JoinRecord = [head_seq: uint, verdict_digest: hash32]   ; section 4.4, at the head the printing device had verified
 
 kit_bytes = enc(Kit)
 checksum  = H("bello/kit/v1" || 0x00 || kit_bytes)[0..4]
@@ -921,7 +935,14 @@ c    = H("bello/kit-space/v1" || 0x00 || space id || genesis hash[0..16])[0..2]
 line = base32(space id || genesis hash[0..16] || c)     ; 34 bytes, 55 characters
 ```
 
-Base32 is the RFC 4648 section 6 alphabet, uppercase, without padding, printed in groups of five separated by spaces. Readers ignore spaces and hyphens and accept lowercase. A kit rebuilt from words, the printed server origin and space lines has only a 16-byte genesis prefix per space; the device accepts a genesis entry whose hash starts with that prefix.
+Each space line is followed by its record line:
+
+```
+r       = H("bello/kit-record/v1" || 0x00 || space id || u64(head seq) || verdict digest)[0..2]
+record  = base32(u64(head seq) || verdict digest || r)   ; 42 bytes, 68 characters
+```
+
+Base32 is the RFC 4648 section 6 alphabet, uppercase, without padding, printed in groups of five separated by spaces. Readers ignore spaces and hyphens and accept lowercase. A kit rebuilt from words, the printed server origin and space lines has only a 16-byte genesis prefix per space; the device accepts a genesis entry whose hash starts with that prefix. The record lines restore each space's `JoinRecord` in full. Chunk 10 (the kit) prints and reads both lines.
 
 ### 10.4 Recovery keys
 
@@ -1206,6 +1227,7 @@ The design is silent on these. They are choices made here, for review; none chan
   - Wraps are derandomized with the new label `bello/wrap-seed/v1` (section 5.3), so every holder of the epoch key checks every wrap. This is what makes a corrupted wrap decidable alike on every device: the design said nothing about wrap contents, and with random encapsulations only the recipient can tell that its wrap is bad, so a member could stall one device, or every device at once by corrupting all the wraps of an entry starting an epoch, and no rule could classify the entry the same way everywhere.
   - A wrap is checked against its derivation whenever the device holds the body epoch key; a device that had to open its own wrap and found it bad classifies the entry as invalid by a member without reading the body (section 5.3). Invalidity reason `wraps` in both cases.
   - A joining device walks the chain from its first wrap before replaying, and treats an entry starting an epoch the chain passes over, for which it holds no key, as a no-op with reason `unreadable`. Without this, every device joining after an invalid entry that started an epoch would stop at that entry for good: the chain links only valid epochs, so the entry's key reaches no later member. The device can't check a passed-over entry, and a valid first wrap doesn't make the chain trustworthy: a member able to start an epoch and add a device can sign a rotate whose link skips a valid epoch and add the device under it, and then the new device judges the log differently from every other device. No rule inside the protocol can catch this, since the device holds no key for the skipped entry. So a device whose chain passed over any epoch alerts, acts on nothing until a user confirms its verdict digest (section 4.4) against another member's, and the threat model states the limitation (encryption.md's [receiving epoch keys](encryption.md#receiving-epoch-keys), rule 7). Stopping at the entry instead would let the same member stall every later joiner for good.
+  - Confirming a join that passed over epochs (encryption.md, receiving epoch keys, rule 7) has three sources, all checked the same way: a record `[head seq, verdict digest]` confirms if this device's own verdict digest at that seq is equal and the seq is at or above every entry that started a passed-over epoch. The sources are a scan from a joined device at the same head (section 8.1), the kit's `JoinRecord` (section 10.1) and the device's own stored record after a restart. A scan from a device that isn't joined is refused, so two misled devices can't confirm each other; a scan at another head is reported separately from a differing digest, so the app asks both devices to sync and scan again.
   - Keys are held by `(epoch, epoch_key_id)`, never by epoch alone, so a key taken from an entry that later proves a forgery can only ever decrypt what its commitment names. A key is offered for envelopes, and entries are built, only under rule 5 (provisional keys), which covers reaching the anchored head and, after a chain that passed over epochs, a confirmed join (rule 7). The key history link of a built entry is always recomputed from the log at the head, never taken from the body given, so a rebuild after a lost compare-and-swap can't carry a stale one.
   - The signer of an entry starting an epoch keeps the new key only inside the entry; it reads the key back from its own wrap once the entry is verified. Rebuilding after a lost compare-and-swap builds from the body again with a fresh key and a key history link as of the new head; an automatic rotate is dropped as moot once an epoch with a trusted key is in effect.
   - A device removed by an entry has no wrap in it and stops at that entry: it holds no key for anything sealed afterwards.
