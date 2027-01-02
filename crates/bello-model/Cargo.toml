@@ -1,6 +1,6 @@
 [package]
 name = "bello-model"
-description = "Data model for Bello AAC: identifiers and value types, the deterministic published-state encoding, the state hash and the invariant framework."
+description = "Data model for Bello AAC: identifiers and value types, the deterministic published-state encoding, the state hash, the invariant framework and the vocabulary draft on Loro."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,8 +16,20 @@ workspace = true
 # The same version bello-crypto pins. Used only for the state hash until
 # bello-crypto exposes its typed hash labels.
 sha2 = { version = "=0.11.3", default-features = false }
+# CRDT for drafts (MIT). Pinned exactly: merge behaviour and the encoding must
+# not change silently (data model, "How the core uses Loro").
+loro = "=1.21.4"
 
 [dev-dependencies]
+# Cross-checks peer derivation and the state hash label against bello-crypto's
+# typed hash helpers.
+bello-crypto = { path = "../bello-crypto" }
 hex = "=0.4.3"
 proptest = "=1.12.0"
 serde_json = "=1.0.158"
+
+# A plain benchmark binary: `cargo bench -p bello-model --bench vocab`. Not
+# part of `cargo test`.
+[[bench]]
+name = "vocab"
+harness = false

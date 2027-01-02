@@ -5,8 +5,8 @@
 //! The Loro deep value mapping and the state hash.
 //!
 //! [`DeepValue`] mirrors the values a Loro document's deep value holds,
-//! without depending on Loro; chunk D2 converts from `loro::LoroValue` by
-//! walking the document's containers, so that a container type Bello doesn't
+//! independently of Loro; [`crate::crdt`] converts a Loro document by
+//! walking its containers, so that a container type Bello doesn't
 //! use (text, tree, counter) arrives here as
 //! [`DeepValue::UnsupportedContainer`] rather than as the plain value Loro's
 //! own deep value would turn it into.
@@ -63,10 +63,10 @@ impl DocumentType {
     /// The document's schema root containers, each a Loro map, in the order
     /// the data model lists them.
     ///
-    /// The data model also lists root-level values (`default_template`,
-    /// `default_preset`, `handover_preset`, `prompt_voice`). Loro roots are
-    /// containers, so chunk D2 decides where those values live and extends
-    /// these lists if it gives them roots of their own.
+    /// Loro roots are containers, so the root-level values the data model
+    /// lists (`default_template` in the calendar, `default_preset` and
+    /// `handover_preset` in settings, `prompt_voice` in voice) live in a
+    /// `values` root map of their document, under those names.
     pub fn roots(self) -> &'static [&'static str] {
         match self {
             DocumentType::Vocabulary => &["meta", "board", "pages", "zones", "links", "used_by"],
@@ -77,9 +77,12 @@ impl DocumentType {
                 "week_plan",
                 "overrides",
                 "view",
+                "values",
             ],
-            DocumentType::Settings => &["meta", "profile", "presets", "devices", "team", "partner"],
-            DocumentType::Voice => &["meta", "voices", "pronunciations", "renders"],
+            DocumentType::Settings => &[
+                "meta", "profile", "presets", "devices", "team", "partner", "values",
+            ],
+            DocumentType::Voice => &["meta", "voices", "pronunciations", "renders", "values"],
             DocumentType::MediaLibrary => &["meta", "items"],
         }
     }
@@ -87,9 +90,10 @@ impl DocumentType {
 
 /// A document's root containers as read from Loro, with its type.
 ///
-/// Chunk D2 fills `roots` by walking every root container in the Loro
-/// document (not Loro's own deep value, which flattens text and counter
-/// containers), stopping with [`StateError::TooDeep`] at level 17.
+/// [`crate::crdt::document_roots`] fills `roots` by walking every root
+/// container in the Loro document (not Loro's own deep value, which flattens
+/// text and counter containers), stopping with [`StateError::TooDeep`] at
+/// level 17.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentRoots {
     /// The document type, from the directory.

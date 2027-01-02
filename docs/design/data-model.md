@@ -85,7 +85,7 @@ What Bello gives up: Automerge's built-in view of concurrent values. Bello needs
 | Rule | Reason |
 | --- | --- |
 | Pin `loro` to an exact version in `Cargo.toml`; upgrades are their own pull requests with round-trip tests on stored fixtures | Encoding and merge behaviour must not change silently, and acceptance must be identical on every device |
-| Every user action is one or more commits, each with at most 1 MiB of encoded updates. The core disables change merging (`set_change_merge_interval`; chunk D2 confirms the value that disables it, since docs.rs documents none) and exports by ID span | An envelope never splits or extends a change, and every envelope fits the size limit ([sizes](#envelope-sizes)) |
+| Every user action is one or more commits, each with at most 1 MiB of encoded updates. The core disables change merging with `set_change_merge_interval(-1)` and exports by ID span ([details confirmed in chunk D2](#loro-details-confirmed-in-chunk-d2)) | An envelope never splits or extends a commit, and every envelope fits the size limit ([sizes](#envelope-sizes)) |
 | Each commit carries an **action record** as its commit message (`set_next_commit_message`): compact JSON such as `{"v":1,"a":"cell.hide","items":["..."],"note":"for swimming"}`. An action split over several commits carries `"part":[i,n]` | History shows what a person did, and intent notes travel with the edit. Operations are the truth; the record is a description and is never used for a decision |
 | `set_record_timestamp(true)` | Change times for display, retention and the live-add date rule. They come from device clocks, inside signed envelopes, and are never used for ordering or acceptance |
 | Labels and other short strings are plain string values, not `LoroText` | Character merging of "cat" and "dog" gives nonsense; a label is replaced whole |
@@ -94,6 +94,22 @@ What Bello gives up: Automerge's built-in view of concurrent values. Bello needs
 | Each local commit is persisted durably before it is exported | A crash can't lose a commit that was sealed |
 | Only one process writes a space's local store at a time, enforced by a file lock; app extensions, widgets and second windows read only or go through that process | Two writers can't share a peer id |
 | Peer ids are derived, never random ([peer binding](#peer-binding-and-attribution)) | Attribution and equivocation checks |
+
+### Loro details confirmed in chunk D2
+
+Chunk D2 checked these points in the Loro 1.21.4 source and confirms each with a test in `crates/bello-model/tests/loro_confirmations.rs`, so an upgrade that changes one fails there first.
+
+1. **Change merging.** Loro merges a local commit into the previous change when both carry the same commit message and their timestamps differ by at most the merge interval, in seconds. Timestamps never decrease, so the default (1000) and 0 both merge, and only a negative interval disables merging; the core uses -1. The interval is a runtime setting that Loro doesn't store, so the core applies it, with `set_record_timestamp(true)`, to every document it creates or loads, before any import or commit.
+2. **Merging on import.** Whatever the receiver's interval, Loro merges a peer's consecutive imported changes whose messages are equal and whose timestamps fall in the same second. No operation or ID span is lost, and a snapshot keeps changes as they were stored. Two identical actions in the same second (a double tap) may therefore show as one change in another device's history. Change payloads are checked by ID span, never by change boundaries.
+3. **Commits and changes.** Loro stores a commit larger than its 4 KiB block size as several consecutive changes with the same message. A Loro change is therefore not a commit: the core splits actions into commits, tracks each commit by its ID span (the version vector before and after it), and seals whole commits. Distinct parts of a split action carry distinct records (`"part":[i,n]`), so they stay apart.
+4. **Reserved peer ids.** `set_peer_id` refuses `u64::MAX`, which Loro uses to mean "no peer", and Loro uses `u64::MAX - 2` as a placeholder element id when it replays movable-list moves during import. No other value is reserved. Bello treats the top 256 values as reserved, to keep a margin for any future sentinel ([peer binding](#peer-binding-and-attribution)).
+5. **Roots on access.** Loro creates a root container the moment anything accesses it by name: `get_map`, `get_text` and the like, and also `get_container` with a root id (`has_container` is true for every root id). A snapshot carries every root its document holds, even an empty one; an update export carries only roots with operations. So the core touches only its document type's schema roots, and only as maps, and the state hash walker lists the roots Loro holds (`get_value`) instead of accessing any by name. An empty text root accessed by mistake would travel in a snapshot and count as content in an unknown root, making the snapshot fail verification while a rebuild from changes succeeds.
+6. **Walking the roots.** The walker builds the deep value from containers, reporting text, tree, counter and unknown containers instead of flattening them, and stops at level 17. When every root name has one kind (see 8), its output depends only on the document's state, and map keys are sorted, so every device gets the same deep value; a test checks that a rebuild from updates and an import from a snapshot give the same state hash.
+7. **Container kinds.** The state hash doesn't cover container kinds, so the vocabulary reader checks every container's kind against the schema, and a snapshot whose containers differ in kind from the schema is refused on import.
+
+8. **Roots sharing a name.** Loro identifies a root by name and kind, but `get_value` lists roots by name: when two roots share a name with different kinds, it keeps the last registered one unless that one is empty, and registration follows import order. A map root `pages` from one device and a list root `pages` from another therefore give an invalid document (`root-kind`) in one import order and a valid one in the other. The deep value, and so the state hash, is defined only when every root name has one kind. So every root any operation touches must be one of the document type's schema roots, of kind map:
+   - **Receiving (chunk D4).** For each imported span, `get_changed_containers_in(span)` lists the containers its operations touch. An envelope that touches any root other than a schema root of kind map is quarantined. This includes the synthetic roots behind Loro's mergeable child containers (`ensure_mergeable_*`), which `get_value` hides.
+   - **Snapshots.** Loading a full snapshot runs the same check over the whole history (`crdt::check_roots`, used by the vocabulary draft's snapshot loader from chunk D2). Snapshot verification in chunk D10 applies it too; a shallow snapshot's trimmed history needs another way to check, so chunk D2 refuses shallow snapshots for now.
 
 ## Spaces and documents
 
@@ -304,6 +320,8 @@ Root containers:
 | 12 | Word form modifier: apply a form to the next word | `tag` | `ext_bello_action: form`; `:past`, `:ing`, `:er`, `:est` on import |
 | 13 | Unknown OBF action, preserved and ignored | `raw` (string) | as imported, for example `:suggestion` |
 
+**In the draft** (chunk D2), pages, zones and cells are map containers keyed by their Id in base32, with fields named as above. LocalText fields and the `cells`, `zones`, `scan_groups`, `forms`, `obf` and `board.schemes` collections are nested map containers, all created with their entity in the same commit, so two devices never create the same container concurrently (Loro would keep only one). `board.page_order` is a movable list of page Ids. Other fields are plain values: an enumerated value as its name, an action as a list starting with its tag (`[1]`, `[3, page, "go"]`, `[11, "abc"]`), Rect and Area as lists of integers, and small structures (ImageRef, Provenance, WordForm and so on) as maps keyed by field name. An absent field means null, empty or false, and a change that clears a field deletes its key.
+
 Quick phrases are cells with the speak-now action, usually on a phrases page reached from the right-hand column. "Save this message" from the message bar adds a speak-now cell to the phrases page's next empty position, as a draft.
 
 **Zone** (a fixed region placed on pages; cells in it sit at the same place on every page that includes it):
@@ -366,6 +384,8 @@ Root containers:
 | `overrides` | Map of occurrence key to Override | One-off changes to template occurrences |
 | `view` | Map | Calendar view settings (below) |
 
+Loro roots are containers, so root-level values such as `default_template` live in the draft in a `values` root map, under their own names. The published state still keys them by their position in this table.
+
 **Event**:
 
 | # | Field | Type | Notes |
@@ -420,6 +440,8 @@ Root containers:
 | `team` | Map of AuthorId (hex) to value `{photo: ImageRef or null, relationship: string or null}` | For the communicator's own view of their team |
 | `partner` | Map | `usage_logging` (bool, default false), `remote_modeling` ("off", "ask" or "standing"; default "ask") |
 
+In the draft, `default_preset` and `handover_preset` live in a `values` root map, as for the calendar.
+
 **Preset**: `name` (LocalText), and one nested Map per group, so edits to different settings merge cleanly. In published states each group is a map keyed by the field's 1-based position within its group in the table below. Defaults are starting values for chunk D8; the product may change defaults, not ranges.
 
 | Group | Field | Type and range | Default |
@@ -471,6 +493,8 @@ Root containers:
 | `pronunciations` | Map of Id to value `{lang, written, spoken, whole_word, case_sensitive}` | `spoken` is a respelling the engine reads |
 | `renders` | Map of render key (hex) to value `{media: Id}` | Rendered speech audio, so a button sounds identical everywhere |
 
+In the draft, `prompt_voice` lives in a `values` root map, as for the calendar.
+
 **Render key**: `SHA-256("bello/render/v1" || 0x00 || enc([VoiceChoice, lang, speech text]))`, with VoiceChoice encoded as a map keyed 1 to 6 in the order above, and the speech text being the text after pronunciation substitutions. Changing one pronunciation therefore invalidates only the renders whose text it affects.
 
 **Who decides the audio.** A voice publish includes a render only if the change that wrote its `renders` entry was signed by a device of an author who could publish at that change's position. The publishing device renders, before sealing, every missing or untrusted render that the published vocabulary needs. So an editor without publish rights can't change what the communicator hears. Communicator devices render locally whatever is missing from the published index. Recordings on cells (`audio`) are ordinary content that the publisher sees and hears in the summary.
@@ -517,7 +541,9 @@ peer = u64 from the first 8 bytes, big-endian, of
        SHA-256("bello/crdt-peer/v1" || 0x00 || space id || document id || sender device id || u64(session))
 ```
 
-`session` is a counter the device keeps for each document. The device reuses its current session while its local store shows a clean shutdown and moves to the next value, persisted before the first commit, after an unclean shutdown or whenever the local store can't prove continuity. Loro warns that two concurrent writers must never share a peer id; one local store per device, commits persisted before export, and a new session after any doubt guarantee that. Sessions stay few (typically one per document per device for years), which keeps version vectors small; chunk D2 measures peer count in its benchmark. If a derived value is one Loro reserves (docs.rs documents none; chunk D2 confirms), the device skips to the next session.
+`session` is a counter the device keeps for each document. The device reuses its current session while its local store shows a clean shutdown and moves to the next value, persisted before the first commit, after an unclean shutdown or whenever the local store can't prove continuity. Loro warns that two concurrent writers must never share a peer id; one local store per device, commits persisted before export, and a new session after any doubt guarantee that. Sessions stay few (typically one per document per device for years), which keeps version vectors small: in chunk D2's benchmark, 10 devices with 5 sessions each (51 peers) added 39 KiB to the 1.7 MiB snapshot of the 5,000-cell fixture, including their edits. Loro reserves `u64::MAX` and uses `u64::MAX - 2` internally; Bello treats the top 256 values (`u64::MAX - 255` and above) as reserved. A device whose derived peer for a session would be reserved skips to the next session, and a receiver treats a change payload that lists such a session as failing check 2 below.
+
+Only one process writes a space's local store: it holds an exclusive lock on a `write.lock` file in the store's directory for as long as it is open. Each document's session record (the session number and whether it was shut down cleanly) is written durably, by writing a temporary file, syncing it and renaming it, before the session's first commit. A missing record starts at session 0; a record that can't be read stops writing until the store is recovered, because the device can no longer prove which sessions it used.
 
 On receipt, after the envelope layer has accepted the envelope and decrypted it, the core checks:
 
@@ -569,7 +595,7 @@ SnapshotPayload = {
 
 ### Envelope sizes
 
-The wire format limits an encoded envelope to 4 MiB. Estimates for the test fixtures (a 5,000-cell board set over 120 pages, a year of calendar, 2,000 media items), to be measured in chunk D2:
+The wire format limits an encoded envelope to 4 MiB. Estimates for the test fixtures (a 5,000-cell board set over 120 pages, a year of calendar, 2,000 media items), with chunk D2's measurements of the vocabulary fixture below the table:
 
 | Item | Estimate | Rule that keeps it under the limit |
 | --- | --- | --- |
@@ -577,6 +603,8 @@ The wire format limits an encoded envelope to 4 MiB. Estimates for the test fixt
 | A large action (copy in, library adoption, import) | Up to several MiB of updates | Split into commits of at most 1 MiB each (one action record in parts); each envelope carries whole commits up to 3 MiB |
 | Full snapshot of the vocabulary with history | 1 to 4 MiB | Falls back to a shallow snapshot when the full one would exceed 3.5 MiB |
 | Vocabulary publish: state (zstd) plus 2,000 media records | About 150 KiB plus 250 KiB | A publish whose padded payload would exceed 4 MiB is refused with an explanation; the fixture leaves about ten times headroom |
+
+Chunk D2 measured the vocabulary fixture (`cargo bench -p bello-model --bench vocab`): a typical action's updates are about 170 bytes (a relabel, a hide, a move) and a new 42-cell page about 7.4 KiB; creating the whole fixture as one action took 17 commits of 16 to 53 KiB each; all updates together are 857 KiB, the full snapshot 1.7 MiB and a state-only snapshot 1.2 MiB. The split uses an upper bound on each item's encoded size that counts every string, with generous overheads, plus the commit message once per 4 KiB, because Loro repeats it in each stored change. A part closes at 256 KiB of that bound, and a single item whose bound exceeds 1 MiB refuses the action before anything is written. Calendar, media and publish sizes are measured by the chunks that build them.
 
 This design therefore keeps the 4 MiB limit. If chunk D2's measurements show publishes above 1 MiB for the fixture, the limit is revisited in the wire format before encryption chunk 4 is built.
 
@@ -756,6 +784,7 @@ When the person resolving is neither author, the UI shows names in place of "min
 A learned word never moves except by an explicit author action. An **established** cell is one that is visible or hidden in the latest accepted publish. Its **on-screen positions** are its absolute rectangles on every page where it appears, as the [render model](#render-model) computes them: a page cell on its page, a zone cell on every page that places the zone.
 
 1. **At the write.** The only core operations that change an established cell's on-screen positions are explicit layout actions with a confirmation from the UI, which offers hide or an empty cell first: `move_cell`, moving, resizing or removing a zone on a page, editing a shared zone's cell rectangles, and changing a page's grid size (which rescales every cell on it; the confirmation names the page). Imports, AI suggestions, template updates, library adoptions, conflict resolutions and merges never call them: AI suggestions go only into empty positions, and "use both" places only the newer, unestablished cell unless the author confirms a move.
+   Chunk D2 implements this rule as a comparison of on-screen positions before and after every action. A non-layout action may not change any established position. A layout action that changes some returns the **layout impact**: each `(cell, page)` position it would change, with the placement before and after (none if the cell leaves the page), and each page it would rescale, with the grid size before and after. The UI shows it and calls the action again with the same impact to confirm. Because the impact names the exact result, a confirmation never covers a different destination or size, nor a state that a merge changed in between; either asks again. Placing a zone on another page and resizing a zone change no established position, so they need no confirmation; growing a grid rescales its page as shrinking does. Trashing and hiding are not layout actions at the write; the publisher confirms trashing (rule 3 below).
 2. **In the merge.** Rectangles and zone placements are atomic, so a merge can't create a position nobody chose. A grid can't shrink past a placed cell; a merge that produces that state is a conflict.
 3. **At publish.** The core compares on-screen positions between the base publish and the new state. Every established cell whose position on any page changed, or that no longer appears on a page where it appeared (unplaced, or its zone removed from the page), needs its own confirmation from the publisher ("Sam knows where 'more' is; move it anyway?"), however the change arose. A zone edit lists every affected page, and a grid size change gets one confirmation naming the page. Trashing an established cell is confirmed the same way. Nothing moves or disappears on the communicator's screen without a person confirming it.
 
@@ -863,7 +892,7 @@ Nothing in the model blocks OBF: every OBF board, button, image, sound, link, ac
 
 ## Validation rules and invariants
 
-**When** says where each rule is enforced: **W** when a local change is made (the core refuses the operation), **M** after a merge (surfaced as a conflict, blocks publishing the affected items), **P** when publishing (blocks the publish), **R** when receiving (invalid content: not shown or not applied, admins alerted).
+**When** says where each rule is enforced: **W** when a local change is made (the core refuses an operation that adds a violation; violations a merge created don't block unrelated edits while they wait to be resolved, and each overlapping pair is its own violation, so an edit that adds a new overlap is refused even where one already exists), **M** after a merge (surfaced as a conflict, blocks publishing the affected items), **P** when publishing (blocks the publish), **R** when receiving (invalid content: not shown or not applied, admins alerted).
 
 | # | Rule | When |
 | --- | --- | --- |
