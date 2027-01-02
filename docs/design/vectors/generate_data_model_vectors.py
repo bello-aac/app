@@ -234,9 +234,9 @@ def cbor_deep(j):
 # Schema root containers per document type (section 7), each a map.
 DOCUMENT_ROOTS = {
     "vocabulary": ["meta", "board", "pages", "zones", "links", "used_by"],
-    "calendar": ["meta", "events", "templates", "week_plan", "overrides", "view"],
-    "settings": ["meta", "profile", "presets", "devices", "team", "partner"],
-    "voice": ["meta", "voices", "pronunciations", "renders"],
+    "calendar": ["meta", "events", "templates", "week_plan", "overrides", "view", "values"],
+    "settings": ["meta", "profile", "presets", "devices", "team", "partner", "values"],
+    "voice": ["meta", "voices", "pronunciations", "renders", "values"],
     "media_library": ["meta", "items"],
 }
 

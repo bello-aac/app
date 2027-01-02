@@ -2,35 +2,41 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The Bello AAC data model, chunk D1: types and encoding.
+//! The Bello AAC data model: chunk D1 (types and encoding) and chunk D2 (the
+//! vocabulary draft on Loro).
 //!
-//! This crate implements the foundations of `docs/design/data-model.md`;
-//! the byte-level rules are in `docs/design/data-model-wire-format.md`.
+//! This crate implements `docs/design/data-model.md`; the byte-level rules
+//! are in `docs/design/data-model-wire-format.md`.
 //!
 //! | Module | What it provides |
 //! | --- | --- |
 //! | [`cbor`] | The wire format's deterministic CBOR profile: a value type, the one encoder and a strict decoder |
 //! | [`codec`] | The data model's mapping onto the profile: field maps, enumerated values, keyed collections, lists, omission of nulls and empty collections |
-//! | [`ids`] | [`Id`], [`AuthorId`], [`DeviceKeyId`] |
+//! | [`ids`] | [`Id`], [`AuthorId`], [`DeviceKeyId`], [`SpaceId`], [`DocumentId`] |
 //! | [`values`] | [`Lang`], [`LocalText`], [`Colour`], [`CivilDate`], [`CivilTime`], [`Rect`], [`Area`], [`ImageRef`], [`Licence`], [`Provenance`] |
 //! | [`deep`] | Document types and their schema roots, the Loro deep value mapping and the state hash |
 //! | [`invariants`] | The design's rules, the invariant registry and [`Validate`] |
-//!
-//! Loro itself arrives in chunk D2: [`deep::DeepValue`] mirrors Loro's deep
-//! values so the state hash is defined and tested without it.
+//! | [`crdt`] | Loro configuration, and the walker from a Loro document to [`DocumentRoots`] |
+//! | [`peer`] | Peer id derivation, sessions and the single-writer store lock |
+//! | [`record`] | Action records, the commit message of every change |
+//! | [`vocab`] | The vocabulary draft: entities, the action API, invariants 2 to 10, layout confirmations |
 
 pub mod cbor;
 pub mod codec;
+pub mod crdt;
 pub mod deep;
 mod error;
 pub mod ids;
 pub mod invariants;
+pub mod peer;
+pub mod record;
 pub mod values;
+pub mod vocab;
 
 pub use codec::{Decode, Encode, Required, from_bytes, to_bytes};
 pub use deep::{DeepValue, DocumentRoots, DocumentType, StateHash, state_hash};
 pub use error::{DecodeError, EncodeError, StateError};
-pub use ids::{AuthorId, DeviceKeyId, Id};
+pub use ids::{AuthorId, DeviceKeyId, DocumentId, Id, SpaceId};
 pub use invariants::{Phase, Validate, validate};
 pub use values::{
     Area, CivilDate, CivilTime, Colour, Fit, ImageRef, Lang, Licence, LocalText, Provenance,

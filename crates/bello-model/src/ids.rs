@@ -138,6 +138,17 @@ id16! {
     DeviceKeyId
 }
 
+id16! {
+    /// A space id (the wire format's `space-id`).
+    SpaceId
+}
+
+id16! {
+    /// A document id from the space's document directory (the wire format's
+    /// `document-id`).
+    DocumentId
+}
+
 impl Id {
     /// The Id as Loro documents store it: 26 lowercase base32 characters.
     pub fn to_base32(&self) -> String {
@@ -193,6 +204,8 @@ macro_rules! hex_text {
 
 hex_text!(AuthorId);
 hex_text!(DeviceKeyId);
+hex_text!(SpaceId);
+hex_text!(DocumentId);
 
 #[cfg(test)]
 mod tests {

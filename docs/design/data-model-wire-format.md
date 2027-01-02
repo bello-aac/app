@@ -532,9 +532,9 @@ deep-int  = 0..9223372036854775807                 ; a non-negative Loro I64
 - A Loro map is an array holding the marker 1, then each key and its value in turn. A list or movable list is an array holding the marker 2, then its items. The markers keep maps and lists apart: without them, the map `{"a": 1}` and the list `[["a", 1]]` would encode identically and so share a state hash.
 - An empty map is `[1]` (`0x8101`) and an empty list `[2]` (`0x8102`), so the state hash input, like every other structure, contains no empty arrays.
 - Ids appear as the base32 text they are stored as, author and device ids as hex text, and values exactly as stored: draft values are not converted to their published encodings.
-- A negative `I64`, a `Double`, or a container type Bello doesn't use (text, tree, counter) makes the document invalid and it has no state hash. Loro's own deep value turns a text container into a string and a counter into a float, so the core builds the deep value by walking the document's containers and reports such containers itself (chunk D2).
-- A document whose deep value would nest more than 16 levels is invalid in the same way. The chunk D2 walker stops at level 17 with `too-deep` rather than building the whole value.
-- The hash covers values, not container kinds: a list and a movable list, or a map container and a plain map value, with the same contents hash alike. Importing a snapshot (chunks D2 and D10) must therefore also check each container's kind against the schema.
+- A negative `I64`, a `Double`, or a container type Bello doesn't use (text, tree, counter) makes the document invalid and it has no state hash. Loro's own deep value turns a text container into a string and a counter into a float, so the core builds the deep value by walking the document's containers and reports such containers itself (`crates/bello-model/src/crdt.rs`).
+- A document whose deep value would nest more than 16 levels is invalid in the same way. The walker stops with `too-deep` as soon as it reaches a container or nested value at level 17 (the root map is level 1, each root container level 2), rather than building the whole value.
+- The hash covers values, not container kinds: a list and a movable list, or a map container and a plain map value, with the same contents hash alike. Importing a snapshot (chunks D2 and D10) therefore also checks each container's kind against the schema; for the vocabulary, the draft reader does this.
 
 ### 7.1 Root map
 
@@ -547,12 +547,14 @@ Loro may create a root container just because a device accessed it, so a rebuild
 | Document type | Schema roots |
 | --- | --- |
 | 1 Vocabulary | `meta`, `board`, `pages`, `zones`, `links`, `used_by` |
-| 2 Calendar | `meta`, `events`, `templates`, `week_plan`, `overrides`, `view` |
-| 3 Settings | `meta`, `profile`, `presets`, `devices`, `team`, `partner` |
-| 4 Voice | `meta`, `voices`, `pronunciations`, `renders` |
+| 2 Calendar | `meta`, `events`, `templates`, `week_plan`, `overrides`, `view`, `values` |
+| 3 Settings | `meta`, `profile`, `presets`, `devices`, `team`, `partner`, `values` |
+| 4 Voice | `meta`, `voices`, `pronunciations`, `renders`, `values` |
 | 5 Media library | `meta`, `items` |
 
-The data model also lists four root-level values (`default_template`, `default_preset`, `handover_preset`, `prompt_voice`). Loro roots are containers, so chunk D2 decides where those values live and adds any roots it creates for them to this table. Chunk D2 also confirms how Loro 1.21.4 creates roots on access and that walking every root, rather than Loro's deep value, gives the same result on every device.
+The data model also lists four root-level values. Loro roots are containers, so each lives in its document's `values` root map, under its own name: `default_template` in the calendar, `default_preset` and `handover_preset` in settings, `prompt_voice` in voice. The published states are unchanged: they key these values by position, as before.
+
+Loro 1.21.4 creates a root as soon as anything accesses it by name, including `LoroDoc::get_container` with a root id, and a snapshot carries every root its document holds, even an empty one, while an update export carries only roots with operations. The walker therefore lists the roots Loro holds with `LoroDoc::get_value` and never accesses a root by name, and core code touches only its document type's schema roots, as maps. Rule 3 then keeps an accessed but empty map root out of the hash. An empty text, tree or counter root is not an empty map or list, so it counts as content in an unknown root; core code never creates one. The walker's output depends only on the document's state, so every device computes the same deep value ([data model](data-model.md#loro-details-confirmed-in-chunk-d2)).
 
 ## 8. Nesting depth
 

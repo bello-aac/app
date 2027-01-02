@@ -31,6 +31,7 @@ use crate::ids::Id;
 use crate::values::{
     AREA_UNITS, Area, ImageRef, Lang, Licence, LocalText, MAX_PAD, Provenance, Rect,
 };
+use crate::vocab::check as vocab;
 
 /// When a rule is enforced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -254,10 +255,20 @@ pub static REGISTRY: &[&Invariant] = &[
     &NO_FLOAT_OR_NEGATIVE,
     &DEEP_VALUE_ENCODABLE,
     &SCHEMA_ROOTS,
+    &vocab::REFERENCES_RESOLVE,
+    &vocab::GRID_SIZE,
+    &vocab::CELL_INSIDE,
+    &vocab::NO_OVERLAP,
+    &vocab::GRID_NO_SHRINK,
+    &vocab::ESTABLISHED_POSITIONS,
+    &vocab::SUGGESTION_EMPTY_POSITION,
+    &vocab::SUGGESTION_SETTLED,
+    &vocab::LINK_TARGETS,
+    &vocab::CELL_LABELLED,
 ];
 
 /// One step of a path into a value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Segment {
     /// A named field.
     Field(&'static str),
@@ -280,7 +291,7 @@ impl From<usize> for Segment {
 }
 
 /// Where a violation was found, from the value passed to [`validate`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Path(pub Vec<Segment>);
 
 impl fmt::Display for Path {
@@ -361,6 +372,13 @@ impl Checker {
                 path: Path(self.path.clone()),
             });
         }
+    }
+
+    /// Runs `f` with `segment` appended to the current path.
+    pub fn within(&mut self, segment: impl Into<Segment>, f: impl FnOnce(&mut Checker)) {
+        self.path.push(segment.into());
+        f(self);
+        self.path.pop();
     }
 
     /// Validates a value held at `segment` below the current path.
