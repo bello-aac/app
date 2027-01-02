@@ -543,6 +543,7 @@ Levels of arrays and maps on the deepest path of each structure, counting the ou
 | Voice state | state, voices, pair, VoiceChoice | 4 |
 | State hash input, calendar draft | root, templates, template, items, item, words, WordRef, image, crop | 9 |
 | State hash input, vocabulary draft | root, pages, page, cells, cell, forms, form list, WordForm | 8 |
+| State hash input, media library draft | root, items, item, source (or licence, ai, alt) | 4 |
 
 Every structure leaves at least 5 levels of headroom. The state hash input's depth depends on values authors' devices write, so a depth above 16 there is checked and makes the document invalid (section 7) rather than being ruled out by the schema. `crates/bello-model/tests/depth.rs` builds each deepest path and checks these numbers; a structure change updates both.
 

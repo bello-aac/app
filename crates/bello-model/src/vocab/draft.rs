@@ -32,6 +32,7 @@ use crate::deep::{DocumentRoots, DocumentType, StateHash};
 use crate::error::StateError;
 use crate::ids::Id;
 use crate::invariants::{Path, Phase, Segment, Violation};
+use crate::media::MediaCatalog;
 use crate::peer::PeerId;
 use crate::record::ActionRecord;
 use crate::values::Lang;
@@ -55,16 +56,16 @@ pub const MAX_COMMIT_BYTES: usize = 1 << 20;
 /// unit tests below check the bound against real encodings.
 pub const PART_BUDGET: usize = 256 * 1024;
 
-/// Why an action was not applied. Every error but [`ActionError::Loro`]
-/// changes nothing.
+/// Why an action on a draft (vocabulary or media library) was not applied.
+/// Every error but [`ActionError::Loro`] changes nothing.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ActionError {
-    /// The draft has no board yet: call [`VocabularyDraft::create`] first.
+    /// The draft hasn't been created yet: call its `create` first.
     NotCreated,
-    /// The draft already has a board.
+    /// The draft has already been created.
     AlreadyCreated,
-    /// No live page, zone or cell with this Id.
+    /// No live item with this Id.
     NotFound(Id),
     /// A new item's Id is already used in the draft.
     IdInUse(Id),
@@ -89,8 +90,8 @@ pub enum ActionError {
 impl core::fmt::Display for ActionError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ActionError::NotCreated => f.write_str("the vocabulary draft has not been created"),
-            ActionError::AlreadyCreated => f.write_str("the vocabulary draft already exists"),
+            ActionError::NotCreated => f.write_str("the draft has not been created"),
+            ActionError::AlreadyCreated => f.write_str("the draft already exists"),
             ActionError::NotFound(id) => write!(f, "no such item: {id}"),
             ActionError::IdInUse(id) => write!(f, "id already in use: {id}"),
             ActionError::Refused(v) => {
@@ -165,6 +166,7 @@ pub struct VocabularyDraft {
     model: Vocabulary,
     established: BTreeSet<Id>,
     violations: BTreeSet<(&'static str, Path)>,
+    media: Option<MediaCatalog>,
     unreadable: Option<ReadError>,
     note: Option<String>,
 }
@@ -178,8 +180,8 @@ impl core::fmt::Debug for VocabularyDraft {
     }
 }
 
-fn violation_set(v: &Vocabulary) -> BTreeSet<(&'static str, Path)> {
-    check::violations(v, None, Phase::Write)
+fn violation_set(v: &Vocabulary, media: Option<&MediaCatalog>) -> BTreeSet<(&'static str, Path)> {
+    check::violations(v, None, media, Phase::Write)
         .into_iter()
         .map(|x| (x.invariant, x.path))
         .collect()
@@ -216,12 +218,13 @@ impl VocabularyDraft {
 
     fn from_doc(doc: LoroDoc) -> std::result::Result<Self, LoadError> {
         let model = read::read(&doc).map_err(LoadError::Unreadable)?;
-        let violations = violation_set(&model);
+        let violations = violation_set(&model, None);
         Ok(Self {
             doc,
             model,
             established: BTreeSet::new(),
             violations,
+            media: None,
             unreadable: None,
             note: None,
         })
@@ -254,6 +257,20 @@ impl VocabularyDraft {
         &self.established
     }
 
+    /// Sets the media library's items, so media references are checked
+    /// (rule 2): from [`crate::media::MediaLibrary::catalog`], refreshed
+    /// whenever the media library changes. Until it is set, media
+    /// references are not checked.
+    pub fn set_media(&mut self, catalog: MediaCatalog) {
+        self.violations = violation_set(&self.model, Some(&catalog));
+        self.media = Some(catalog);
+    }
+
+    /// The media library's items, as last set.
+    pub fn media(&self) -> Option<&MediaCatalog> {
+        self.media.as_ref()
+    }
+
     /// Sets the intent note carried by the next action's record. It is kept
     /// through refusals, so a layout action called again with its
     /// confirmation still carries it, and cleared once an action succeeds or
@@ -276,7 +293,7 @@ impl VocabularyDraft {
     /// Every violation in `phase`, with `primary` as the primary language
     /// for rule 10.
     pub fn validate(&self, phase: Phase, primary: Option<&Lang>) -> Vec<Violation> {
-        check::violations(&self.model, primary, phase)
+        check::violations(&self.model, primary, self.media.as_ref(), phase)
     }
 
     /// The document's roots, walked into deep values.
@@ -326,7 +343,7 @@ impl VocabularyDraft {
     pub fn refresh(&mut self) -> std::result::Result<(), ReadError> {
         match read::read(&self.doc) {
             Ok(model) => {
-                self.violations = violation_set(&model);
+                self.violations = violation_set(&model, self.media.as_ref());
                 self.model = model;
                 self.unreadable = None;
                 Ok(())
@@ -369,7 +386,7 @@ impl VocabularyDraft {
             self.note = None;
             return Ok(());
         }
-        let violations = violation_set(&next);
+        let violations = violation_set(&next, self.media.as_ref());
         let added: Vec<Violation> = violations
             .difference(&self.violations)
             .map(|(i, p)| Violation {
@@ -513,7 +530,7 @@ impl VocabularyDraft {
             page_order: order,
             schemes: Default::default(),
         });
-        let violations = violation_set(&next);
+        let violations = violation_set(&next, self.media.as_ref());
         if !violations.is_empty() {
             return Err(ActionError::Refused(
                 violations

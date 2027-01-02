@@ -577,6 +577,26 @@ impl Vocabulary {
         self.cells_mut(at.home)?.get_mut(&at.cell)
     }
 
+    /// The media Ids that live pages and cells refer to: page backgrounds,
+    /// cell images and recordings. The media library refuses to trash them.
+    pub fn media_references(&self) -> BTreeSet<Id> {
+        let mut out = BTreeSet::new();
+        let cells = |cells: &BTreeMap<Id, Cell>, out: &mut BTreeSet<Id>| {
+            for c in cells.values().filter(|c| !c.trashed) {
+                out.extend(c.content.image.as_ref().map(|i| i.media));
+                out.extend(c.content.audio.as_ref().map(|a| a.media));
+            }
+        };
+        for p in self.pages.values().filter(|p| !p.trashed) {
+            out.extend(p.content.background.as_ref().map(|b| b.media));
+            cells(&p.cells, &mut out);
+        }
+        for z in self.zones.values().filter(|z| !z.trashed) {
+            cells(&z.cells, &mut out);
+        }
+        out
+    }
+
     /// True if any page, zone or cell uses `id`, trashed or not.
     pub fn id_in_use(&self, id: &Id) -> bool {
         self.pages.contains_key(id)

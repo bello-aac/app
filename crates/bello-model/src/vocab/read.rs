@@ -43,7 +43,7 @@ pub enum ReadErrorKind {
     /// A container where the schema has a plain value, a plain value where
     /// it has a container, or a container of the wrong kind.
     ContainerKind,
-    /// `meta.type` isn't the vocabulary type.
+    /// `meta.type` isn't the document's type.
     WrongDocumentType,
     /// `meta.schema` has a major version this app doesn't support.
     UnsupportedSchema,
@@ -57,16 +57,16 @@ impl fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-type Result<T> = std::result::Result<T, ReadError>;
+pub(crate) type Result<T> = std::result::Result<T, ReadError>;
 
-fn err(path: &str, kind: ReadErrorKind) -> ReadError {
+pub(crate) fn err(path: &str, kind: ReadErrorKind) -> ReadError {
     ReadError {
         path: path.to_string(),
         kind,
     }
 }
 
-fn join(path: &str, key: &str) -> String {
+pub(crate) fn join(path: &str, key: &str) -> String {
     if path.is_empty() {
         key.to_string()
     } else {
@@ -74,12 +74,12 @@ fn join(path: &str, key: &str) -> String {
     }
 }
 
-fn index(path: &str, key: &str) -> String {
+pub(crate) fn index(path: &str, key: &str) -> String {
     format!("{path}[{key:?}]")
 }
 
 /// A plain value field: absent and null are `None`.
-fn field<T: LoroConv>(m: &LoroMap, key: &str, path: &str) -> Result<Option<T>> {
+pub(crate) fn field<T: LoroConv>(m: &LoroMap, key: &str, path: &str) -> Result<Option<T>> {
     match m.get(key) {
         None | Some(ValueOrContainer::Value(LoroValue::Null)) => Ok(None),
         Some(ValueOrContainer::Value(v)) => T::from_loro(&v)
@@ -91,17 +91,17 @@ fn field<T: LoroConv>(m: &LoroMap, key: &str, path: &str) -> Result<Option<T>> {
     }
 }
 
-fn required<T: LoroConv>(m: &LoroMap, key: &str, path: &str) -> Result<T> {
+pub(crate) fn required<T: LoroConv>(m: &LoroMap, key: &str, path: &str) -> Result<T> {
     field(m, key, path)?
         .ok_or_else(|| err(&join(path, key), ReadErrorKind::Value(ValueError::Missing)))
 }
 
-fn flag(m: &LoroMap, key: &str, path: &str) -> Result<bool> {
+pub(crate) fn flag(m: &LoroMap, key: &str, path: &str) -> Result<bool> {
     Ok(field(m, key, path)?.unwrap_or(false))
 }
 
 /// A map container field. Absent is `None`.
-fn child_map(m: &LoroMap, key: &str, path: &str) -> Result<Option<LoroMap>> {
+pub(crate) fn child_map(m: &LoroMap, key: &str, path: &str) -> Result<Option<LoroMap>> {
     match m.get(key) {
         None => Ok(None),
         Some(ValueOrContainer::Container(Container::Map(c))) => Ok(Some(c)),
@@ -110,7 +110,7 @@ fn child_map(m: &LoroMap, key: &str, path: &str) -> Result<Option<LoroMap>> {
 }
 
 /// The entries of a map container, keyed by text, in key order.
-fn entries(m: &LoroMap) -> Vec<(String, ValueOrContainer)> {
+pub(crate) fn entries(m: &LoroMap) -> Vec<(String, ValueOrContainer)> {
     let mut out = Vec::with_capacity(m.len());
     m.for_each(|k, v| out.push((k.to_string(), v)));
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -140,7 +140,7 @@ fn value_map<K: Ord, V: LoroConv>(
     Ok(out)
 }
 
-fn local_text(m: &LoroMap, key: &str, path: &str) -> Result<LocalText> {
+pub(crate) fn local_text(m: &LoroMap, key: &str, path: &str) -> Result<LocalText> {
     let p = join(path, key);
     value_map(child_map(m, key, path)?, &p, Lang::parse).map(LocalText)
 }
@@ -156,7 +156,7 @@ fn id_keyed<V: LoroConv>(m: &LoroMap, key: &str, path: &str) -> Result<BTreeMap<
 }
 
 /// The entities of a map container keyed by Id, each a map container.
-fn entities<T>(
+pub(crate) fn entities<T>(
     m: Option<LoroMap>,
     path: &str,
     read: impl Fn(&LoroMap, &str) -> Result<T>,

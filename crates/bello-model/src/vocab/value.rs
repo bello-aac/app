@@ -62,11 +62,11 @@ pub(crate) fn vmap(pairs: Vec<(&str, LoroValue)>) -> LoroValue {
     ))
 }
 
-fn vlist(items: Vec<LoroValue>) -> LoroValue {
+pub(crate) fn vlist(items: Vec<LoroValue>) -> LoroValue {
     LoroValue::List(LoroListValue::from(items))
 }
 
-fn as_map(v: &LoroValue) -> Result<&LoroMapValue, ValueError> {
+pub(crate) fn as_map(v: &LoroValue) -> Result<&LoroMapValue, ValueError> {
     match v {
         LoroValue::Map(m) => Ok(m),
         _ => Err(ValueError::WrongType),
@@ -81,18 +81,18 @@ fn as_list(v: &LoroValue) -> Result<&LoroListValue, ValueError> {
 }
 
 /// An optional field of a map value: absent and null both mean `None`.
-fn opt<T: LoroConv>(m: &LoroMapValue, key: &str) -> Result<Option<T>, ValueError> {
+pub(crate) fn opt<T: LoroConv>(m: &LoroMapValue, key: &str) -> Result<Option<T>, ValueError> {
     match m.get(key) {
         None | Some(LoroValue::Null) => Ok(None),
         Some(v) => T::from_loro(v).map(Some),
     }
 }
 
-fn req<T: LoroConv>(m: &LoroMapValue, key: &str) -> Result<T, ValueError> {
+pub(crate) fn req<T: LoroConv>(m: &LoroMapValue, key: &str) -> Result<T, ValueError> {
     opt(m, key)?.ok_or(ValueError::Missing)
 }
 
-fn push_opt<T: LoroConv>(
+pub(crate) fn push_opt<T: LoroConv>(
     pairs: &mut Vec<(&'static str, LoroValue)>,
     key: &'static str,
     v: &Option<T>,

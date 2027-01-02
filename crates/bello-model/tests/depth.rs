@@ -212,3 +212,50 @@ fn state_hash_input_limit_and_one_beyond() {
         assert_eq!(state_hash(&beyond), Err(StateError::TooDeep));
     }
 }
+
+#[test]
+fn media_library_draft_depth() {
+    use bello_model::media::draft::{ImageIds, MediaDetails, MediaLibraryDraft};
+    use bello_model::media::model::{ContentAddress, MediaKeyBytes, MediaRef, Source, SourceKind};
+    use bello_model::media::seal::{SealedFile, SealedImage, SealedImageFile};
+    use bello_model::peer::PeerId;
+
+    // root, items, item, source (or licence, ai, alt): 4 levels.
+    let mut d = MediaLibraryDraft::new(PeerId::new(1).unwrap());
+    d.create().unwrap();
+    let file = SealedImageFile {
+        file: SealedFile {
+            media_ref: MediaRef {
+                key: MediaKeyBytes::new([1; 32]),
+                address: ContentAddress([2; 32]),
+                padded_len: 256,
+            },
+            len: 10,
+        },
+        mime: "image/png".into(),
+        width: 4,
+        height: 4,
+    };
+    let image = SealedImage {
+        original: file,
+        rendition: None,
+        thumb: None,
+    };
+    let details = MediaDetails {
+        licence: Some(Licence {
+            spdx: Some("CC0-1.0".into()),
+            ..Licence::default()
+        }),
+        ai_model: Some("example-model".into()),
+        alt: LocalText::new().with(Lang::parse("en").unwrap(), "a square"),
+        ..MediaDetails::new(Source::new(SourceKind::Ai))
+    };
+    let ids = ImageIds {
+        original: id(1),
+        rendition: id(2),
+        thumb: id(3),
+    };
+    d.add_image(ids, &image, &details).unwrap();
+    let deep = d.document_roots().unwrap().deep_value().unwrap();
+    assert_eq!(deep.depth(), 4);
+}

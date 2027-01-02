@@ -12,12 +12,16 @@
 //! ([`ESTABLISHED_POSITIONS`]) compare two states, so the action layer checks
 //! them itself and reports them through these invariants.
 //!
-//! Not checked here: media references (the media library is another
-//! document; chunk D3), WordRefs (chunk D8), library link contents (chunk
+//! Media references (page backgrounds, cell images and recordings) are
+//! checked against the media library's [`MediaCatalog`] when it is known,
+//! under [`MEDIA_REFERENCES`]: each must name a live original of the right
+//! kind. Not checked here: WordRefs (chunk D8), library link contents (chunk
 //! D11) and the publisher's position confirmations (chunk D5).
 
 use crate::ids::Id;
 use crate::invariants::{Checker, Invariant, Phase, Segment, Validate};
+use crate::media::check::MEDIA_REFERENCES;
+use crate::media::{MediaCatalog, MediaKind};
 use crate::values::{Lang, Rect};
 
 use super::MAX_GRID;
@@ -116,6 +120,9 @@ pub struct VocabularyCheck<'a> {
     /// The communicator's primary language, from the settings document.
     /// Rule 10 is checked only when it is known.
     pub primary: Option<&'a Lang>,
+    /// The media library's items. Media references are checked only when
+    /// it is known.
+    pub media: Option<&'a MediaCatalog>,
 }
 
 fn in_size(size: GridSize) -> bool {
@@ -257,6 +264,13 @@ impl VocabularyCheck<'_> {
             }
         }
         c.nested("background", &p.content.background);
+        if let (Some(m), Some(bg)) = (self.media, &p.content.background) {
+            c.within("background", |c| {
+                c.check(&MEDIA_REFERENCES, || {
+                    m.resolves(&bg.media, MediaKind::Image)
+                });
+            });
+        }
         c.within("colour_scheme", |c| {
             if let PageColourScheme::Scheme(s) = p.content.colour_scheme {
                 check_scheme(c, v, s);
@@ -350,6 +364,22 @@ impl VocabularyCheck<'_> {
         c.nested("rect", &cell.rect);
         c.nested("area", &cell.area);
         c.nested("image", &cell.content.image);
+        if let Some(m) = self.media {
+            if let Some(image) = &cell.content.image {
+                c.within("image", |c| {
+                    c.check(&MEDIA_REFERENCES, || {
+                        m.resolves(&image.media, MediaKind::Image)
+                    });
+                });
+            }
+            if let Some(audio) = &cell.content.audio {
+                c.within("audio", |c| {
+                    c.check(&MEDIA_REFERENCES, || {
+                        m.resolves(&audio.media, MediaKind::Audio)
+                    });
+                });
+            }
+        }
         c.nested("origin", &cell.content.origin);
         if let (Some(page), Some(g)) = (page, &cell.content.scan_group) {
             c.within("scan_group", |c| {
@@ -438,14 +468,21 @@ impl<'a> Occupancy<'a> {
 }
 
 /// Every violation of the vocabulary invariants in `phase`, with
-/// `primary` as the primary language for rule 10.
+/// `primary` as the primary language for rule 10 and `media` as the media
+/// library for media references.
 pub fn violations(
     vocab: &Vocabulary,
     primary: Option<&Lang>,
+    media: Option<&MediaCatalog>,
     phase: Phase,
 ) -> Vec<crate::invariants::Violation> {
     let mut c = Checker::new(phase);
-    VocabularyCheck { vocab, primary }.validate(&mut c);
+    VocabularyCheck {
+        vocab,
+        primary,
+        media,
+    }
+    .validate(&mut c);
     c.finish().err().unwrap_or_default()
 }
 
