@@ -194,12 +194,19 @@ fn read_key_file(path: &Path) -> Result<Option<WrappingKey>, KeyWrapperError> {
     }))
 }
 
+/// Creates the key file for `path` without a window in which another wrapper
+/// could read a half-written file: the key is written to a temporary file in
+/// the same directory, then hard-linked into place, which fails if the key
+/// file already exists.
 fn create_key_file(path: &Path) -> Result<WrappingKey, KeyWrapperError> {
     let key = WrappingKey::generate()?;
     let mut contents = Zeroizing::new(Vec::with_capacity(KEY_FILE_LEN));
     contents.extend_from_slice(&key.id);
     contents.extend_from_slice(key.root.expose_secret());
 
+    let suffix: [u8; 8] = random()?;
+    let suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let temp = path.with_extension(format!("{suffix}.tmp"));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -207,13 +214,17 @@ fn create_key_file(path: &Path) -> Result<WrappingKey, KeyWrapperError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(path) {
-        Ok(mut file) => {
-            file.write_all(&contents)
-                .and_then(|()| file.sync_all())
-                .map_err(|_| failed("could not write key file"))?;
-            Ok(key)
-        }
+    let written = options
+        .open(&temp)
+        .and_then(|mut file| file.write_all(&contents).and_then(|()| file.sync_all()));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(failed("could not write key file"));
+    }
+    let linked = fs::hard_link(&temp, path);
+    let _ = fs::remove_file(&temp);
+    match linked {
+        Ok(()) => Ok(key),
         // Another wrapper over the same directory created it first.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             read_key_file(path)?.ok_or_else(|| failed("key file vanished"))
@@ -325,7 +336,8 @@ macro_rules! simulation_methods {
     () => {
         /// Makes the next call for `class` (wrap or unwrap) fail with `error`,
         /// once. Use [`KeyWrapperError::UserCancelled`] to simulate a
-        /// dismissed prompt.
+        /// dismissed prompt, or [`KeyWrapperError::Locked`] a device not yet
+        /// unlocked since it started.
         pub fn fail_next(&self, class: ProtectionClass, error: KeyWrapperError) {
             lock(&self.0.simulation).next_failure.insert(class, error);
         }
@@ -674,6 +686,44 @@ pub(crate) mod tests {
             reopened.unwrap(NAME, ProtectionClass::Device, &blob),
             Err(KeyWrapperError::Failed { .. })
         ));
+    }
+
+    #[test]
+    fn concurrent_first_use_creates_one_key() {
+        let dir = TempDir::new();
+        let blobs: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = dir.path();
+                    scope.spawn(move || {
+                        FileKeyWrapper::new(path)
+                            .unwrap()
+                            .wrap(NAME, ProtectionClass::Device, SECRET)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wrapper = FileKeyWrapper::new(dir.path()).unwrap();
+        for blob in &blobs {
+            assert_eq!(blob[..ID_LEN], blobs[0][..ID_LEN]);
+            assert!(wrapper.unwrap(NAME, ProtectionClass::Device, blob).is_ok());
+        }
+        // Only the key file is left: no temporary files.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn simulated_locked_device_is_temporary() {
+        let wrapper = MemoryKeyWrapper::new();
+        let blob = wrapper.wrap(NAME, ProtectionClass::Device, SECRET).unwrap();
+        wrapper.fail_next(ProtectionClass::Device, KeyWrapperError::Locked);
+        assert_eq!(
+            wrapper.unwrap(NAME, ProtectionClass::Device, &blob),
+            Err(KeyWrapperError::Locked)
+        );
+        assert!(wrapper.unwrap(NAME, ProtectionClass::Device, &blob).is_ok());
     }
 
     #[test]

@@ -30,6 +30,19 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Insecure test key wrappers stay out of the app library
+        run: |
+          # Print each package with the features it ends up with, however they
+          # were enabled (a dependency edge or the command line).
+          tree="$(cargo tree -p bello-ffi -e normal -f '{p} [{f}]')"
+          if ! grep -q 'bello-core' <<<"$tree"; then
+            echo "::error::cargo tree output is missing bello-core; the check below would prove nothing"
+            exit 1
+          fi
+          if grep -q 'insecure-test-key-wrappers' <<<"$tree"; then
+            echo "::error::bello-ffi's normal build enables bello-core's insecure-test-key-wrappers feature"
+            exit 1
+          fi
 
   swift-bindings:
     name: Swift bindings

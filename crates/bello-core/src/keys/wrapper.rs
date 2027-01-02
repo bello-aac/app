@@ -38,8 +38,9 @@ impl ProtectionClass {
 
 /// Why a [`KeyWrapper`] call failed.
 ///
-/// The variants let the app respond correctly: ask again, explain that the
-/// device can't be an admin, or treat the device as new.
+/// The variants let the app respond correctly: ask again, wait for the
+/// device to be unlocked, explain that the device can't be an admin, or
+/// replace keys that can no longer be unwrapped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyWrapperError {
     /// The person dismissed or cancelled the user verification prompt, or
@@ -50,14 +51,30 @@ pub enum KeyWrapperError {
     /// device passcode set, or the admin class is unsupported on this
     /// operating system version (Android before API level 30).
     NotAvailable,
-    /// The wrapping key is gone or permanently invalidated: deleted, restored
-    /// from a backup onto a device that never had it, or invalidated by the
-    /// operating system. Blobs wrapped under it can never be unwrapped again;
-    /// the app must treat this device as new for the affected spaces and pair
-    /// again.
+    /// The device hasn't been unlocked since it started, so the wrapping key
+    /// can't be used yet (iOS `errSecInteractionNotAllowed` for an
+    /// after-first-unlock item; Android credential-encrypted storage before
+    /// the first unlock). Temporary: try again after the person unlocks the
+    /// device.
+    Locked,
+    /// The wrapping key that made this blob is gone or permanently
+    /// invalidated: deleted, invalidated by the operating system, or the blob
+    /// was restored from a backup onto a device that never had that key.
+    /// Blobs wrapped under it can never be unwrapped again. What the app does
+    /// depends on the class:
+    ///
+    /// - [`ProtectionClass::Device`]: the device's keys for the space are
+    ///   lost. Treat this device as new for the space and pair again.
+    /// - [`ProtectionClass::Admin`]: only the log signing key is lost; the
+    ///   device keys still work. Set up a new log signing key for the space
+    ///   (an admin capability change), rather than pairing again.
+    ///
+    /// Implementations recognise this case by the wrapping key id at the start
+    /// of every blob; see the contract on [`KeyWrapper`].
     KeyInvalidated,
-    /// Any other failure, including a blob that fails authentication. The
-    /// reason is for diagnostics only and must never contain key material.
+    /// Any other failure, including a blob that carries the current wrapping
+    /// key's id but fails authentication (it was altered). The reason is for
+    /// diagnostics only and must never contain key material.
     Failed {
         /// A short description for logs.
         reason: String,
@@ -70,6 +87,9 @@ impl fmt::Display for KeyWrapperError {
             KeyWrapperError::UserCancelled => f.write_str("user verification was cancelled"),
             KeyWrapperError::NotAvailable => {
                 f.write_str("this protection class is not available on this device")
+            }
+            KeyWrapperError::Locked => {
+                f.write_str("the device has not been unlocked since it started")
             }
             KeyWrapperError::KeyInvalidated => {
                 f.write_str("the platform wrapping key is gone or invalidated")
@@ -95,7 +115,17 @@ impl std::error::Error for KeyWrapperError {}
 /// - The pair (`key_name`, `class`) names one wrapping key. Create it on first
 ///   use with the class's access control, and never let it be exported or
 ///   leave the device (no iCloud Keychain sync, no cloud backup, no device
-///   transfer).
+///   transfer). Creating it must be safe when several calls arrive at once:
+///   concurrent first calls must end up using one key.
+/// - Give each wrapping key a **key id** when it is created: 16 random bytes
+///   stored beside it, or SHA-256 of its public key (for a Secure Enclave
+///   key). Start every blob with the id of the key that made it. On unwrap,
+///   if the key is missing or its id differs from the blob's, return
+///   [`KeyWrapperError::KeyInvalidated`]. Only a blob whose id matches but
+///   which fails authentication returns [`KeyWrapperError::Failed`]. Without
+///   the id, a blob restored onto another device, where a key with the same
+///   name already exists, looks like a tampered blob, and the app can't tell
+///   that it should replace the keys.
 /// - A blob wrapped under one (`key_name`, `class`) must not unwrap under any
 ///   other.
 /// - [`ProtectionClass::Device`] must not prompt. [`ProtectionClass::Admin`]
@@ -105,6 +135,9 @@ impl std::error::Error for KeyWrapperError {}
 ///   call returns. Storing the wrapped blob is the caller's job.
 /// - Calls block the calling thread, including while a verification prompt
 ///   is shown, and may come from any thread.
+/// - Before the first unlock since boot, return [`KeyWrapperError::Locked`],
+///   never [`KeyWrapperError::KeyInvalidated`] or
+///   [`KeyWrapperError::NotAvailable`].
 pub trait KeyWrapper: Send + Sync {
     /// Encrypts `plaintext` under the wrapping key (`key_name`, `class`),
     /// creating that key if it doesn't exist yet.

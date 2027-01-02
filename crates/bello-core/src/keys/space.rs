@@ -291,7 +291,9 @@ impl fmt::Debug for WrappedSpaceKeys {
 }
 
 impl WrappedSpaceKeys {
-    /// The space these keys belong to.
+    /// The space the record says these keys belong to. The record itself is
+    /// not authenticated: this is only confirmed once a blob unwraps, because
+    /// the core checks the space id bound inside each blob.
     pub fn space_id(&self) -> &SpaceId {
         &self.space_id
     }
@@ -342,7 +344,9 @@ impl WrappedSpaceKeys {
     /// `u8(version = 1) || space id (16) || u8(flags) || blob(content signing)
     /// || blob(KEM) || [blob(log signing)]`, where `blob(x)` is
     /// `u32(len(x)) || x` (big-endian) and flag bit `0x01` means the log
-    /// signing blob is present.
+    /// signing blob is present. Version 1 implies the wrapping key names
+    /// `bello.device.v1` and `bello.admin.v1`; a new key name needs a new
+    /// version. See section 4.6 of the wire format.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.push(RECORD_VERSION);
@@ -854,6 +858,50 @@ mod tests {
                 WrappedSpaceKeys::from_bytes(&bad).unwrap_err(),
                 KeyStoreError::MalformedRecord
             );
+        }
+    }
+
+    #[test]
+    fn locked_device_is_reported_as_temporary() {
+        let wrapper = MemoryKeyWrapper::new();
+        let wrapped = SpaceKeys::generate(SPACE, false)
+            .unwrap()
+            .wrap(&wrapper)
+            .unwrap();
+        wrapper.fail_next(ProtectionClass::Device, KeyWrapperError::Locked);
+        assert_eq!(
+            wrapped.unwrap_device_keys(&wrapper).unwrap_err(),
+            KeyStoreError::Wrapper(KeyWrapperError::Locked)
+        );
+        // After the person unlocks the device, the same record loads.
+        wrapped.unwrap_device_keys(&wrapper).unwrap();
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn debug_output_of_secret_keys_is_redacted() {
+        let wrapper = MemoryKeyWrapper::new();
+        let keys = SpaceKeys::generate(SPACE, true).unwrap();
+        let device = keys
+            .wrap(&wrapper)
+            .unwrap()
+            .unwrap_device_keys(&wrapper)
+            .unwrap();
+        let secrets = [
+            keys.content_signing_key().to_secret_bytes(),
+            keys.kem_key().to_secret_bytes(),
+            keys.log_signing_key().unwrap().to_secret_bytes(),
+        ];
+        for text in [format!("{keys:?}"), format!("{device:?}")] {
+            assert!(text.contains("KemPrivateKey(redacted)"), "{text}");
+            for secret in &secrets {
+                let secret = secret.as_slice();
+                assert!(!text.contains(&hex(secret)), "{text}");
+                assert!(!text.contains(&format!("{secret:?}")), "{text}");
+            }
         }
     }
 
