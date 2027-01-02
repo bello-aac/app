@@ -4,11 +4,14 @@
 
 //! The worked examples in section 16 of docs/design/encryption-wire-format.md,
 //! computed there with an independent script: a second source beside
-//! `tests/vectors/bello-labels.json`. Sections 16.2 and 16.4 (key ids and
-//! header encoding) belong to later chunks.
+//! `tests/vectors/bello-labels.json`. Section 16.4 (header encoding) and the
+//! `enc(TypedKey)` half of 16.2 are checked in `bello-envelope`, which has the
+//! CBOR encoder.
 
+use bello_crypto::hash;
 use bello_crypto::kdf::{self, EpochKey, InvitationSecret};
 use bello_crypto::padding::padded_len;
+use bello_crypto::sign::VerifyingKey;
 use bello_crypto::{DocumentId, SpaceId};
 
 fn hex32(s: &str) -> [u8; 32] {
@@ -29,6 +32,18 @@ fn section_16_1_padding_lengths() {
     ] {
         assert_eq!(padded_len(n), Some(padded), "{n}");
     }
+}
+
+#[test]
+fn section_16_2_key_id() {
+    let key = VerifyingKey::from_bytes(&hex32(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    ))
+    .unwrap();
+    assert_eq!(
+        hash::key_id_ed25519(&key).0.to_vec(),
+        hex::decode("82905c226dba1e5a368688bbbee13f32").unwrap()
+    );
 }
 
 #[test]

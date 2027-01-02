@@ -1,0 +1,478 @@
+{
+  "cases": [
+    {
+      "inputs": {
+        "key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+      },
+      "name": "RFC 8032 section 7.1 TEST 1",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "key_hex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+      },
+      "name": "RFC 8032 section 7.1 TEST 2",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "key_hex": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+      },
+      "name": "RFC 8032 section 7.1 TEST 3",
+      "valid": true
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"
+      },
+      "name": "ed25519-speccheck case 0 public key",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43"
+      },
+      "name": "ed25519-speccheck case 2 public key",
+      "rule": "mixed-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d"
+      },
+      "name": "ed25519-speccheck case 3 public key",
+      "rule": "mixed-order",
+      "valid": false
+    },
+    {
+      "inputs": {
+        "key_hex": "442aad9f089ad9e14647b1ef9099a1ff4798d78589e66f28eca69c11f582a623"
+      },
+      "name": "ed25519-speccheck case 6 public key",
+      "valid": true
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "ed25519-speccheck case 10 public key",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "identity (order 1)",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "0100000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "identity (order 1), sign bit set",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "order 2",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "order 4 (y = 0)",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "0000000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "order 4 (y = 0), sign bit set",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"
+      },
+      "name": "order 8",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+      },
+      "name": "order 8, sign bit set",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 0",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 0, sign bit set",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 1",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 1, sign bit set",
+      "rule": "small-order",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 2",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 2, sign bit set",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 3",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 3, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 4",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 4, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 5",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 5, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 6",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 6, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f4ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 7",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f4ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 7, sign bit set",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f5ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 8",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f5ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 8, sign bit set",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 9",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 9, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 10",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 10, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 11",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 11, sign bit set",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f9ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 12",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "f9ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 12, sign bit set",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "faffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 13",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "faffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 13, sign bit set",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 14",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 14, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 15",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 15, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 16",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 16, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 17",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "feffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 17, sign bit set",
+      "rule": "not-a-point",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "y = p + 18",
+      "rule": "non-canonical",
+      "valid": false
+    },
+    {
+      "error": "bad-key",
+      "inputs": {
+        "key_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "y = p + 18, sign bit set",
+      "rule": "non-canonical",
+      "valid": false
+    }
+  ],
+  "description": "Ed25519 public keys (sections 2.1 and 3): a key is accepted only if it is the canonical encoding (y < p, sign bit clear when x = 0) of a point in the prime-order subgroup. Rejected keys give error bad-key. 'rule' names the first rule broken, checked in this order: not-a-point (no curve point has that y, reduced mod p), small-order (the point's order divides 8), non-canonical (y >= p, or x = 0 with the sign bit set), mixed-order (the point has a small-order component).",
+  "file_format": 1,
+  "name": "ed25519-keys",
+  "source": "Generated by crates/bello-crypto/src/sign.rs from the RFC 8032 and ed25519-speccheck public keys, small-order points and the encodings y = p + k; checked independently by docs/design/vectors/check_vectors.py.",
+  "spec": "encryption-wire-format"
+}

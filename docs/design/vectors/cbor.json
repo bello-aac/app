@@ -1,0 +1,467 @@
+{
+  "cases": [
+    {
+      "inputs": {
+        "cbor_hex": "00"
+      },
+      "name": "uint 0",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "17"
+      },
+      "name": "uint 23",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "1818"
+      },
+      "name": "uint 24",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "18ff"
+      },
+      "name": "uint 255",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "190100"
+      },
+      "name": "uint 256",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "19ffff"
+      },
+      "name": "uint 65535",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "1a00010000"
+      },
+      "name": "uint 65536",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "1affffffff"
+      },
+      "name": "uint 2^32 - 1",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "1b0000000100000000"
+      },
+      "name": "uint 2^32",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "1bffffffffffffffff"
+      },
+      "name": "uint 2^64 - 1",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "40"
+      },
+      "name": "empty byte string",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "43010203"
+      },
+      "name": "byte string",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "60"
+      },
+      "name": "empty text string",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "6449455446"
+      },
+      "name": "text string",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "7818616161616161616161616161616161616161616161616161"
+      },
+      "name": "24-byte text string",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "62c3bc"
+      },
+      "name": "text with a 2-byte UTF-8 character",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "83f4f5f6"
+      },
+      "name": "false, true, null",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "80"
+      },
+      "name": "empty array",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "a0"
+      },
+      "name": "empty map",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "a3000001011818f6"
+      },
+      "name": "map with sorted keys",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "a217001818f5"
+      },
+      "name": "map with keys 23 and 24",
+      "valid": true
+    },
+    {
+      "inputs": {
+        "cbor_hex": "8181818181818181818181818181818100"
+      },
+      "name": "16 levels of arrays",
+      "valid": true
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "1800"
+      },
+      "name": "uint 0 in one extra byte",
+      "valid": false
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "1817"
+      },
+      "name": "uint 23 in one extra byte",
+      "valid": false
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "1900ff"
+      },
+      "name": "uint 255 in two extra bytes",
+      "valid": false
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "1a0000ffff"
+      },
+      "name": "uint 65535 in four extra bytes",
+      "valid": false
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "1b00000000ffffffff"
+      },
+      "name": "uint 2^32 - 1 in eight extra bytes",
+      "valid": false
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "580101"
+      },
+      "name": "byte string length in a long form",
+      "valid": false
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "980100"
+      },
+      "name": "array length in a long form",
+      "valid": false
+    },
+    {
+      "error": "non-shortest",
+      "inputs": {
+        "cbor_hex": "a1180100"
+      },
+      "name": "map key in a long form",
+      "valid": false
+    },
+    {
+      "error": "indefinite-length",
+      "inputs": {
+        "cbor_hex": "5f4101ff"
+      },
+      "name": "indefinite byte string",
+      "valid": false
+    },
+    {
+      "error": "indefinite-length",
+      "inputs": {
+        "cbor_hex": "7f6161ff"
+      },
+      "name": "indefinite text string",
+      "valid": false
+    },
+    {
+      "error": "indefinite-length",
+      "inputs": {
+        "cbor_hex": "9f00ff"
+      },
+      "name": "indefinite array",
+      "valid": false
+    },
+    {
+      "error": "indefinite-length",
+      "inputs": {
+        "cbor_hex": "bf0000ff"
+      },
+      "name": "indefinite map",
+      "valid": false
+    },
+    {
+      "error": "indefinite-length",
+      "inputs": {
+        "cbor_hex": "ff"
+      },
+      "name": "break byte",
+      "valid": false
+    },
+    {
+      "error": "reserved",
+      "inputs": {
+        "cbor_hex": "1c"
+      },
+      "name": "reserved additional information 28",
+      "valid": false
+    },
+    {
+      "error": "reserved",
+      "inputs": {
+        "cbor_hex": "5e"
+      },
+      "name": "reserved additional information 30",
+      "valid": false
+    },
+    {
+      "error": "negative-integer",
+      "inputs": {
+        "cbor_hex": "20"
+      },
+      "name": "negative integer",
+      "valid": false
+    },
+    {
+      "error": "tag",
+      "inputs": {
+        "cbor_hex": "c000"
+      },
+      "name": "tag",
+      "valid": false
+    },
+    {
+      "error": "float",
+      "inputs": {
+        "cbor_hex": "f90000"
+      },
+      "name": "half float",
+      "valid": false
+    },
+    {
+      "error": "float",
+      "inputs": {
+        "cbor_hex": "fa00000000"
+      },
+      "name": "single float",
+      "valid": false
+    },
+    {
+      "error": "float",
+      "inputs": {
+        "cbor_hex": "fb0000000000000000"
+      },
+      "name": "double float",
+      "valid": false
+    },
+    {
+      "error": "simple-value",
+      "inputs": {
+        "cbor_hex": "f7"
+      },
+      "name": "undefined",
+      "valid": false
+    },
+    {
+      "error": "simple-value",
+      "inputs": {
+        "cbor_hex": "e0"
+      },
+      "name": "simple value 0",
+      "valid": false
+    },
+    {
+      "error": "simple-value",
+      "inputs": {
+        "cbor_hex": "f820"
+      },
+      "name": "simple value 32",
+      "valid": false
+    },
+    {
+      "error": "non-integer-key",
+      "inputs": {
+        "cbor_hex": "a1616100"
+      },
+      "name": "text map key",
+      "valid": false
+    },
+    {
+      "error": "non-integer-key",
+      "inputs": {
+        "cbor_hex": "a1410000"
+      },
+      "name": "byte string map key",
+      "valid": false
+    },
+    {
+      "error": "unsorted-keys",
+      "inputs": {
+        "cbor_hex": "a202000100"
+      },
+      "name": "unsorted map keys",
+      "valid": false
+    },
+    {
+      "error": "duplicate-key",
+      "inputs": {
+        "cbor_hex": "a201000100"
+      },
+      "name": "duplicate map keys",
+      "valid": false
+    },
+    {
+      "error": "too-deep",
+      "inputs": {
+        "cbor_hex": "818181818181818181818181818181818100"
+      },
+      "name": "17 levels of arrays",
+      "valid": false
+    },
+    {
+      "error": "too-deep",
+      "inputs": {
+        "cbor_hex": "a100a100a100a100a100a100a100a100a100a100a100a100a100a100a100a100a10000"
+      },
+      "name": "17 levels of maps",
+      "valid": false
+    },
+    {
+      "error": "invalid-utf8",
+      "inputs": {
+        "cbor_hex": "62c328"
+      },
+      "name": "invalid UTF-8",
+      "valid": false
+    },
+    {
+      "error": "invalid-utf8",
+      "inputs": {
+        "cbor_hex": "63eda080"
+      },
+      "name": "UTF-8 surrogate",
+      "valid": false
+    },
+    {
+      "error": "trailing-bytes",
+      "inputs": {
+        "cbor_hex": "0000"
+      },
+      "name": "trailing byte",
+      "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": ""
+      },
+      "name": "empty input",
+      "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": "19ff"
+      },
+      "name": "truncated argument",
+      "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": "4301"
+      },
+      "name": "truncated byte string",
+      "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": "8200"
+      },
+      "name": "truncated array",
+      "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": "5bffffffffffffffff"
+      },
+      "name": "byte string claiming 2^64 - 1 bytes",
+      "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": "9b0000000100000000"
+      },
+      "name": "array claiming 2^32 elements",
+      "valid": false
+    }
+  ],
+  "description": "The deterministic CBOR profile (sections 1.2 and 1.3): encodings a decoder accepts, which re-encode to the same bytes, and encodings it rejects. Error codes: truncated, trailing-bytes, non-shortest, indefinite-length, reserved, negative-integer, tag, float, simple-value, non-integer-key, duplicate-key, unsorted-keys, too-deep, invalid-utf8. Where an input breaks several rules, the code is for the first one met reading left to right.",
+  "file_format": 1,
+  "name": "cbor",
+  "source": "Generated by crates/bello-cbor/tests/profile.rs; checked independently by docs/design/vectors/check_vectors.py.",
+  "spec": "encryption-wire-format"
+}

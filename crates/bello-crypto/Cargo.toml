@@ -10,6 +10,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fixed nonces and derived key bytes, only for generating known-answer test
+# vectors in other crates' tests. Defeats nonce misuse resistance. Never enable
+# this in an app build.
+known-answer-tests = []
+
 # Versions are pinned exactly: changing any of these changes the cryptography,
 # so upgrades are deliberate and re-run the known-answer tests.
 [dependencies]

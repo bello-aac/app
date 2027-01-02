@@ -1,0 +1,23 @@
+[package]
+name = "bello-envelope"
+description = "Content envelopes for Bello AAC: seal, and open in the design's check order (encryption chunk 4)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bello-cbor = { path = "../bello-cbor" }
+bello-crypto = { path = "../bello-crypto" }
+
+[dev-dependencies]
+# Fixed nonces, so the known-answer vectors in docs/design/vectors are
+# reproducible. Test builds only.
+bello-crypto = { path = "../bello-crypto", features = ["known-answer-tests"] }
+hex = "=0.4.3"
+proptest = "=1.12.0"
+serde_json = "=1.0.158"

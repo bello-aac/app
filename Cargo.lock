@@ -144,6 +144,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bello-cbor"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "bello-core"
 version = "0.0.0"
 dependencies = [
@@ -170,6 +179,17 @@ dependencies = [
  "sha2",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "bello-envelope"
+version = "0.0.0"
+dependencies = [
+ "bello-cbor",
+ "bello-crypto",
+ "hex",
+ "proptest",
+ "serde_json",
 ]
 
 [[package]]
