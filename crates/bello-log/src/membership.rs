@@ -10,7 +10,9 @@
 //! change, is the separate server view ([`crate::state::SpaceState`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use bello_crypto::hpke::KemPublicKey;
 use bello_crypto::kdf::EpochKeyId;
 
 use crate::body::{AuthorId, LogBody, Role, SpaceSettings};
@@ -36,6 +38,10 @@ pub struct Device {
     pub log_key: Option<[u8; 32]>,
     /// Key id of the KEM key, which wraps are addressed to.
     pub kem_key_id: KeyId,
+    /// The KEM key itself, which every holder of an epoch key needs to check
+    /// the wraps addressed to this device (wire format section 5.3). Shared,
+    /// because membership is copied at every entry.
+    pub kem_key: Arc<KemPublicKey>,
     /// Whose device it is.
     pub owner: Owner,
     /// The device whose valid entry added it: for the recovery key, the
@@ -132,6 +138,15 @@ impl Membership {
         self.devices
             .iter()
             .find(|(d, dev)| dev.log_signer_id(d).as_ref() == Some(id))
+            .map(|(d, dev)| (*d, dev))
+    }
+
+    /// The member device (the recovery key included) whose KEM key id is
+    /// `id`.
+    pub fn by_kem_key_id(&self, id: &KeyId) -> Option<(DeviceId, &Device)> {
+        self.devices
+            .iter()
+            .find(|(_, dev)| dev.kem_key_id == *id)
             .map(|(d, dev)| (*d, dev))
     }
 

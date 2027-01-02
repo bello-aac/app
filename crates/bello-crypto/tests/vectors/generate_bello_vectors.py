@@ -248,6 +248,7 @@ def hash_labels():
         ("bello/render/v1", labelled_hash("bello/render/v1", data)),
         ("bello/link-id/v1", labelled_hash("bello/link-id/v1", id_16, SPACE_ID)[:16]),
         ("bello/state/v1", labelled_hash("bello/state/v1", data)),
+        ("bello/verdicts/v1", labelled_hash("bello/verdicts/v1", SPACE_ID, u64(session), hash_1, bytes([1, 3, 2, 1]))),
     ]
     return {
         "inputs": {

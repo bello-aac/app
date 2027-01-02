@@ -1320,6 +1320,12 @@ def check_log_entries():
                 (10, ("bytes", sha256(ciphertext))),
             ]
             if wraps is not None:
+                derived = []
+                for seed_hex in inputs["wrap_recipient_seeds_hex"]:
+                    public = xwing_public_key(unhex(seed_hex))
+                    _, _, enc, ct = derive_wrap(epoch_key, space, inputs["seq"], prev_hash, epoch, public)
+                    derived.append((xwing_key_id(public), enc, ct))
+                check(encode_wraps(derived) == wraps, name + ": wraps derived from the epoch key")
                 wh = labelled("bello/wraps/v1", wraps)
                 check(wh.hex() == out["wraps_hash_hex"], name + ": wraps hash")
                 fields.append((11, ("bytes", wh)))

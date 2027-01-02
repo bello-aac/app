@@ -59,11 +59,12 @@ pub(crate) enum HashLabel {
     Render,
     LinkId,
     State,
+    Verdicts,
 }
 
 impl HashLabel {
     #[cfg(test)]
-    pub(crate) const ALL: [HashLabel; 15] = [
+    pub(crate) const ALL: [HashLabel; 16] = [
         HashLabel::KeyId,
         HashLabel::LogEntry,
         HashLabel::Wraps,
@@ -79,6 +80,7 @@ impl HashLabel {
         HashLabel::Render,
         HashLabel::LinkId,
         HashLabel::State,
+        HashLabel::Verdicts,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -98,6 +100,7 @@ impl HashLabel {
             HashLabel::Render => "bello/render/v1",
             HashLabel::LinkId => "bello/link-id/v1",
             HashLabel::State => "bello/state/v1",
+            HashLabel::Verdicts => "bello/verdicts/v1",
         }
     }
 }
@@ -266,6 +269,23 @@ pub fn state_hash(encoded_state: &[u8]) -> [u8; 32] {
     labelled(HashLabel::State, &[encoded_state])
 }
 
+/// `bello/verdicts/v1`: the verdict digest of a membership log at the head
+/// `(head_seq, head_hash)`, over one verdict byte per entry from seq 0 (1
+/// valid, 2 no-op by a non-member signer, 3 no-op invalid by a member). Two
+/// devices compare it in full to confirm a join whose key history chain
+/// passed over an epoch.
+pub fn verdict_digest(
+    space_id: &SpaceId,
+    head_seq: u64,
+    head_hash: &[u8; 32],
+    verdicts: &[u8],
+) -> [u8; 32] {
+    labelled(
+        HashLabel::Verdicts,
+        &[&space_id.0, &head_seq.to_be_bytes(), head_hash, verdicts],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +350,10 @@ mod tests {
             ("bello/render/v1", render_key(&bytes).to_vec()),
             ("bello/link-id/v1", link_local_id(&id16, &space.0).to_vec()),
             ("bello/state/v1", state_hash(&bytes).to_vec()),
+            (
+                "bello/verdicts/v1",
+                verdict_digest(&space, session, &h1, &[1, 3, 2, 1]).to_vec(),
+            ),
         ];
 
         let expected = h["outputs"].as_array().unwrap();
@@ -388,7 +412,7 @@ mod tests {
             ]
             .map(String::from),
         );
-        assert_eq!(all.len(), 5 + 12 + 5 + 15 + 3);
+        assert_eq!(all.len(), 5 + 12 + 5 + 16 + 3);
 
         let mut seen = std::collections::HashSet::new();
         for label in &all {
