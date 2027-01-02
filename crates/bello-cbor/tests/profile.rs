@@ -172,6 +172,18 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Result<(), Error>)> {
             h("9b0000000100000000"),
             Err(Error::Truncated),
         ),
+        // The claimed length is checked against the bytes left before the
+        // first element is read, so these are truncated, not simple-value.
+        (
+            "array claiming more elements than bytes left",
+            h("83f7"),
+            Err(Error::Truncated),
+        ),
+        (
+            "map claiming more entries than bytes left",
+            h("a200f7"),
+            Err(Error::Truncated),
+        ),
     ]
 }
 

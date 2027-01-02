@@ -651,6 +651,8 @@ The wire format limits an encoded envelope to 4 MiB. Estimates for the test fixt
 | Full snapshot of the vocabulary with history | 1 to 4 MiB | Falls back to a shallow snapshot when the full one would exceed 3.5 MiB |
 | Vocabulary publish: state (zstd) plus 2,000 media records | About 150 KiB plus 250 KiB | A publish whose padded payload would exceed 4 MiB is refused with an explanation; the fixture leaves about ten times headroom |
 
+Chunk D5 measured the vocabulary fixture's published state (`crates/bello-model/tests/publish_state.rs`): 489 KiB encoded and about 175,000 CBOR items, 254 KiB after compression with `ruzstd`'s fastest level. Random Ids don't compress, so the state only halves; with 2,000 media records of about 120 bytes each, the fixture's publish is about 0.5 MiB, well within the 4 MiB limit.
+
 Chunk D3 measured the media fixture (`large_imports_split_and_stay_valid` in `crates/bello-model/tests/media_draft.rs`): 2,000 items (800 images, each with a thumbnail, half with renditions) added as one action take 5 commits, 375 KiB of updates (under 200 bytes an item), and a 444 KiB full snapshot. Records of large actions leave their items out (see [how the core uses Loro](#how-the-core-uses-loro)): listing every Id made the fixture's updates several times larger, and trashing 800 images now takes well under 200 KiB.
 
 Chunk D2 measured the vocabulary fixture (`cargo bench -p bello-model --bench vocab`): a typical action's updates are about 170 bytes (a relabel, a hide, a move) and a new 42-cell page about 7.4 KiB; creating the whole fixture as one action took 17 commits of 16 to 53 KiB each; all updates together are 857 KiB, the full snapshot 1.7 MiB and a state-only snapshot 1.2 MiB. The split uses an upper bound on each item's encoded size that counts every string, with generous overheads, plus the commit message once per 4 KiB, because Loro repeats it in each stored change. A part closes at 256 KiB of that bound, and a single item whose bound exceeds 1 MiB refuses the action before anything is written. Calendar, media and publish sizes are measured by the chunks that build them.
@@ -697,9 +699,9 @@ PublishPayload = {
   ? 11: bstr .size 32,     ; rollback of: envelope hash of the publish whose state this restores
   ? 12: PublishGroup,
   13: bstr,                ; state: deterministic CBOR of the type's published state, zstd-compressed
-  ? 14: [+ MediaRecord],   ; every media item the state references, including renditions and thumbnails
+  ? 14: [+ MediaRecord],   ; every media item the state references, including renditions and thumbnails, ascending by media Id
   ? 15: [+ SummaryItem],   ; change summary against the base
-  ? 16: [+ bstr .size 16], ; ids of live-added events this publish absorbs (calendar only)
+  ? 16: [+ bstr .size 16], ; ids of live-added events this publish absorbs (calendar only), ascending
 }
 
 PublishGroup = { 1: bstr .size 16, 2: [+ document-id] }   ; group id, member document ids, ascending
@@ -711,6 +713,7 @@ MediaRecord = {
   ? 4: uint, ? 5: uint,    ; width, height
   ? 6: uint,               ; duration in milliseconds
   ? 7: bstr .size 16,      ; rendition Id
+  ? 8: bstr .size 16,      ; thumbnail Id
 }
 
 SummaryItem = {
@@ -721,7 +724,7 @@ SummaryItem = {
 }
 ```
 
-Each type's published state is the entity tables above, encoded as [described](#encoding-published-states-and-hashes), without draft-only fields. Trashed items, unplaced cells, unsettled suggestions, adult-only events, author notes and the authors' navigation aids (page list, library links and "used by" labels) are left out. Hidden and reserved cells are included, because the communicator's device needs their positions. Compression (zstd, pinned crate, level 3; the output needn't be deterministic, because the envelope is signed as sent) happens before the envelope layer pads and encrypts; publish payloads are written by authors only, so compression side channels do not arise.
+Each type's published state is the entity tables above, encoded as [described](#encoding-published-states-and-hashes), without draft-only fields. Trashed items, unplaced cells, unsettled suggestions, adult-only events, author notes and the authors' navigation aids (page list, library links and "used by" labels) are left out. Hidden and reserved cells are included, because the communicator's device needs their positions. Compression (zstd, with the pinned pure-Rust `ruzstd` crate at its fastest level, about zstd level 1; the output needn't be deterministic, because the envelope is signed as sent) happens before the envelope layer pads and encrypts; publish payloads are written by authors only, so compression side channels do not arise. A receiver decompresses field 13 to at most 8 MiB and decodes the state within 2^20 data items, and the publisher refuses a state over either bound ([data model wire format, section 9.5](data-model-wire-format.md#95-publish-payloads)).
 
 The communicator's device needs nothing from the draft or the media library to render a publish.
 
@@ -1082,7 +1085,7 @@ Items 1 to 8 are defaults adopted after review round 1; item 9 is a later produc
 2. **Media garbage collection.** Keep every blob in version 1. Later, an admin-signed "release blobs" request; meanwhile the app warns authors when a space reaches 80% of its quota, once the server reports usage ([encryption remaining open question 5](encryption.md#remaining-open-questions)).
 3. **Per-document write restrictions.** Not in version 1: publishing already gates what the communicator sees, and voice renders are trusted only from publishers.
 4. **Live add on the same day.** Deterministic: eligible only if the event's date is after the date of the change's claimed time, in the profile time zone.
-5. **Compression.** zstd, pinned crate, level 3; the output need not be deterministic.
+5. **Compression.** zstd, pinned crate; the output need not be deterministic. Chunk D5 uses the pure-Rust `ruzstd` crate, whose encoder offers only its fastest level (about zstd level 1) rather than level 3: the decoder that reads other devices' publishes is then memory safe with no C library, and the fixture's publish is far within the size limit either way (see [envelope sizes](#envelope-sizes)).
 6. **Local edits of linked pages.** Visibility only in version 1.
 7. **Retention.** 90 days by default for Recently deleted and recently hidden; configurable per space later.
 8. **Conflict detection cost.** The incremental, persisted heads index is built in chunk D7 from the start.

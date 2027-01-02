@@ -264,27 +264,38 @@ impl<K: CollectionKey, V: Encode> Encode for BTreeMap<K, V> {
 
 impl<K: CollectionKey, V: Decode> Decode for BTreeMap<K, V> {
     fn from_value(value: &Value) -> Result<Self, DecodeError> {
-        let items = match value {
-            Value::Array(items) if items.is_empty() => return Err(DecodeError::EmptyList),
-            Value::Array(items) => items,
-            other => return Err(type_error(other)),
-        };
-        let mut map = BTreeMap::new();
-        for item in items {
-            let [k, v] = expect_fixed_array::<2>(item)?;
-            let key = K::from_value(k)?;
-            if let Some((last, _)) = map.last_key_value() {
-                match key.cmp(last) {
-                    core::cmp::Ordering::Equal => return Err(DecodeError::DuplicateCollectionKey),
-                    core::cmp::Ordering::Less => return Err(DecodeError::UnsortedCollection),
-                    core::cmp::Ordering::Greater => {}
-                }
-            }
-            let value = V::from_value(v)?;
-            map.insert(key, value);
-        }
-        Ok(map)
+        decode_pairs_with(value, V::from_value)
     }
+}
+
+/// Decodes a keyed collection whose values `f` decodes: an array of `[key,
+/// value]` pairs sorted by key bytes, with no duplicate keys, never empty.
+/// Each pair is checked in section 9's order: its shape, the key, the key's
+/// order against the previous key, then the value.
+pub(crate) fn decode_pairs_with<K: CollectionKey, V>(
+    value: &Value,
+    f: impl Fn(&Value) -> Result<V, DecodeError>,
+) -> Result<BTreeMap<K, V>, DecodeError> {
+    let items = match value {
+        Value::Array(items) if items.is_empty() => return Err(DecodeError::EmptyList),
+        Value::Array(items) => items,
+        other => return Err(type_error(other)),
+    };
+    let mut map = BTreeMap::new();
+    for item in items {
+        let [k, v] = expect_fixed_array::<2>(item)?;
+        let key = K::from_value(k)?;
+        if let Some((last, _)) = map.last_key_value() {
+            match key.cmp(last) {
+                core::cmp::Ordering::Equal => return Err(DecodeError::DuplicateCollectionKey),
+                core::cmp::Ordering::Less => return Err(DecodeError::UnsortedCollection),
+                core::cmp::Ordering::Greater => {}
+            }
+        }
+        let value = f(v)?;
+        map.insert(key, value);
+    }
+    Ok(map)
 }
 
 /// A set of field numbers, such as an override's cleared fields: an array of
@@ -364,6 +375,16 @@ impl MapWriter {
         }
     }
 
+    /// An already built item, omitted when `None`: for structures whose
+    /// encoder builds the value itself (such as a published state's
+    /// entities, which leave out draft-only fields).
+    pub(crate) fn item(mut self, key: u64, value: Option<Value>) -> Self {
+        if let Some(value) = value {
+            self.0.insert(key, value);
+        }
+        self
+    }
+
     /// The finished map, its entries in ascending key order.
     pub fn finish(self) -> Value {
         Value::from(self.0)
@@ -371,6 +392,10 @@ impl MapWriter {
 }
 
 /// Reads the map of an entity or small value structure.
+///
+/// Not to be confused with `bello_cbor::MapReader`, re-exported as
+/// [`crate::cbor::MapReader`], which reads an owned map and reports an
+/// unknown key where the read reaches it.
 ///
 /// Unknown keys are checked up front, in [`new`](Self::new), before any
 /// field: section 9's order reports `unknown-key` before `missing-key` or any

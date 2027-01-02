@@ -473,6 +473,22 @@
       },
       "name": "array claiming 2^32 elements",
       "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": "83f7"
+      },
+      "name": "array claiming more elements than bytes left",
+      "valid": false
+    },
+    {
+      "error": "truncated",
+      "inputs": {
+        "cbor_hex": "a200f7"
+      },
+      "name": "map claiming more entries than bytes left",
+      "valid": false
     }
   ],
   "description": "The deterministic CBOR profile (sections 1.2 and 1.3): encodings a decoder accepts, which re-encode to the same bytes, and encodings it rejects. Error codes: truncated, trailing-bytes, non-shortest, indefinite-length, reserved, negative-integer, tag, float, simple-value, non-integer-key, duplicate-key, unsorted-keys, too-deep, invalid-utf8. Additional information 28 to 30 is reserved in every major type, 0xfc to 0xfe included. Where an input breaks several rules, the code is for the first one met reading left to right.",
