@@ -101,6 +101,7 @@ pub enum Detail {
     GenesisShape = 43,
     RecoveryShape = 44,
     RecoveryPending = 45,
+    TooManyProposals = 46,
     // Envelopes.
     SenderMismatch = 50,
     NotAWriter = 51,

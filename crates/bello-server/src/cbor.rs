@@ -19,6 +19,38 @@ use core::fmt;
 /// Maximum nesting of arrays and maps, counting the outermost (section 1.2).
 pub const MAX_DEPTH: usize = 16;
 
+/// Resource limits for one decode. Besides the profile's nesting limit, a
+/// cap on the number of items stops a small input from expanding into a
+/// large tree (a 4 MiB frame of empty arrays would otherwise become
+/// millions of values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Most data items, map keys included, in one decode.
+    pub max_items: usize,
+    /// Most levels of arrays and maps, at most [`MAX_DEPTH`].
+    pub max_depth: usize,
+}
+
+impl Limits {
+    /// For anything a client sends: frames, log headers, wraps and
+    /// envelope headers. The largest legitimate one, a header with 64
+    /// access ops, has under 1000 items.
+    pub const CLIENT: Limits = Limits {
+        max_items: 4096,
+        max_depth: MAX_DEPTH,
+    };
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::CLIENT
+    }
+}
+
+/// Largest capacity reserved up front for an array or map; longer ones
+/// grow as their items are actually read.
+const MAX_PREALLOC: usize = 1024;
+
 /// A decoded CBOR item in the wire profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -51,9 +83,21 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Decodes exactly one top-level item occupying all of `bytes`.
+/// Decodes exactly one top-level item occupying all of `bytes`, under
+/// [`Limits::CLIENT`].
 pub fn decode(bytes: &[u8]) -> Result<Value, DecodeError> {
-    let mut d = Decoder { buf: bytes, pos: 0 };
+    decode_with(bytes, Limits::CLIENT)
+}
+
+/// Decodes exactly one top-level item occupying all of `bytes`, under
+/// `limits`.
+pub fn decode_with(bytes: &[u8], limits: Limits) -> Result<Value, DecodeError> {
+    let mut d = Decoder {
+        buf: bytes,
+        pos: 0,
+        items: 0,
+        limits,
+    };
     let value = d.item(1)?;
     if d.pos != bytes.len() {
         return Err(DecodeError("trailing bytes"));
@@ -64,6 +108,8 @@ pub fn decode(bytes: &[u8]) -> Result<Value, DecodeError> {
 struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
+    items: usize,
+    limits: Limits,
 }
 
 impl Decoder<'_> {
@@ -137,7 +183,16 @@ impl Decoder<'_> {
         Ok(n)
     }
 
+    fn count(&mut self) -> Result<(), DecodeError> {
+        self.items += 1;
+        if self.items > self.limits.max_items {
+            return Err(DecodeError("too many items"));
+        }
+        Ok(())
+    }
+
     fn item(&mut self, depth: usize) -> Result<Value, DecodeError> {
+        self.count()?;
         let (major, info, arg) = self.head()?;
         match major {
             0 => Ok(Value::Uint(arg)),
@@ -153,23 +208,24 @@ impl Decoder<'_> {
                 Ok(Value::Text(s.to_owned()))
             }
             4 => {
-                if depth > MAX_DEPTH {
+                if depth > self.limits.max_depth.min(MAX_DEPTH) {
                     return Err(DecodeError("nesting too deep"));
                 }
                 let n = self.length(arg, 1)?;
-                let mut items = Vec::with_capacity(n);
+                let mut items = Vec::with_capacity(n.min(MAX_PREALLOC));
                 for _ in 0..n {
                     items.push(self.item(depth + 1)?);
                 }
                 Ok(Value::Array(items))
             }
             5 => {
-                if depth > MAX_DEPTH {
+                if depth > self.limits.max_depth.min(MAX_DEPTH) {
                     return Err(DecodeError("nesting too deep"));
                 }
                 let n = self.length(arg, 2)?;
-                let mut entries: Vec<(u64, Value)> = Vec::with_capacity(n);
+                let mut entries: Vec<(u64, Value)> = Vec::with_capacity(n.min(MAX_PREALLOC));
                 for _ in 0..n {
+                    self.count()?;
                     let (key_major, _, key) = self.head()?;
                     if key_major != 0 {
                         return Err(DecodeError("map key is not an unsigned integer"));
@@ -528,6 +584,27 @@ mod tests {
         // An array claiming 2^32 elements in a 5-byte input.
         assert_eq!(decode(&h("9affffffff")), Err(DecodeError("truncated")));
         assert_eq!(decode(&h("baffffffff")), Err(DecodeError("truncated")));
+    }
+
+    #[test]
+    fn item_limit_stops_expansion() {
+        // An array of 5000 empty arrays: small input, many values.
+        let mut bytes = vec![0x99, 0x13, 0x88];
+        bytes.extend(std::iter::repeat_n(0x80u8, 5000));
+        assert_eq!(decode(&bytes), Err(DecodeError("too many items")));
+        let roomy = Limits {
+            max_items: 10_000,
+            max_depth: MAX_DEPTH,
+        };
+        assert!(decode_with(&bytes, roomy).is_ok());
+        // Map keys count too.
+        let mut map = vec![0xb9, 0x08, 0x00];
+        for k in 0u16..2048 {
+            map.push(0x19);
+            map.extend((256 + k).to_be_bytes());
+            map.push(0x00);
+        }
+        assert_eq!(decode(&map), Err(DecodeError("too many items")));
     }
 
     #[test]

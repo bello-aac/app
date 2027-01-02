@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS envelopes (
     PRIMARY KEY (space_id, cursor)
 );
 CREATE INDEX IF NOT EXISTS envelopes_by_document ON envelopes (space_id, document_id, cursor);
-CREATE INDEX IF NOT EXISTS envelopes_by_sender ON envelopes (space_id, sender, device_seq);
+CREATE UNIQUE INDEX IF NOT EXISTS envelopes_by_sender ON envelopes (space_id, sender, device_seq);
 CREATE TABLE IF NOT EXISTS media (
     space_id BLOB NOT NULL REFERENCES spaces(space_id) ON DELETE CASCADE,
     address BLOB NOT NULL,
@@ -94,6 +94,11 @@ CREATE TABLE IF NOT EXISTS nameplates (
 ";
 
 /// A store in one SQLite database file.
+///
+/// One connection behind one mutex serialises every call. Long calls,
+/// hashing a large media blob on completion and the periodic purge, hold it
+/// for their whole run; that is acceptable for version 1 and a connection
+/// pool is the upgrade path.
 pub struct SqliteStore(Mutex<Connection>);
 
 fn be(e: rusqlite::Error) -> StoreError {
@@ -131,7 +136,10 @@ impl SqliteStore {
         let conn = Connection::open(path).map_err(be)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(be)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
+        // FULL: with WAL, NORMAL can lose the last commits on power loss,
+        // which would move a log head backwards and fork the log for
+        // devices that already saw the lost entries.
+        conn.pragma_update(None, "synchronous", "FULL")
             .map_err(be)?;
         Self::init(conn)
     }
@@ -351,15 +359,19 @@ impl Store for SqliteStore {
     }
 
     fn documents(&self, space: &SpaceId, after: u64) -> StoreResult<(Vec<(DocumentId, u64)>, u64)> {
+        // One lock and a bound on the cursor, so the list and the latest
+        // cursor describe the same moment.
         let conn = self.lock()?;
+        let latest = latest_cursor(&conn, space)?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT document_id, MAX(cursor) FROM envelopes
-                 WHERE space_id = ?1 AND cursor > ?2 GROUP BY document_id ORDER BY document_id",
+                 WHERE space_id = ?1 AND cursor > ?2 AND cursor <= ?3
+                 GROUP BY document_id ORDER BY document_id",
             )
             .map_err(be)?;
         let rows = stmt
-            .query_map(params![space.as_slice(), int(after)?], |r| {
+            .query_map(params![space.as_slice(), int(after)?, int(latest)?], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
             })
             .map_err(be)?;
@@ -368,21 +380,11 @@ impl Store for SqliteStore {
             let (d, c) = row.map_err(be)?;
             docs.push((fixed(d)?, uint(c)));
         }
-        drop(stmt);
-        drop(conn);
-        Ok((docs, self.latest_cursor(space)?))
+        Ok((docs, latest))
     }
 
     fn latest_cursor(&self, space: &SpaceId) -> StoreResult<u64> {
-        let conn = self.lock()?;
-        let max: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(cursor) FROM envelopes WHERE space_id = ?1",
-                params![space.as_slice()],
-                |r| r.get(0),
-            )
-            .map_err(be)?;
-        Ok(max.map_or(0, uint))
+        latest_cursor(&*self.lock()?, space)
     }
 
     fn bytes_used(&self, space: &SpaceId) -> StoreResult<u64> {
@@ -768,4 +770,15 @@ fn discard(conn: &Connection, space: &SpaceId, address: &Hash32) -> StoreResult<
         add_bytes(conn, space, -r)?;
     }
     Ok(())
+}
+
+fn latest_cursor(conn: &Connection, space: &SpaceId) -> StoreResult<u64> {
+    let max: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(cursor) FROM envelopes WHERE space_id = ?1",
+            params![space.as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(be)?;
+    Ok(max.map_or(0, uint))
 }

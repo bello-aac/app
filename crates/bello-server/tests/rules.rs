@@ -846,3 +846,219 @@ fn state_survives_storage_encoding() {
     assert_eq!(decoded, h.state);
     assert_eq!(decoded.head_hash, h.log.head_hash);
 }
+
+/// Lapses take effect at once: an op after the one that removes the
+/// proposer can't cancel (or execute) its proposal.
+#[test]
+fn cancel_after_removing_the_proposer_in_one_entry_is_refused() {
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let p = Dev::admin();
+    h.ops(&admin, vec![p.add()]).unwrap();
+    h.ops(&p, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+        .unwrap();
+    let r = h.head_ref();
+    assert_eq!(
+        h.ops(&admin, vec![AccessOp::Remove(p.id()), AccessOp::Cancel(r)]),
+        Err(Detail::ProposalNotPending)
+    );
+}
+
+/// Removing and re-adding the proposer's key in one entry still lapses its
+/// proposals.
+#[test]
+fn remove_then_re_add_in_one_entry_lapses_proposals() {
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let p = Dev::admin();
+    h.ops(&admin, vec![p.add()]).unwrap();
+    h.ops(&p, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+        .unwrap();
+    let r = h.head_ref();
+    h.ops(&admin, vec![AccessOp::Remove(p.id()), p.add()])
+        .unwrap();
+    assert_eq!(h.flag(&p), Some(Flag::Admin));
+    assert_eq!(h.state.proposals[0].status, ProposalStatus::Lapsed);
+    h.now += PROPOSAL_DELAY;
+    assert_eq!(
+        h.ops(&admin, vec![AccessOp::Execute(r)]),
+        Err(Detail::ProposalNotPending)
+    );
+}
+
+/// An admin-member-admin flip inside one entry lapses the proposer's
+/// proposals.
+#[test]
+fn flag_flip_in_one_entry_lapses_proposals() {
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let p = Dev::admin();
+    h.ops(&admin, vec![p.add()]).unwrap();
+    h.ops(
+        &admin,
+        vec![AccessOp::Propose(vec![InnerOp::SetFlag(
+            p.id(),
+            Flag::Member,
+        )])],
+    )
+    .unwrap();
+    let demote = h.head_ref();
+    h.ops(&p, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+        .unwrap();
+    let delete = h.head_ref();
+    h.now += PROPOSAL_DELAY;
+    h.ops(
+        &admin,
+        vec![
+            AccessOp::Execute(demote),
+            AccessOp::SetFlag(p.id(), Flag::Admin),
+        ],
+    )
+    .unwrap();
+    assert_eq!(h.flag(&p), Some(Flag::Admin));
+    let status = |r: ProposalRef| {
+        h.state
+            .proposals
+            .iter()
+            .find(|x| x.reference == r)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(demote), ProposalStatus::Executed);
+    assert_eq!(status(delete), ProposalStatus::Lapsed);
+    assert_eq!(
+        h.ops(&admin, vec![AccessOp::Execute(delete)]),
+        Err(Detail::ProposalNotPending)
+    );
+}
+
+/// A proposal whose inner ops remove its own proposer still executes; the
+/// proposer's other proposals lapse.
+#[test]
+fn execute_removing_its_own_proposer() {
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let p = Dev::admin();
+    h.ops(&admin, vec![p.add()]).unwrap();
+    h.ops(&p, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+        .unwrap();
+    let other = h.head_ref();
+    h.ops(&p, vec![AccessOp::Propose(vec![InnerOp::Remove(p.id())])])
+        .unwrap();
+    let leave = h.head_ref();
+    h.now += PROPOSAL_DELAY;
+    let e = h
+        .log
+        .draft(&admin, vec![AccessOp::Execute(leave)])
+        .new_epoch()
+        .sign(&admin);
+    h.apply(&e).unwrap();
+    assert_eq!(h.flag(&p), None);
+    let status = |r: ProposalRef| {
+        h.state
+            .proposals
+            .iter()
+            .find(|x| x.reference == r)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(leave), ProposalStatus::Executed);
+    assert_eq!(status(other), ProposalStatus::Lapsed);
+}
+
+/// A member never removes the recovery key, even one it sponsored (here,
+/// an admin that added it and was later demoted). It may remove other keys
+/// it sponsored whatever their flag, with the last-admin rule as backstop.
+#[test]
+fn members_never_remove_the_recovery_key() {
+    let a1 = Dev::admin();
+    let mut h = H::new(&a1);
+    let (a2, rec) = (Dev::admin(), Dev::recovery());
+    h.ops(&a1, vec![a2.add(), rec.add()]).unwrap();
+    let m2 = Dev::member();
+    h.ops(&a1, vec![m2.add()]).unwrap();
+    h.ops(
+        &a2,
+        vec![AccessOp::Propose(vec![InnerOp::SetFlag(
+            a1.id(),
+            Flag::Member,
+        )])],
+    )
+    .unwrap();
+    let r = h.head_ref();
+    h.now += PROPOSAL_DELAY;
+    h.ops(&a2, vec![AccessOp::Execute(r)]).unwrap();
+    assert_eq!(h.flag(&a1), Some(Flag::Member));
+    assert_eq!(h.state.device(&rec.id()).unwrap().sponsor, Some(a1.id()));
+    assert_eq!(
+        h.ops(&a1, vec![AccessOp::Remove(rec.id())]),
+        Err(Detail::OpNotAllowed)
+    );
+    // A sponsored device promoted to admin may still be removed by its
+    // sponsor.
+    h.ops(&a2, vec![AccessOp::SetFlag(m2.id(), Flag::Admin)])
+        .unwrap();
+    let e = h
+        .log
+        .draft(&a1, vec![AccessOp::Remove(m2.id())])
+        .new_epoch()
+        .sign(&a1);
+    h.apply(&e).unwrap();
+    assert_eq!(h.flag(&m2), None);
+}
+
+#[test]
+fn pending_admin_proposals_are_capped_but_never_block_recovery() {
+    use bello_server::rules::MAX_PENDING_PROPOSALS;
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let rec = Dev::recovery();
+    h.ops(&admin, vec![rec.add()]).unwrap();
+    for _ in 0..MAX_PENDING_PROPOSALS {
+        h.ops(&admin, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+            .unwrap();
+    }
+    assert_eq!(
+        h.ops(&admin, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])]),
+        Err(Detail::TooManyProposals)
+    );
+    let pending = Dev::member();
+    h.ops(
+        &rec,
+        vec![
+            pending.add(),
+            AccessOp::Propose(vec![InnerOp::SetFlag(pending.id(), Flag::Admin)]),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn resolved_proposals_are_pruned() {
+    use bello_server::rules::KEPT_RESOLVED_PROPOSALS;
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let a2 = Dev::admin();
+    h.ops(&admin, vec![a2.add()]).unwrap();
+    for _ in 0..KEPT_RESOLVED_PROPOSALS + 10 {
+        h.ops(&admin, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+            .unwrap();
+        let r = h.head_ref();
+        h.ops(&a2, vec![AccessOp::Cancel(r)]).unwrap();
+    }
+    h.ops(&admin, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+        .unwrap();
+    let resolved = h
+        .state
+        .proposals
+        .iter()
+        .filter(|p| p.status != ProposalStatus::Pending)
+        .count();
+    assert_eq!(resolved, KEPT_RESOLVED_PROPOSALS);
+    assert_eq!(h.state.proposals.len(), KEPT_RESOLVED_PROPOSALS + 1);
+    // The latest are kept.
+    assert_eq!(
+        h.state.proposals.last().unwrap().status,
+        ProposalStatus::Pending
+    );
+}
