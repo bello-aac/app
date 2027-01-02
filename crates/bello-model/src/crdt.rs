@@ -43,7 +43,9 @@
 use std::collections::BTreeMap;
 
 use bello_cbor::MAX_DEPTH;
-use loro::{Container, ContainerID, ContainerType, ID, LoroDoc, LoroValue, ValueOrContainer};
+use loro::{
+    Container, ContainerID, ContainerType, ID, IdSpan, LoroDoc, LoroValue, ValueOrContainer,
+};
 
 use crate::deep::{DeepValue, DocumentRoots, DocumentType, StateHash};
 use crate::error::StateError;
@@ -107,32 +109,88 @@ pub fn document_roots(doc: &LoroDoc, doc_type: DocumentType) -> Result<DocumentR
 /// (chunk D10). Receiving change payloads runs the same check on each
 /// imported span (chunk D4).
 pub fn check_roots(doc: &LoroDoc, doc_type: DocumentType) -> Result<(), StateError> {
-    let schema = doc_type.roots();
     let start = doc.shallow_since_vv();
     for (peer, end) in doc.oplog_vv().iter() {
         let from = start.get(peer).copied().unwrap_or(0);
-        if *end <= from {
-            continue;
+        if *end > from {
+            check_roots_in(doc, doc_type, IdSpan::new(*peer, from, *end))?;
         }
-        let changed = doc
-            .try_get_changed_containers_in(ID::new(*peer, from), (*end - from) as usize)
+    }
+    Ok(())
+}
+
+/// [`check_roots`] for the operations in one ID span: every root container
+/// they touch must be one of `doc_type`'s schema roots, of kind map. Receiving
+/// a change payload runs this on each span it imported (data model, "Loro
+/// details confirmed in chunk D2", item 8), so an envelope that touches any
+/// other root, including the synthetic root behind a mergeable child
+/// container, is quarantined.
+///
+/// The span must be in `doc`'s operation log and not behind a shallow
+/// snapshot's start; otherwise this fails with [`StateError::UnknownRoot`],
+/// because the roots can't be shown to be in the schema.
+pub fn check_roots_in(
+    doc: &LoroDoc,
+    doc_type: DocumentType,
+    span: IdSpan,
+) -> Result<(), StateError> {
+    let schema = doc_type.roots();
+    let len = usize::try_from(span.counter.end - span.counter.start)
+        .map_err(|_| StateError::UnknownRoot)?;
+    if len == 0 {
+        return Ok(());
+    }
+    let changed =
+        guarded(|| doc.try_get_changed_containers_in(ID::new(span.peer, span.counter.start), len))
             .map_err(|_| StateError::UnknownRoot)?;
-        for id in changed {
-            if let ContainerID::Root {
-                name,
-                container_type,
-            } = &id
-            {
-                if !schema.contains(&name.as_str()) {
-                    return Err(StateError::UnknownRoot);
-                }
-                if *container_type != ContainerType::Map {
-                    return Err(StateError::RootKind);
-                }
+    for id in changed {
+        if let ContainerID::Root {
+            name,
+            container_type,
+        } = &id
+        {
+            if !schema.contains(&name.as_str()) {
+                return Err(StateError::UnknownRoot);
+            }
+            if *container_type != ContainerType::Map {
+                return Err(StateError::RootKind);
             }
         }
     }
     Ok(())
+}
+
+/// Why a guarded Loro call failed.
+#[derive(Debug)]
+pub enum Guarded {
+    /// Loro returned an error.
+    Loro(loro::LoroError),
+    /// Loro panicked. The document the call used may be inconsistent and
+    /// must not be used again.
+    Panicked,
+}
+
+impl core::fmt::Display for Guarded {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Guarded::Loro(e) => write!(f, "loro error: {e}"),
+            Guarded::Panicked => f.write_str("loro panicked"),
+        }
+    }
+}
+
+impl std::error::Error for Guarded {}
+
+/// Runs a Loro call on input from another device, turning an error or a
+/// panic into [`Guarded`] (data model, peer binding check 5: hostile input).
+/// For a pinned Loro version the outcome is deterministic. After
+/// [`Guarded::Panicked`], the caller drops every document the call touched.
+pub fn guarded<T>(f: impl FnOnce() -> loro::LoroResult<T>) -> Result<T, Guarded> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(Guarded::Loro(e)),
+        Err(_) => Err(Guarded::Panicked),
+    }
 }
 
 /// The state hash of `doc` as a document of `doc_type`, or why it is

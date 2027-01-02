@@ -184,6 +184,13 @@ def cbor_value(type_name, value):
     if type_name == "Colour":
         assert 0 <= value <= 0xFFFFFFFF
         return value
+    if type_name == "ChangePayload":
+        return {
+            1: 1,
+            2: value["doc_type"],
+            3: list(value["sessions"]),
+            4: bytes.fromhex(value["updates_hex"]),
+        }
     raise ValueError(type_name)
 
 
@@ -576,6 +583,47 @@ def d_civil_time(v):
         raise Reject("bad-text")
 
 
+def d_sessions(v):
+    if type(v) is not list:
+        raise kind_error(v)
+    if not v:
+        raise Reject("empty-list")
+    last = None
+    for s in v:
+        d_uint(s)
+        if last is not None and s == last:
+            raise Reject("duplicate-collection-key")
+        if last is not None and s < last:
+            raise Reject("unsorted-collection")
+        last = s
+
+
+def d_payload_version(v):
+    if type(v) is not int:
+        raise kind_error(v)
+    if v != 1:
+        raise Reject("bad-enum")
+
+
+def d_bytes(v):
+    if type(v) is not bytes:
+        raise kind_error(v)
+
+
+def d_change_payload(v):
+    """data-model.md, "Change payload": version 1, a document type code 1
+    to 5, strictly ascending sessions, the Loro updates."""
+    d_map(
+        v,
+        {
+            1: (True, d_payload_version),
+            2: (True, lambda x: d_enum(x, 5)),
+            3: (True, d_sessions),
+            4: (True, d_bytes),
+        },
+    )
+
+
 TYPE_DECODERS = {
     "Id": d_id,
     "LocalText": d_local_text,
@@ -587,6 +635,7 @@ TYPE_DECODERS = {
     "CivilDate": d_civil_date,
     "CivilTime": d_civil_time,
     "Colour": lambda v: d_uint(v, 0, 0xFFFFFFFF),
+    "ChangePayload": d_change_payload,
 }
 
 
@@ -662,6 +711,16 @@ FULL_IMAGE = {
 MIN_IMAGE = {"media_hex": ID_B, "fit": "contain", "pad": 0, "animate": False}
 
 VALID_VALUES = [
+    (
+        "ChangePayload",
+        "calendar change from two sessions",
+        {"doc_type": 2, "sessions": [0, 3], "updates_hex": "aabb"},
+    ),
+    (
+        "ChangePayload",
+        "media library change, large session number",
+        {"doc_type": 5, "sessions": [4294967296], "updates_hex": "6c6f726f"},
+    ),
     ("Id", "pattern id", ID_A),
     ("Id", "all zero id", "00" * 16),
     ("LocalText", "one language", {"en-GB": "more"}),
@@ -749,6 +808,18 @@ def hx(*parts):
 MIN_IMAGE_PAIRS = sorted(cbor_image_ref(MIN_IMAGE).items())
 
 INVALID_VALUES = [
+    # Change payloads (data-model.md, "Change payload").
+    ("ChangePayload", "payload not a map", hx("80"), "wrong-type"),
+    ("ChangePayload", "payload unknown key", hx("a5", "0101", "0201", "038100", "0441aa", "0500"), "unknown-key"),
+    ("ChangePayload", "payload missing updates", hx("a3", "0101", "0201", "038100"), "missing-key"),
+    ("ChangePayload", "payload version 2", hx("a4", "0102", "0201", "038100", "0441aa"), "bad-enum"),
+    ("ChangePayload", "payload document type 0", hx("a4", "0101", "0200", "038100", "0441aa"), "bad-enum"),
+    ("ChangePayload", "payload document type 6", hx("a4", "0101", "0206", "038100", "0441aa"), "bad-enum"),
+    ("ChangePayload", "payload no sessions", hx("a4", "0101", "0201", "0380", "0441aa"), "empty-list"),
+    ("ChangePayload", "payload sessions descending", hx("a4", "0101", "0201", "03820201", "0441aa"), "unsorted-collection"),
+    ("ChangePayload", "payload session repeated", hx("a4", "0101", "0201", "03820202", "0441aa"), "duplicate-collection-key"),
+    ("ChangePayload", "payload updates as text", hx("a4", "0101", "0201", "038100", "046161"), "wrong-type"),
+    ("ChangePayload", "payload null updates", hx("a4", "0101", "0201", "038100", "04f6"), "null"),
     # Profile errors.
     ("Rect", "non-minimal integer", hx("84", "1800", "00", "01", "01"), "non-shortest"),
     ("Rect", "non-minimal length", hx("9804", "00", "00", "01", "01"), "non-shortest"),

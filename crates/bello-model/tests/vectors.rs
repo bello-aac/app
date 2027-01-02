@@ -137,6 +137,7 @@ fn decode_as(type_name: &str, bytes: &[u8]) -> Result<(), DecodeError> {
         "CivilDate" => from_bytes::<CivilDate>(bytes).map(drop),
         "CivilTime" => from_bytes::<CivilTime>(bytes).map(drop),
         "Colour" => from_bytes::<Colour>(bytes).map(drop),
+        "ChangePayload" => bello_model::ChangePayload::decode(bytes).map(drop),
         other => panic!("unknown type {other}"),
     }
 }
@@ -185,6 +186,27 @@ fn value_vectors() {
                     &expected,
                 ),
                 "Colour" => check_valid(name, Colour(v.as_u64().unwrap() as u32), &expected),
+                "ChangePayload" => {
+                    let value = bello_model::ChangePayload {
+                        doc_type: bello_model::DocumentType::from_code(
+                            v["doc_type"].as_u64().unwrap(),
+                        )
+                        .unwrap(),
+                        sessions: v["sessions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|s| s.as_u64().unwrap())
+                            .collect(),
+                        updates: hex(&v["updates_hex"]),
+                    };
+                    assert_eq!(value.encode().unwrap(), expected, "encoding of {name}");
+                    assert_eq!(
+                        bello_model::ChangePayload::decode(&expected).unwrap(),
+                        value,
+                        "decoding of {name}"
+                    );
+                }
                 other => panic!("unknown type {other}"),
             }
         } else {

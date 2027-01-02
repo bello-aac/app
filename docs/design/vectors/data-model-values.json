@@ -5,6 +5,41 @@
  "description": "Encodings of the data model value types and rejected encodings. Valid cases give the value as JSON and its deterministic encoding; decoding the encoding must give the value back. In JSON values, Ids are 32 lowercase hex digits, Rect and Area are [4 integers], LocalText is an object from language tag to text, enumerated values are their names, and a null field is absent; an Id case's value is value_hex. Invalid cases give an encoding and the error a strict decoder reports for that type, in the order of section 9 of the data model wire format where a case has several faults. Error codes for the CBOR profile are those of cbor.json: truncated, trailing-bytes, non-shortest, indefinite-length, reserved, negative-integer, tag, float, simple-value, non-integer-key, duplicate-key, unsorted-keys, too-deep, invalid-utf8. Error codes for the structure: wrong-type, null, unknown-key, missing-key, wrong-length, wrong-size, empty-list, empty-structure, bad-enum, out-of-range, unsorted-collection, duplicate-collection-key, bad-text.",
  "cases": [
   {
+   "name": "calendar change from two sessions",
+   "type": "ChangePayload",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "doc_type": 2,
+     "sessions": [
+      0,
+      3
+     ],
+     "updates_hex": "aabb"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a401010202038200030442aabb"
+   }
+  },
+  {
+   "name": "media library change, large session number",
+   "type": "ChangePayload",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "doc_type": 5,
+     "sessions": [
+      4294967296
+     ],
+     "updates_hex": "6c6f726f"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a40101020503811b000000010000000004446c6f726f"
+   }
+  },
+  {
    "name": "pattern id",
    "type": "Id",
    "valid": true,
@@ -366,6 +401,105 @@
    "outputs": {
     "encoding_hex": "00"
    }
+  },
+  {
+   "name": "payload not a map",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "80"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "payload unknown key",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a5010102010381000441aa0500"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "payload missing updates",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a301010201038100"
+   },
+   "error": "missing-key"
+  },
+  {
+   "name": "payload version 2",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a4010202010381000441aa"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "payload document type 0",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a4010102000381000441aa"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "payload document type 6",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a4010102060381000441aa"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "payload no sessions",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40101020103800441aa"
+   },
+   "error": "empty-list"
+  },
+  {
+   "name": "payload sessions descending",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a401010201038202010441aa"
+   },
+   "error": "unsorted-collection"
+  },
+  {
+   "name": "payload session repeated",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a401010201038202020441aa"
+   },
+   "error": "duplicate-collection-key"
+  },
+  {
+   "name": "payload updates as text",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a401010201038100046161"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "payload null updates",
+   "type": "ChangePayload",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40101020103810004f6"
+   },
+   "error": "null"
   },
   {
    "name": "non-minimal integer",
