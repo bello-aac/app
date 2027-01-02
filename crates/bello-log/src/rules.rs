@@ -68,9 +68,9 @@ pub enum Delay {
 
 /// Why the honest server refuses an entry. Each variant is one check of
 /// sections 11.3, 11.5 and 5.4.1; [`RuleError::kind`] groups them the way
-/// the server reports them.
+/// the server reports them. Deliberately exhaustive: the server maps every
+/// variant to its own detail code, so a new rule must be mapped there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum RuleError {
     /// Check 2: `seq` or `prev hash` is not the head's (a lost
     /// compare-and-swap).
