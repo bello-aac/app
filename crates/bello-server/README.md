@@ -2,7 +2,27 @@
 
 The Bello AAC sync server core: chunk 7 of [the encryption design](../../docs/design/encryption.md), speaking the server protocol in section 11 of [the wire format](../../docs/design/encryption-wire-format.md). It is a relay and store for ciphertext. It orders each space's membership log, enforces the access list rules it can check from signed plaintext headers, and never has a key that opens user content.
 
-Nothing here is deployed anywhere. This change holds the storage and the rules; the message layer, the TLS WebSocket transport and the `bello-server` binary build on them in a stacked follow-up.
+Nothing here is deployed anywhere. This crate is for local development and tests until the rest of the sync stack exists.
+
+## Running it locally
+
+```sh
+# A throwaway self-signed certificate for localhost (printed at startup),
+# origin https://localhost:8443, data in ./bello-server.sqlite.
+cargo run -p bello-server -- --self-signed localhost
+
+# With a real certificate.
+cargo run -p bello-server --release -- \
+  --listen 0.0.0.0:443 --origin https://sync.example.org \
+  --cert fullchain.pem --key privkey.pem --db /var/lib/bello/server.sqlite
+
+# Require an operator-issued token to create spaces (repeatable).
+cargo run -p bello-server -- --self-signed localhost --creation-token some-long-random-string
+```
+
+Endpoints are `wss://<host>[:port]/v1/space` and `wss://<host>[:port]/v1/mailbox`. TLS 1.3 must terminate in this process: connection signatures cover the RFC 9266 `tls-exporter` value of the TLS connection, so a TLS-terminating proxy in front of it breaks authentication by design. A TCP (layer 4) proxy is fine. The `--origin` value must be exactly the origin clients use, because connection signatures cover it too.
+
+Limits (creation rate per IP, mailbox request rate per IP, envelope and append rates per space, storage quota, media size, documents per space, key cap) are in `config::Config`; the binary uses the defaults.
 
 ## What it stores
 
@@ -41,9 +61,11 @@ It can't see names, roles other than the admin flag, boards, calendars, recordin
 | `rules` | Genesis and append checks, as pure functions from state to state |
 | `state` | What the server tracks per space |
 | `store` | The storage trait and its two implementations |
+| `service` | The message layer: frames, authentication, requests (synchronous, transport-independent) |
+| `net` | TLS 1.3 and WebSocket transport (tokio, rustls with ring, tokio-tungstenite), channel binding, notifications |
 
 The `wire` types and the CBOR codec overlap with what the envelope and membership log chunks (4 and 5) define for clients. They are kept minimal and server-side here, and should move to one shared crate once those chunks land.
 
 ## Tests
 
-`cargo test -p bello-server` runs unit tests for the codec, structures and both stores, and a test per server rule (`tests/rules.rs`).
+`cargo test -p bello-server` runs unit tests for the codec, structures and both stores, a test per server rule (`tests/rules.rs`), and end-to-end tests (`tests/server.rs`) that start the server in-process with a self-signed certificate and talk to it over real TLS WebSocket connections: channel binding, compare-and-swap races, access list enforcement, envelopes, media, mailboxes and their expiry, creation limits, and oversized and malformed messages.

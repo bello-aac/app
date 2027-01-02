@@ -922,12 +922,15 @@ The server sends `ServerHello` first on every connection. This document defines 
 | 9 | Slot or id already taken |
 | 10 | Expired |
 | 11 | Quota exceeded |
+| 12 | Server error; the request may be retried |
 
-A non-zero status has body `{ ? 1: uint }`, an optional detail code for logs, unless the request's table below says otherwise.
+A non-zero status has body `{ ? 1: uint }`, an optional detail code for logs, unless the request's table below says otherwise. Detail codes are implementation-defined; clients MUST NOT depend on them.
+
+If the server cannot read a frame's request id (the message is not canonical CBOR, is not an array of `[req-id, type, body]` with `req-id >= 1`, or exceeds the frame limit in section 1.6), it answers with request id 0 (status 5, or 6 for an oversized message) and closes the connection. A text WebSocket message is treated the same way as an unreadable frame.
 
 ### 11.3 Connection authentication
 
-The first client frame on a space connection is `Auth` (type 1) or `CreateSpace` (type 2). Any other request before success gets status 4 and the connection closes.
+The first client frame on a space connection is `Auth` (type 1) or `CreateSpace` (type 2). Any other request before success gets status 4 and the connection closes. A failed `Auth` or `CreateSpace` also closes the connection: each challenge allows one attempt. An unknown space id in `Auth` gets the same status as a device id that is not on the list.
 
 ```
 exporter = TLS-Exporter(label = "EXPORTER-Channel-Binding", context = empty, length = 32)   ; RFC 9266
@@ -948,12 +951,12 @@ Genesis rules the server checks: the header's space id equals request field 2, s
 
 | Type | Request | Body | OK body | Checks and errors |
 | --- | --- | --- | --- | --- |
-| 3 | `AppendEntry` | `{1: LogEntry}` | `{1: seq, 2: entry hash}` | Section 11.5. Status 1 with body `{1: head seq, 2: head entry hash}` on a lost compare-and-swap. |
+| 3 | `AppendEntry` | `{1: LogEntry}` | `{1: seq, 2: entry hash}` | Section 11.5. Status 1 with body `{1: head seq, 2: head entry hash}` on a lost compare-and-swap. A connection authenticated with a device-only key (flag 3) gets status 4. The entry's validity does not depend on which connection uploaded it. |
 | 4 | `FetchLog` | `{1: from seq (inclusive), ? 2: limit, 3: parts}` | `{1: [* FetchedEntry], 2: head seq, 3: head entry hash}` | `parts` bit 0: include bodies; bit 1: include wraps. The server returns entries in seq order and stops before the response would exceed the frame limit; the client pages by asking again from the last seq received plus one until it reaches field 2. |
-| 5 | `UploadEnvelope` | `{1: Envelope}` | `{1: cursor}` | Space and sender match the connection; sender flag is admin or member; epoch is current (else status 2 with `{1: current epoch, 2: head seq}`); device seq higher than any accepted from the device; log seq at most the head; size. |
+| 5 | `UploadEnvelope` | `{1: Envelope}` | `{1: cursor}` | Space and sender match the connection; sender flag is admin or member; epoch is current (else status 2 with `{1: current epoch, 2: head seq}`); device seq higher than any accepted from the device; log seq at most the head; size. An honest server also refuses (status 5) an envelope whose `epoch_key_id` is not the current epoch's commitment, whose log seq is before the entry that started the current epoch, whose field 10 is not the entry hash at its log seq, or whose `bello/envelope/v1` signature fails `verify_strict` against the sender's content key. None of these is needed by clients, which check all of them when opening. |
 | 6 | `FetchEnvelopes` | `{1: document-id, 2: after cursor, ? 3: limit}` | `{1: [* FetchedEnvelope], 2: bool}` (more) | Cursor 0 means from the start. The server stops before the frame limit and sets field 2. |
 | 7 | `ListDocuments` | `{1: after cursor}` | `{1: [* [document-id, cursor]], 2: cursor}` | Documents with envelopes after the cursor, each with its latest cursor; field 2 is the space's latest cursor. |
-| 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Parts in order; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; quota. |
+| 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Connection flag is admin or member; parts non-empty and in order; a part at offset 0 restarts an incomplete upload; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; if a complete blob with that address and length is already stored, the server answers complete without storing the part; quota. |
 | 9 | `GetMedia` | `{1: content address, 2: offset, 3: length}` | `{1: bstr, 2: total length}` | Length at most 1 MiB. |
 | 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. |
 | 11 | `RegisterPush` | `{1: platform, ? 2: bstr}` | `{}` | Platform 1 APNs, 2 FCM, 3 other. Absent token unregisters. |
@@ -1005,14 +1008,14 @@ Clients apply the same checks, except the 72-hour delay, to classify forgeries (
 
 | Type | Request | Body | OK body | Rules |
 | --- | --- | --- | --- | --- |
-| 20 | `MailboxCreate` | `{1: mailbox id (16), 2: purpose, ? 3: lifetime seconds}` | `{1: expires at}` | Purpose 1 pairing (max 600 s), 2 invitation (max 604 800 s). Status 9 if the id exists. |
+| 20 | `MailboxCreate` | `{1: mailbox id (16), 2: purpose, ? 3: lifetime seconds}` | `{1: expires at}` | Purpose 1 pairing (max 600 s), 2 invitation (max 604 800 s). An absent lifetime means the maximum; 0 is refused. Status 9 if the id exists, including a closed mailbox that has not yet expired. |
 | 21 | `MailboxPost` | `{1: mailbox id, 2: slot, 3: bstr}` | `{}` | Slot 0 to 15. Each slot written once (status 9 otherwise). Message at most 64 KiB. |
 | 22 | `MailboxFetch` | `{1: mailbox id, 2: slot, ? 3: wait ms}` | `{1: bstr}` | Status 3 if the slot is empty after waiting (wait at most 30 000 ms). |
 | 23 | `NameplateAllocate` | `{}` | `{1: number, 2: mailbox id, 3: expires at}` | Creates a purpose 1 mailbox. Numbers start at three digits and grow under load. |
 | 24 | `NameplateClaim` | `{1: number}` | `{1: mailbox id}` | Single claim; the number is freed. |
 | 25 | `MailboxClose` | `{1: mailbox id}` | `{}` | Deletes the mailbox and its slots. |
 
-All mailbox requests are rate-limited per IP address. Expired mailboxes are deleted with their contents.
+All mailbox requests are rate-limited per IP address. Expired mailboxes are deleted with their contents. A request naming a mailbox that has expired but not yet been deleted gets status 10; one naming a closed or deleted mailbox gets status 3. A closed mailbox keeps a tombstone until its expiry, so its id cannot be created again during its lifetime.
 
 ## 12. Versioning
 
@@ -1119,6 +1122,7 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Recovery cancellation:** the cancel entry itself carries the removal and new epoch (type 14 with fields 3, 9, 10 and 11).
 - **Server-side document listing** (`ListDocuments`) and space-wide envelope cursors, needed by a new device and not described in the design.
 - **Server rule details fixed in chunk 7:** `add` keys must be valid prime-order Ed25519 keys (so clients' forgery test includes this check); the last-admin rule is judged after all of an entry's ops; the self-removal rule counts removals by an executed proposal's inner ops; keys added by an executed proposal are sponsored by the proposer.
+- **Server protocol details fixed in chunk 7:** unreadable frames are answered with request id 0 and end the connection; a failed `Auth` or `CreateSpace` ends the connection, and `Auth` does not reveal whether a space exists; status 12 for server failures; device-only connections cannot append, and only admin and member connections upload media; a complete blob is not stored twice; closed mailbox ids stay taken until they expire.
 
 ## 16. Appendix: worked examples
 
