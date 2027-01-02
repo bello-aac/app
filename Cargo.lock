@@ -318,6 +318,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bello-log"
+version = "0.0.0"
+dependencies = [
+ "bello-cbor",
+ "bello-crypto",
+ "proptest",
+]
+
+[[package]]
 name = "bello-model"
 version = "0.0.0"
 dependencies = [
@@ -340,6 +349,7 @@ dependencies = [
  "bello-cbor",
  "bello-crypto",
  "bello-envelope",
+ "bello-log",
  "futures-util",
  "getrandom 0.4.4",
  "proptest",

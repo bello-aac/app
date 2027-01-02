@@ -17,6 +17,7 @@ cargo-fuzz = true
 bello-cbor = { path = "../crates/bello-cbor" }
 bello-crypto = { path = "../crates/bello-crypto" }
 bello-envelope = { path = "../crates/bello-envelope" }
+bello-log = { path = "../crates/bello-log" }
 bello-model = { path = "../crates/bello-model" }
 # (MIT OR Apache-2.0) AND NCSA. Links LLVM's libFuzzer into fuzz builds only.
 libfuzzer-sys = "=0.4.13"
@@ -38,6 +39,13 @@ bench = false
 [[bin]]
 name = "envelope_open"
 path = "fuzz_targets/envelope_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_entry_decode"
+path = "fuzz_targets/log_entry_decode.rs"
 test = false
 doc = false
 bench = false
