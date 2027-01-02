@@ -47,15 +47,6 @@ type Result<T> = std::result::Result<T, ActionError>;
 pub const VIDEO_REFUSED: &str =
     "video is a later feature; version 1 supports images and recordings";
 
-/// Why [`MediaLibraryDraft::add_audio`] fails for other sources.
-pub const AUDIO_SOURCE_REFUSED: &str = "audio is accepted only from the app's recorder or rendered speech until audio metadata is stripped";
-
-/// True for the audio sources version 1 accepts: the app's own recorder and
-/// rendered speech, which carry no metadata.
-pub fn audio_source_allowed(kind: SourceKind) -> bool {
-    matches!(kind, SourceKind::Recording | SourceKind::Speech)
-}
-
 /// What the author says about a new item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaDetails {
@@ -63,8 +54,9 @@ pub struct MediaDetails {
     pub source: Source,
     /// Its licence, if known.
     pub licence: Option<Licence>,
-    /// Whether it is the family's own; `None` takes the source's default
-    /// (camera, photo library, drawing and recording sources are personal).
+    /// Whether it is the family's own; `None` takes the default
+    /// ([`SourceKind::personal_by_default`]: camera, photo library, drawing
+    /// and recording sources, and all audio but rendered speech).
     pub personal: Option<bool>,
     /// The AI model, required for and only for an AI source.
     pub ai_model: Option<String>,
@@ -531,7 +523,7 @@ impl MediaLibraryDraft {
             licence: known(details.licence.clone()),
             personal: details
                 .personal
-                .unwrap_or_else(|| details.source.kind.personal_by_default()),
+                .unwrap_or_else(|| details.source.kind.personal_by_default(kind)),
             ai,
             alt: details.alt.clone(),
             derived_from: None,
@@ -601,12 +593,12 @@ impl MediaLibraryDraft {
         Ok(entries)
     }
 
-    /// Adds an audio file (`media.add`): a recording made with the app's
-    /// own recorder, or rendered speech. Other audio sources are refused
-    /// with [`AUDIO_SOURCE_REFUSED`] until audio metadata stripping lands:
-    /// imported audio files can carry location and device data (a voice
-    /// memo app may name a file after the place it was recorded), while the
-    /// app's recorder and speech renderer write none.
+    /// Adds an audio file (`media.add`). The file must have been prepared
+    /// ([`super::prepare::prepare_audio`], which strips imported files and
+    /// refuses those it can't strip) and sealed, as
+    /// [`super::import::import_audio`] does: imported audio can carry
+    /// location and device data (a voice memo app may name a file after the
+    /// place it was recorded).
     pub fn add_audio(
         &mut self,
         id: Id,
@@ -615,9 +607,6 @@ impl MediaLibraryDraft {
         duration_ms: u64,
         details: &MediaDetails,
     ) -> Result<()> {
-        if !audio_source_allowed(details.source.kind) {
-            return Err(ActionError::InvalidArgument(AUDIO_SOURCE_REFUSED));
-        }
         let mut item = Self::new_original(MediaKind::Audio, file, mime.to_string(), details)?;
         item.duration_ms = Some(duration_ms);
         self.add_entries("media.add", vec![id], vec![(id, item)])

@@ -2,15 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Preparing an image for the media library: stripping, the re-encode
-//! fallback, renditions and thumbnails (data model, "Media library
+//! Preparing images and audio for the media library: stripping, the
+//! re-encode fallback, renditions and thumbnails (data model, "Media library
 //! document").
 //!
 //! [`prepare_image`] turns the bytes an author chose into the files the
 //! media library stores:
 //!
 //! 1. **The original.** If [`strip`] handles the file, its output, with
-//!    pixels untouched. Otherwise the core decodes the file (or asks the
+//!    pixels untouched; for an SVG drawing, its cleaned copy. An SVG the
+//!    cleaner refuses is refused ([`PrepareError::Unsupported`]), never
+//!    rasterised as it is. Otherwise the core decodes the file (or asks the
 //!    platform, through [`PlatformDecoder`]) and stores a re-encoded copy as
 //!    the original, and [`PreparedImage::reencoded`] tells the app to say so
 //!    to the author: PNG, which is lossless, when the file has transparency
@@ -34,10 +36,17 @@
 //! the thumbnail.
 //!
 //! The core decodes JPEG, PNG, GIF, WebP and BMP in pure Rust (`image`).
-//! HEIC, HEIF, AVIF and anything else need [`PlatformDecoder`]: there is no
-//! suitable pure-Rust HEVC decoder, and the platforms all have one (Apple's
-//! ImageIO, Android's ImageDecoder). A HEIF file is still stripped in the
-//! core; the platform only supplies the pixels for its rendition.
+//! HEIC, HEIF, AVIF, SVG and anything else need [`PlatformDecoder`]: there
+//! is no suitable pure-Rust HEVC decoder, and the platforms all have one
+//! (Apple's ImageIO, Android's ImageDecoder). A HEIF file is still stripped,
+//! and an SVG cleaned, in the core; the platform only supplies the pixels for
+//! the rendition, drawn from the stripped or cleaned copy. SVG renditions are
+//! PNG.
+//!
+//! [`prepare_audio`] strips an audio file ([`strip_audio`]). An imported
+//! file that can't be stripped is refused; a file from the app's own
+//! recorder or speech renderer, which write no metadata, is stripped when its
+//! format allows and otherwise stored as it is.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -49,8 +58,9 @@ use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Limits};
 
-use super::strip::{ImageFormat, Removed, detect, strip};
-use super::{MAX_IMAGE_BYTES, RENDITION_MAX, THUMB_MAX};
+use super::model::SourceKind;
+use super::strip::{ImageFormat, Removed, detect, strip, strip_audio};
+use super::{MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, RENDITION_MAX, THUMB_MAX};
 
 /// The largest width or height the core decodes.
 pub const MAX_DIMENSION: u32 = 16_384;
@@ -95,6 +105,13 @@ pub struct DecodedImage {
 /// would leak that the file was opened, and from where, and would let the
 /// file pull in content nobody approved. Render with external loading
 /// disabled, or refuse the file.
+///
+/// The core hands over an SVG only after its cleaner has removed scripts and
+/// every outside reference, and always with `format` set to
+/// `Some(ImageFormat::Svg)`. An implementation must not render bytes as SVG
+/// when `format` is anything else (including `None`): those are bytes the
+/// core didn't recognise, not a cleaned drawing. Rendering with external
+/// loading disabled stays required as a second line of defence.
 pub trait PlatformDecoder {
     /// The pixels of `bytes`, whose format the core detected as `format`
     /// (`None` if it didn't recognise it), or `None` if the platform can't
@@ -155,6 +172,10 @@ pub enum PrepareError {
     TooManyPixels,
     /// Encoding a rendition, thumbnail or re-encoded copy failed.
     Encode,
+    /// The file can't be checked for metadata and made safe, so it isn't
+    /// stored: an SVG drawing the cleaner refuses, or an imported audio file
+    /// whose format or structure can't be stripped.
+    Unsupported,
 }
 
 impl core::fmt::Display for PrepareError {
@@ -164,6 +185,9 @@ impl core::fmt::Display for PrepareError {
             PrepareError::Undecodable => "the image can't be decoded",
             PrepareError::TooManyPixels => "the image has more than 50 megapixels",
             PrepareError::Encode => "the image couldn't be encoded",
+            PrepareError::Unsupported => {
+                "the file can't be checked for hidden data, so it can't be added"
+            }
         })
     }
 }
@@ -392,10 +416,16 @@ pub fn prepare_image(
         .filter(|s| {
             strip(&s.bytes).is_ok_and(|again| again.removed.is_empty() && again.bytes == s.bytes)
         });
+    if stripped.is_none() && format == Some(ImageFormat::Svg) {
+        return Err(PrepareError::Unsupported);
+    }
     let (original, pixels, lossless, turned, reencoded, removed) = match stripped {
         Some(s) => {
             let pixels = decode(&s.bytes, Some(s.format), platform)?;
-            let lossless = matches!(s.format, ImageFormat::Png | ImageFormat::Gif);
+            let lossless = matches!(
+                s.format,
+                ImageFormat::Png | ImageFormat::Gif | ImageFormat::Svg
+            );
             let turned = s.orientation != 1 && s.format != ImageFormat::Jpeg;
             let original = EncodedImage {
                 bytes: s.bytes,
@@ -441,6 +471,57 @@ pub fn prepare_image(
         reencoded,
         removed,
     })
+}
+
+/// An audio file ready to seal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedAudio {
+    /// The stripped file, or the file as it was for a recording or speech
+    /// the stripper doesn't handle.
+    pub bytes: Vec<u8>,
+    /// Its MIME type: the detected format's when stripped, else the one the
+    /// platform gave.
+    pub mime: String,
+    /// True if the file went through [`strip_audio`].
+    pub stripped: bool,
+    /// What stripping removed.
+    pub removed: BTreeSet<Removed>,
+}
+
+/// Prepares an audio file for the media library: strips it, checking that
+/// the stripped file strips again to itself with nothing removed.
+///
+/// If that fails, a `recording` (the app's own recorder) or `speech` (the
+/// app's speech renderer) file is stored as it is, with the platform's
+/// `mime`, as those write no metadata; any other source is refused with
+/// [`PrepareError::Unsupported`], since the file could carry location or
+/// device data the core can't remove.
+pub fn prepare_audio(
+    bytes: &[u8],
+    mime: &str,
+    source: SourceKind,
+) -> Result<PreparedAudio, PrepareError> {
+    if bytes.len() as u64 > MAX_AUDIO_BYTES {
+        return Err(PrepareError::TooLarge);
+    }
+    let stripped = strip_audio(bytes).ok().filter(|s| {
+        strip_audio(&s.bytes).is_ok_and(|again| again.removed.is_empty() && again.bytes == s.bytes)
+    });
+    match stripped {
+        Some(s) => Ok(PreparedAudio {
+            bytes: s.bytes,
+            mime: s.format.mime().to_string(),
+            stripped: true,
+            removed: s.removed,
+        }),
+        None if matches!(source, SourceKind::Recording | SourceKind::Speech) => Ok(PreparedAudio {
+            bytes: bytes.to_vec(),
+            mime: mime.to_string(),
+            stripped: false,
+            removed: BTreeSet::new(),
+        }),
+        None => Err(PrepareError::Unsupported),
+    }
 }
 
 #[cfg(test)]
