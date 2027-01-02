@@ -359,6 +359,9 @@ pub(crate) mod tests {
         assert_eq!(store.envelopes(&s, &d1, 0, 1).unwrap().len(), 1);
         assert_eq!(store.documents(&s, 0).unwrap(), (vec![(d1, 3), (d2, 2)], 3));
         assert_eq!(store.documents(&s, 2).unwrap(), (vec![(d1, 3)], 3));
+        let (docs, latest) = store.documents(&s, 0).unwrap();
+        assert!(docs.iter().all(|(_, c)| *c <= latest));
+        assert_eq!(store.documents(&s, 3).unwrap(), (vec![], 3));
         assert_eq!(store.latest_cursor(&s).unwrap(), 3);
 
         // Media.
@@ -452,6 +455,28 @@ pub(crate) mod tests {
     #[test]
     fn sqlite_store() {
         exercise(&SqliteStore::open_in_memory().unwrap());
+    }
+
+    /// The database refuses a second envelope with the same sender and
+    /// device seq, whatever the service checked.
+    #[test]
+    fn sqlite_device_seq_is_unique() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let s = [3u8; 16];
+        store.create_space(&s, &entry(0), &state(0)).unwrap();
+        let env = |doc| NewEnvelope {
+            document_id: doc,
+            sender: [9; 16],
+            device_seq: 1,
+            received_at: 1,
+            bytes: b"x",
+        };
+        store.put_envelope(&s, &env([1; 16])).unwrap();
+        assert!(matches!(
+            store.put_envelope(&s, &env([2; 16])),
+            Err(StoreError::Backend(_))
+        ));
+        assert_eq!(store.latest_cursor(&s).unwrap(), 1);
     }
 
     #[test]

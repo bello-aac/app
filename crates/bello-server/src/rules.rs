@@ -26,6 +26,13 @@ use crate::wire::{
 pub const MAX_DEVICE_KEYS: usize = 199;
 /// The delay before a proposal may be executed, in seconds.
 pub const PROPOSAL_DELAY: u64 = 259_200;
+/// Most admin proposals pending at once (wire format section 5.4.1). A
+/// recovery proposal doesn't count, so pending admin proposals can never
+/// block a kit recovery.
+pub const MAX_PENDING_PROPOSALS: usize = 64;
+/// Most cancelled, executed or lapsed proposals the server keeps, the
+/// latest by proposing seq. Older ones are dropped: no rule needs them.
+pub const KEPT_RESOLVED_PROPOSALS: usize = 64;
 
 /// Limits an operator may tighten.
 #[derive(Clone, Copy, Debug)]
@@ -274,6 +281,7 @@ pub fn check_append(
         next.epoch_started_seq = h.seq;
     }
     next.self_removed = removed_self.then_some(signer.device_id);
+    prune_proposals(&mut next);
     Ok(next)
 }
 
@@ -355,10 +363,15 @@ fn apply_ops(
                         let target = state
                             .device(d)
                             .ok_or(Refusal::malformed(Detail::NoSuchDevice))?;
+                        // Admins remove any key but the recovery key. Members
+                        // remove themselves, or a key with flag 1, 2 or 3 that
+                        // they sponsored; the recovery key is removed only by
+                        // an executed proposal.
                         let allowed = if admin {
                             target.flag != Flag::Recovery
                         } else {
-                            *d == me || target.sponsor == Some(me)
+                            *d == me
+                                || (target.sponsor == Some(me) && target.flag != Flag::Recovery)
                         };
                         if !allowed {
                             return Err(denied);
@@ -378,6 +391,17 @@ fn apply_ops(
                     AccessOp::Propose(inner) => {
                         if !admin {
                             return Err(denied);
+                        }
+                        let pending = state
+                            .proposals
+                            .iter()
+                            .filter(|p| {
+                                p.status == ProposalStatus::Pending
+                                    && p.proposer_flag != Flag::Recovery
+                            })
+                            .count();
+                        if pending >= MAX_PENDING_PROPOSALS {
+                            return Err(Refusal::malformed(Detail::TooManyProposals));
                         }
                         state.proposals.push(Proposal {
                             reference: ProposalRef {
@@ -422,15 +446,19 @@ fn apply_ops(
                         for inner in &proposal.ops {
                             removed_self |=
                                 apply_inner(state, &proposal, inner, me, seq, now, limits)?;
+                            lapse_proposals(state, Some(p));
                         }
                         state.proposals[p].status = ProposalStatus::Executed;
                     }
                 }
+                // Each op is judged against the list as the preceding ops
+                // left it, proposals' lapses included.
+                lapse_proposals(state, None);
             }
         }
     }
 
-    lapse_proposals(state);
+    lapse_proposals(state, None);
     if !state.has_admin() {
         return Err(Refusal::malformed(Detail::LastAdmin));
     }
@@ -518,13 +546,18 @@ fn apply_inner(
 
 /// Marks pending proposals lapsed when their proposer left the list or
 /// changed flag, or when the device a recovery would promote was removed.
-fn lapse_proposals(state: &mut SpaceState) {
+/// Runs after every op, so a lapse takes effect for the rest of the entry
+/// and can't be undone by re-adding or re-flagging a key. `executing` is
+/// the proposal whose inner ops are being applied; it is not lapsed by its
+/// own ops.
+fn lapse_proposals(state: &mut SpaceState, executing: Option<usize>) {
     let access = state.access.clone();
     let flag_of = |d: &DeviceId| access.iter().find(|e| e.device_id == *d).map(|e| e.flag);
-    for p in state
+    for (_, p) in state
         .proposals
         .iter_mut()
-        .filter(|p| p.status == ProposalStatus::Pending)
+        .enumerate()
+        .filter(|(i, p)| p.status == ProposalStatus::Pending && Some(*i) != executing)
     {
         let proposer_gone = flag_of(&p.proposer) != Some(p.proposer_flag);
         let target_gone = p.recovery_target.is_some_and(|t| flag_of(&t).is_none());
@@ -532,4 +565,24 @@ fn lapse_proposals(state: &mut SpaceState) {
             p.status = ProposalStatus::Lapsed;
         }
     }
+}
+
+/// Keeps every pending proposal and the [`KEPT_RESOLVED_PROPOSALS`] latest
+/// resolved ones, so the state stays bounded. Proposals are held in log
+/// order, so the latest are at the end.
+fn prune_proposals(state: &mut SpaceState) {
+    let resolved = state
+        .proposals
+        .iter()
+        .filter(|p| p.status != ProposalStatus::Pending)
+        .count();
+    let mut drop = resolved.saturating_sub(KEPT_RESOLVED_PROPOSALS);
+    state.proposals.retain(|p| {
+        if drop > 0 && p.status != ProposalStatus::Pending {
+            drop -= 1;
+            false
+        } else {
+            true
+        }
+    });
 }

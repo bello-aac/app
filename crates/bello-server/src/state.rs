@@ -233,7 +233,15 @@ impl SpaceState {
                 _ => DecodeError("invalid stored state"),
             }
         }
-        let mut it = cbor::decode(bytes)?.into_array_n(10)?.into_iter();
+        // The server wrote this itself; its size is bounded by the key and
+        // proposal caps, well inside this limit.
+        let limits = cbor::Limits {
+            max_items: 1 << 20,
+            max_depth: cbor::MAX_DEPTH,
+        };
+        let mut it = cbor::decode_with(bytes, limits)?
+            .into_array_n(10)?
+            .into_iter();
         let mut next = || it.next().ok_or(DecodeError("short state"));
         if next()?.into_uint()? != 1 {
             return Err(DecodeError("unknown state version"));

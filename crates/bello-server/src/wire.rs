@@ -142,15 +142,25 @@ impl Flag {
     }
 }
 
-/// Decodes a `TypedKey` in a field that must hold an Ed25519 key.
+/// Decodes a `TypedKey` in a field that must hold an Ed25519 key. The key
+/// must be the canonical encoding of a point in the prime-order subgroup
+/// (wire format section 2.1): this is a decoding rule, so it also covers
+/// `add` ops inside a `propose`, which are otherwise checked only when
+/// executed.
 pub fn decode_signing_key(v: Value) -> Result<[u8; 32], WireError> {
     let mut items = v.into_array_n(2)?.into_iter();
     let alg = items.next().unwrap_or(Value::Null).into_uint()?;
     let key = items.next().unwrap_or(Value::Null).into_bytes()?;
     match alg {
-        1 => key
-            .try_into()
-            .map_err(|_| WireError::Malformed("key length does not match alg")),
+        1 => {
+            let key: [u8; 32] = key
+                .try_into()
+                .map_err(|_| WireError::Malformed("key length does not match alg"))?;
+            if bello_crypto::sign::VerifyingKey::from_bytes(&key).is_err() {
+                return Err(WireError::Malformed("invalid Ed25519 key"));
+            }
+            Ok(key)
+        }
         2 => Err(WireError::Malformed("signing key field requires alg 1")),
         _ => Err(WireError::Malformed("unknown key algorithm")),
     }
@@ -847,6 +857,40 @@ mod tests {
             LogHeader::decode(&cbor::encode(&v)),
             Err(WireError::Malformed("unknown map key"))
         );
+    }
+
+    /// A key that isn't a valid prime-order point is refused when the
+    /// header is decoded, even inside a `propose`, where permissions and
+    /// targets wait until execution.
+    #[test]
+    fn invalid_keys_are_refused_at_decode_even_inside_propose() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let valid = bello_crypto::sign::SigningKey::generate()
+            .unwrap()
+            .verifying_key()
+            .to_bytes();
+        let add = |content: [u8; 32]| AddOp {
+            content,
+            log: None,
+            flag: Flag::Device,
+        };
+        let mut h = header();
+        h.ops = vec![AccessOp::Propose(vec![InnerOp::Add(add(valid))])];
+        assert!(LogHeader::decode(&h.encode()).is_ok());
+        h.ops = vec![AccessOp::Propose(vec![InnerOp::Add(add(identity))])];
+        assert_eq!(
+            LogHeader::decode(&h.encode()),
+            Err(WireError::Malformed("invalid Ed25519 key"))
+        );
+        h.ops = vec![AccessOp::Add(add(identity))];
+        assert!(LogHeader::decode(&h.encode()).is_err());
+        // A non-canonical encoding (y = p) of a valid-looking point.
+        let mut non_canonical = [0xffu8; 32];
+        non_canonical[0] = 0xed;
+        non_canonical[31] = 0x7f;
+        h.ops = vec![AccessOp::Propose(vec![InnerOp::Add(add(non_canonical))])];
+        assert!(LogHeader::decode(&h.encode()).is_err());
     }
 
     #[test]

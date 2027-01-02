@@ -9,13 +9,13 @@ Nothing here is deployed anywhere. This change holds the storage and the rules; 
 | Stored | Form |
 | --- | --- |
 | Membership log entries | Signed plaintext header, encrypted body and wraps as received, and the server's receive time |
-| Per-space state | Log head, current epoch number and its commitment, the access list (device ids, public signing keys, flags, sponsors, when added) and delayed-action proposals |
+| Per-space state | Log head, current epoch number and its commitment, the access list (device ids, public signing keys, flags, sponsors, when added) and delayed-action proposals (every pending one, at most 64 from admin keys, and the 64 most recent resolved ones) |
 | Envelopes | The whole encoded envelope as received, with its document id, sender device id, device seq, space-wide cursor and receive time |
 | Media | Ciphertext blobs by content address (SHA-256 of the ciphertext), per space |
 | Mailboxes | Opaque messages in numbered slots, deleted when the mailbox is closed or expires (10 minutes for pairing, at most 7 days for invitations); nameplate numbers for pairing by code |
 | Push tokens | One per device per space, as registered. Nothing sends pushes yet |
 
-Storage sits behind the `Store` trait, with `MemoryStore` for tests and `SqliteStore` (bundled SQLite, WAL mode) for real use.
+Storage sits behind the `Store` trait, with `MemoryStore` for tests and `SqliteStore` (bundled SQLite, WAL mode with `synchronous=FULL`, so an acknowledged append survives power loss) for real use. `SqliteStore` is one connection behind one mutex: every call is serialised, and the calls that take longest (hashing a large media blob when its upload completes, and the periodic purge) hold it for their whole run. That is fine for version 1; a connection pool is the upgrade path.
 
 ## What it can and can't see
 
