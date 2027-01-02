@@ -54,8 +54,9 @@ pub struct MediaDetails {
     pub source: Source,
     /// Its licence, if known.
     pub licence: Option<Licence>,
-    /// Whether it is the family's own; `None` takes the source's default
-    /// (camera, photo library, drawing and recording sources are personal).
+    /// Whether it is the family's own; `None` takes the default
+    /// ([`SourceKind::personal_by_default`]: camera, photo library, drawing
+    /// and recording sources, and all audio but rendered speech).
     pub personal: Option<bool>,
     /// The AI model, required for and only for an AI source.
     pub ai_model: Option<String>,
@@ -522,7 +523,7 @@ impl MediaLibraryDraft {
             licence: known(details.licence.clone()),
             personal: details
                 .personal
-                .unwrap_or_else(|| details.source.kind.personal_by_default()),
+                .unwrap_or_else(|| details.source.kind.personal_by_default(kind)),
             ai,
             alt: details.alt.clone(),
             derived_from: None,

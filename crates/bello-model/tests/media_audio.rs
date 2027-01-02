@@ -355,6 +355,7 @@ fn imported_audio_is_stripped_before_sealing() {
             );
             let item = &s.draft.model().items[&id];
             assert_eq!(item.mime, mime, "the detected format's MIME type");
+            assert!(item.personal, "imported audio is personal by default");
             let plain = s.plaintext(id);
             assert!(is_clean_audio(&plain));
             assert!(!contains(&plain, SECRET));
@@ -428,4 +429,104 @@ fn hostile_shapes_near_the_limit_stay_fast() {
             started.elapsed()
         );
     }
+}
+
+#[test]
+fn mp4_keeps_only_priming_sample_groups() {
+    let out = strip_audio(&mp4(Mp4Opts::default()).bytes).unwrap().bytes;
+    assert!(contains(&out, b"sgpd\x01\0\0\0roll"));
+    assert!(!contains(&out, b"zzzz"));
+}
+
+#[test]
+fn mp4_many_chunks_and_mdats_stay_fast_and_are_capped() {
+    use bello_model::media::strip::MAX_MP4_CHUNKS;
+    let many = mp4_chunks(MAX_MP4_CHUNKS, 1_023);
+    let started = std::time::Instant::now();
+    let s = strip_audio(&many).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(s.removed.is_empty(), "{:?}", s.removed);
+    assert_eq!(
+        strip_audio(&mp4_chunks(MAX_MP4_CHUNKS + 1, 0)),
+        Err(StripError::Unsupported)
+    );
+}
+
+#[test]
+fn mp3_tags_are_skipped_by_their_declared_lengths() {
+    let frames: Vec<Vec<u8>> = (0..6).map(mp3_frame).collect();
+    for tag in [ape_with_fake_frames(), lyrics3_with_fake_frames(), id3v2()] {
+        let file = [frames[..3].concat(), tag.clone(), frames[3..].concat(), tag].concat();
+        let out = assert_stripped(&file, AudioFormat::Mp3);
+        assert_eq!(out, frames.concat(), "the tag's fake frames are not audio");
+    }
+}
+
+#[test]
+fn mp3_needs_two_frames_in_a_row_after_stray_bytes() {
+    let frames: Vec<Vec<u8>> = (0..4).map(mp3_frame).collect();
+    // One lone frame after junk at the end is not taken for audio.
+    let file = [frames.concat(), CAMERA.to_vec(), mp3_frame(9)].concat();
+    assert_eq!(strip_audio(&file).unwrap().bytes, frames.concat());
+    // Two in a row are.
+    let file = [frames.concat(), CAMERA.to_vec(), mp3_frame(8), mp3_frame(9)].concat();
+    let out = strip_audio(&file).unwrap().bytes;
+    assert_eq!(out, [frames.concat(), mp3_frame(8), mp3_frame(9)].concat());
+}
+
+/// A WAV file with this format chunk.
+fn wav_with_fmt(fmt: &[u8]) -> Vec<u8> {
+    let mut body = b"WAVEfmt ".to_vec();
+    body.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+    body.extend_from_slice(fmt);
+    if fmt.len() % 2 == 1 {
+        body.push(0);
+    }
+    body.extend_from_slice(b"data\x04\0\0\0\x01\x02\x03\x04");
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn wav_format_extensions_are_limited_by_format() {
+    let with_ext = |tag: u16, ext: &[u8]| {
+        let mut f = WAV_FMT.to_vec();
+        f[0..2].copy_from_slice(&tag.to_le_bytes());
+        f.extend_from_slice(&(ext.len() as u16).to_le_bytes());
+        f.extend_from_slice(ext);
+        f
+    };
+    // PCM with an extension it doesn't define: cut to 16 bytes.
+    let pcm = strip_audio(&wav_with_fmt(&with_ext(1, SECRET))).unwrap();
+    assert!(!contains(&pcm.bytes, SECRET));
+    assert_eq!(pcm.bytes, wav_with_fmt(&WAV_FMT));
+    // WAVE_FORMAT_EXTENSIBLE with its 22 bytes: kept.
+    let ext = wav_with_fmt(&with_ext(0xFFFE, &[7; 22]));
+    assert!(is_clean_audio(&ext));
+    // The wrong size for the format, or an unknown format: refused.
+    for bad in [
+        with_ext(0xFFFE, &[7; 30]),
+        with_ext(0x11, SECRET),
+        with_ext(0x1234, &[]),
+    ] {
+        assert_eq!(
+            strip_audio(&wav_with_fmt(&bad)),
+            Err(StripError::Unsupported)
+        );
+    }
+    // Microsoft ADPCM: the coefficient table's size follows its count.
+    let mut adpcm = vec![0, 2, 7, 0];
+    adpcm.extend_from_slice(&[1; 28]);
+    assert!(is_clean_audio(&wav_with_fmt(&with_ext(2, &adpcm))));
+    adpcm.push(0);
+    assert_eq!(
+        strip_audio(&wav_with_fmt(&with_ext(2, &adpcm))),
+        Err(StripError::Unsupported)
+    );
 }

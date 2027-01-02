@@ -100,6 +100,14 @@ pub struct AudioImport {
 /// recorder and speech renderer) that can't be stripped is refused before
 /// anything is sealed. The platform supplies the duration, and the MIME type
 /// used when the core doesn't recognise the format.
+///
+/// Only the app's own recorder may pass [`SourceKind::Recording`](super::model::SourceKind::Recording), and only
+/// its speech renderer [`SourceKind::Speech`](super::model::SourceKind::Speech): a file from either is stored
+/// as it is when the stripper doesn't handle its format, on the grounds that
+/// those paths write no metadata. Every file the author picked (from the
+/// files app, a voice memo app, the photo library, another board) must use
+/// its own source, such as [`SourceKind::File`](super::model::SourceKind::File), so it is stripped or
+/// refused.
 #[allow(clippy::too_many_arguments)]
 pub fn import_audio(
     draft: &mut MediaLibraryDraft,

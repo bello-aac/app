@@ -43,7 +43,7 @@ fn wrap(inner: &str) -> String {
 
 const EXPECTED: &str = concat!(
     r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100" viewBox="0 0 100 100">"#,
-    r#"<style type="text/css">.c0{fill:#FF0000;stroke:url(#i0)}g>.c0{opacity:0.5}</style>"#,
+    r#"<style>.c0{fill:#FF0000;stroke:url(#i0)}g>.c0{opacity:0.5}</style>"#,
     r##"<defs><linearGradient id="i0" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient>"##,
     r#"<path id="i1" d="M10 10 L90 10 L50 90 Z"/></defs>"#,
     r##"<g id="i2" style="fill:url(#i0)"><use xlink:href="#i1" class="c0 c1"/><use/><g><circle cx="50" cy="50" r="10"/></g>"##,
@@ -103,8 +103,18 @@ fn detection() {
     assert_eq!(detect(HOSTILE_SVG.as_bytes()), Some(ImageFormat::Svg));
     assert_eq!(detect(b"\xEF\xBB\xBF  <svg/>"), Some(ImageFormat::Svg));
     assert_eq!(detect(b"<svg:svg xmlns:svg='x'/>"), Some(ImageFormat::Svg));
-    assert_eq!(detect(b"<html><body>no drawing</body></html>"), None);
+    // Any markup is treated as SVG, so the cleaner sees it (and refuses
+    // what isn't a drawing) rather than the platform.
+    assert_eq!(
+        detect(b"<html><body>no drawing</body></html>"),
+        Some(ImageFormat::Svg)
+    );
+    assert_eq!(detect(b"\0<\0s\0v\0g\0/\0>"), Some(ImageFormat::Svg));
     assert_eq!(detect(b"plain text mentioning <svg"), None);
+    // A HEIF file whose first box is 60 bytes long starts with "\0\0\0<".
+    let mut heif60 = heif(&[], 2).bytes;
+    heif60[3] = b'<';
+    assert_ne!(detect(&heif60), Some(ImageFormat::Svg));
     assert_eq!(ImageFormat::Svg.mime(), "image/svg+xml");
     assert!(!ImageFormat::Svg.displayable());
     assert!(ImageFormat::Svg.strippable());
@@ -542,5 +552,97 @@ fn hostile_shapes_near_the_limits_stay_fast() {
     assert_eq!(
         clean(&format!("<svg {NS} {ns}/>")),
         Err(StripError::Unsupported)
+    );
+}
+
+#[test]
+fn markup_far_from_its_start_is_still_cleaned_before_the_platform_sees_it() {
+    let svg = format!(
+        "<?xml version=\"1.0\"?><!--{}--><svg {NS} xmlns:xlink=\"http://www.w3.org/1999/xlink\">\
+         <image xlink:href=\"http://tracker.invalid/p.png\"/><script>alert(1)</script><rect width=\"1\"/></svg>",
+        "x".repeat(70_000)
+    );
+    assert_eq!(detect(svg.as_bytes()), Some(ImageFormat::Svg));
+    let platform = Recorder::default();
+    let p = prepare_image(svg.as_bytes(), &platform).unwrap();
+    let expected = format!("<svg {NS}><rect width=\"1\"/></svg>");
+    assert_eq!(p.original.bytes, expected.as_bytes());
+    let calls = platform.0.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, expected.as_bytes());
+    assert_eq!(calls[0].1, Some(ImageFormat::Svg));
+    // Markup that isn't a drawing is refused, not handed over.
+    let html = Recorder::default();
+    assert_eq!(
+        prepare_image(b"<html><img src=\"http://tracker.invalid/\"></html>", &html),
+        Err(PrepareError::Unsupported)
+    );
+    assert!(html.0.borrow().is_empty());
+}
+
+/// A chain of 31 groups, each 120 deep with a `use` of the next at the
+/// bottom, drawn from under a 120-deep root.
+fn deep_use_chain() -> String {
+    let mut inner = String::from("<defs>");
+    for k in 0..31 {
+        inner.push_str(&format!("<g id=\"g{k}\">"));
+        inner.push_str(&"<g>".repeat(119));
+        if k < 30 {
+            inner.push_str(&format!("<use href=\"#g{}\"/>", k + 1));
+        } else {
+            inner.push_str("<rect width=\"1\"/>");
+        }
+        inner.push_str(&"</g>".repeat(120));
+    }
+    inner.push_str("</defs>");
+    inner.push_str(&"<g>".repeat(120));
+    inner.push_str("<use href=\"#g0\"/>");
+    inner.push_str(&"</g>".repeat(120));
+    wrap(&inner)
+}
+
+#[test]
+fn deep_drawings_clean_on_a_small_stack() {
+    let inputs = vec![
+        deep_use_chain(),
+        HOSTILE_SVG.to_string(),
+        format!(
+            "<svg {NS}><style>.a{{fill:red}}</style>{}<text class=\"a\">x</text>{}</svg>",
+            "<g id=\"x\" class=\"a\" style=\"fill:url(#x)\">".repeat(MAX_DEPTH - 2),
+            "</g>".repeat(MAX_DEPTH - 2)
+        ),
+    ];
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || {
+            for svg in &inputs {
+                let s = strip(svg.as_bytes()).unwrap();
+                let again = strip(&s.bytes).unwrap();
+                assert!(again.removed.is_empty());
+                assert_eq!(again.bytes, s.bytes);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn reference_properties_and_style_languages() {
+    let out = cleaned(&wrap(concat!(
+        r##"<clipPath id="c"/><rect clip-path="url(#c)" mask="none" filter="url(#c) x" marker-end="blur(1px)"/>"##,
+        r##"<rect fill="rgb(0 0 0 / 50%)" stroke="a/b" stop-color="a:b" style="clip-path:url(#c) red;mask:url(#c);fill:x/y"/>"##,
+        r#"<style type="text/javascript">.a{fill:red}</style><style type=" TEXT/CSS ">rect{fill:blue}</style>"#,
+    )));
+    assert_eq!(
+        out,
+        format!(
+            "<svg {NS}>{}</svg>",
+            concat!(
+                r##"<clipPath id="i0"/><rect clip-path="url(#i0)" mask="none"/>"##,
+                r##"<rect fill="rgb(0 0 0 / 50%)" style="mask:url(#i0)"/>"##,
+                r#"<style>rect{fill:blue}</style>"#,
+            )
+        )
     );
 }

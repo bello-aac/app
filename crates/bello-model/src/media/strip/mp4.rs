@@ -27,12 +27,14 @@
 //! sample descriptions, protected (encrypted) sample entries, data in other
 //! files (a `dref` entry that isn't self-contained), an `esds` stream that
 //! names a URL, chunk offsets outside `mdat`, and more than [`MAX_TRACKS`]
-//! tracks or [`MAX_MDATS`] `mdat` boxes.
+//! tracks, [`MAX_MDATS`] `mdat` boxes or [`MAX_CHUNKS`] chunks. Sample groups
+//! other than `roll` and `prol` are dropped.
 //!
 //! **Residual risk.** Kept boxes are copied whole, so bytes a crafted file
-//! puts after a box's defined fields (inside a sample description or a
-//! decoder configuration), in `ftyp` brands, or inside the coded audio
-//! itself, survive. Recorders and phones don't write metadata there.
+//! puts after a box's defined fields survive: in sample descriptions and
+//! decoder configurations, `ftyp` brands, `elst`, `smhd`, `subs`, `padb`
+//! and the kept sample groups, and inside the coded audio itself. Recorders
+//! and phones don't write metadata there.
 
 use std::collections::BTreeSet;
 
@@ -77,6 +79,14 @@ pub(super) const MAX_TRACKS: usize = 64;
 
 /// The most `mdat` boxes read.
 pub(super) const MAX_MDATS: usize = 1024;
+
+/// The most chunks read, over all sound tracks. An hour of AAC at one
+/// frame per chunk is about 170,000.
+pub const MAX_CHUNKS: usize = 1 << 20;
+
+/// Sample group types kept (`sgpd`, `sbgp`): AAC and Opus priming (`roll`,
+/// `prol`). Other groups are dropped.
+const GROUPS: &[&[u8; 4]] = &[b"roll", b"prol"];
 
 /// The format of an ISO BMFF audio file, from its `ftyp` box. HEIF-family
 /// images are not audio.
@@ -168,11 +178,15 @@ impl Offsets<'_> {
     fn map(&self, offset: u64) -> Result<u64, StripError> {
         match self {
             Offsets::Same => Ok(offset),
-            Offsets::Moved(mdats) => mdats
-                .iter()
-                .find(|(start, end, _)| *start <= offset && offset <= *end)
-                .map(|(start, _, new)| offset - start + new)
-                .ok_or(StripError::Unsupported),
+            Offsets::Moved(mdats) => {
+                // Bodies are in file order and don't overlap.
+                let i = mdats.partition_point(|(start, _, _)| *start <= offset);
+                mdats[..i]
+                    .last()
+                    .filter(|(_, end, _)| offset <= *end)
+                    .map(|(start, _, new)| offset - start + new)
+                    .ok_or(StripError::Unsupported)
+            }
         }
     }
 }
@@ -355,6 +369,16 @@ impl Walk<'_> {
                     }
                     push_box(&mut body, &c.kind, &kept)?;
                 }
+                b"sgpd" | b"sbgp" => {
+                    let group: [u8; 4] = slice(b, c.body + 4, 4)?
+                        .try_into()
+                        .map_err(|_| StripError::Malformed)?;
+                    if is(&group, GROUPS) {
+                        body.extend_from_slice(&b[c.start..c.end]);
+                    } else {
+                        self.removed.insert(Removed::Vendor);
+                    }
+                }
                 k if is(k, STBL_KEPT) => body.extend_from_slice(&b[c.start..c.end]),
                 k if is(k, FREE) => {
                     self.removed.insert(Removed::Vendor);
@@ -364,6 +388,9 @@ impl Walk<'_> {
         }
         single(&children, b"stsd")?;
         self.ranges.extend(chunk_ranges(b, &children)?);
+        if self.ranges.len() > MAX_CHUNKS {
+            return Err(StripError::Unsupported);
+        }
         Ok(body)
     }
 
@@ -717,11 +744,13 @@ pub(super) fn strip(b: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec<u8>
     let mut ranges = std::mem::take(&mut walk.ranges);
     removed.append(&mut walk.removed);
 
-    // Every chunk must lie inside an mdat body.
+    // Every chunk must lie inside an mdat body. Bodies are in file order
+    // and don't overlap, so a binary search finds the only candidate.
     let body = |m: &BoxRef| (m.body as u64, m.end as u64);
     for &(offset, len) in &ranges {
         let end = offset + len;
-        if !mdats.iter().map(body).any(|(s, e)| s <= offset && end <= e) {
+        let i = mdats.partition_point(|m| m.body as u64 <= offset);
+        if !mdats[..i].last().is_some_and(|m| end <= m.end as u64) {
             return Err(StripError::Unsupported);
         }
     }
@@ -770,7 +799,8 @@ pub(super) fn strip(b: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec<u8>
                         region.fill(0);
                     }
                 };
-                for &(offset, len) in ranges.iter().filter(|(o, _)| s <= *o && *o <= e) {
+                let first = ranges.partition_point(|(o, _)| *o < s);
+                for &(offset, len) in ranges[first..].iter().take_while(|(o, _)| *o <= e) {
                     if offset > cursor {
                         zero(cursor, offset, &mut out);
                     }

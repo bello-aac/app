@@ -22,7 +22,9 @@
 //!   and `xml:space`. Event handlers (`on…`) and every other attribute go. A
 //!   value may call only colour, maths and transform functions, and
 //!   `url()` only with a same-document fragment (`url(#a)`); backslash
-//!   escapes, comments and at-rules make the value go.
+//!   escapes, comments, at-rules, colons and slashes outside a function make
+//!   the value go, and `clip-path`, `mask`, `filter` and the marker
+//!   properties may only be `none` or `url(#a)`.
 //! - **Links**: `href` and `xlink:href` are kept only as same-document
 //!   fragments (`#a`) on `use`, `textPath`, gradients, patterns and filters.
 //!   An `image` is kept only when its `href` is a `data:` URL holding a PNG,
@@ -32,8 +34,8 @@
 //!   [`PRESENTATION`] properties with safe values. A `<style>` element keeps
 //!   only rules whose selectors are element names, classes and ids (with
 //!   descendant and child combinators) and whose declarations pass the same
-//!   test; an at-rule (`@import`, `@font-face`, `@media`) or an escape drops
-//!   the whole element.
+//!   test; an at-rule (`@import`, `@font-face`, `@media`), an escape or a
+//!   `type` other than `text/css` drops the whole element.
 //! - **Names**: ids are renamed `i0`, `i1`, … and classes `c0`, `c1`, … in
 //!   document order, and every reference is rewritten to match, because
 //!   editors fill them from layer and object names. A reference to an id that
@@ -405,23 +407,23 @@ const FUNCTIONS: &[&str] = &[
     "device-cmyk",
 ];
 
-/// True if `b` looks like an SVG file: gzipped, UTF-16 (both refused by
-/// `clean` unless they hold a valid drawing), or markup with an `svg`
-/// element near its start.
+/// True if `b` may be an SVG file: gzipped, or UTF-16 with a byte order
+/// mark, or any markup, that is, the first byte that isn't whitespace or
+/// NUL (UTF-16 and UTF-32 without a byte order mark) is `<`, after an
+/// optional UTF-8 byte order mark. Detection is deliberately broad: anything
+/// that could be drawn as SVG goes to [`super::strip`]'s cleaner, which
+/// refuses what isn't a drawing, so no markup ever reaches the platform
+/// decoder uncleaned. (HEIF, whose first box size can be `<`, is detected
+/// first.)
 pub(super) fn detect(b: &[u8]) -> bool {
     if b.starts_with(&[0x1F, 0x8B]) || b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF])
     {
         return true;
     }
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
-    let Some(start) = b.iter().position(|c| !c.is_ascii_whitespace()) else {
-        return false;
-    };
-    if b[start] != b'<' {
-        return false;
-    }
-    let head = &b[start..b.len().min(start + 65_536)];
-    head.windows(4).any(|w| w == b"<svg") || head.windows(4).any(|w| w == b":svg")
+    b.iter()
+        .find(|c| !c.is_ascii_whitespace() && **c != 0)
+        .is_some_and(|&c| c == b'<')
 }
 
 /// One element of the cleaned tree. Attribute names are the output names,
@@ -546,7 +548,50 @@ fn css_value(value: &str) -> Result<String, Removed> {
         }
         at = open + 1;
     }
+    // No colon, and a slash only inside a function (colour alpha, calc
+    // division): never a path or a scheme.
+    let mut depth = 0usize;
+    for c in v.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ':' => return Err(Removed::Vendor),
+            '/' if depth == 0 => return Err(Removed::Vendor),
+            _ => {}
+        }
+    }
     Ok(v.to_string())
+}
+
+/// Properties whose only values are `none` or a reference.
+const REFERENCE_ONLY: &[&str] = &[
+    "clip-path",
+    "mask",
+    "filter",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+];
+
+/// `value` if it is safe for the presentation attribute or CSS property
+/// `name`: [`css_value`], and for [`REFERENCE_ONLY`] properties exactly
+/// `none` or `url(#id)`.
+fn property_value(name: &str, value: &str) -> Result<String, Removed> {
+    let v = css_value(value)?;
+    if REFERENCE_ONLY.contains(&name) {
+        let lower = v.to_ascii_lowercase();
+        let reference = lower
+            .strip_prefix("url")
+            .map(str::trim_start)
+            .and_then(|r| r.strip_prefix('('))
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|arg| fragment_url(arg).is_some());
+        if lower != "none" && !reference {
+            return Err(Removed::Vendor);
+        }
+    }
+    Ok(v)
 }
 
 /// The id a `url()` argument names, if it is a same-document fragment.
@@ -620,7 +665,7 @@ fn declarations(
             removed.insert(Removed::Vendor);
             continue;
         };
-        match css_value(value) {
+        match property_value(name, value) {
             Ok(v) => match ids {
                 None => out.push(format!("{name}:{v}")),
                 Some(ids) => match rename_urls(&v, ids) {
@@ -949,6 +994,15 @@ impl Parser<'_> {
                 // A style element may be dropped after ids are numbered, so
                 // it gets neither.
                 (Ns::Svg, "id" | "class") if element == "style" => Err(Removed::Names),
+                // A style sheet's language: `text/css` is the default and
+                // goes; any other is kept so the element is dropped later.
+                (Ns::Svg, "type") if element == "style" => {
+                    if value.trim().eq_ignore_ascii_case("text/css") {
+                        Err(Removed::Formatting)
+                    } else {
+                        Ok(("type", value.trim().to_string()))
+                    }
+                }
                 (Ns::Svg, "id") => Ok(("id", value.trim().to_string())),
                 (Ns::Svg, "class") => Ok(("class", value.trim().to_string())),
                 (Ns::Svg, "style") => {
@@ -960,7 +1014,7 @@ impl Parser<'_> {
                     }
                 }
                 (Ns::Svg, l) => match GEOMETRY.iter().chain(PRESENTATION).find(|n| **n == l) {
-                    Some(name) => css_value(&value).map(|v| (*name, v)),
+                    Some(name) => property_value(name, &value).map(|v| (*name, v)),
                     None => Err(Removed::Vendor),
                 },
                 _ => Err(Removed::Vendor),
@@ -1159,55 +1213,64 @@ fn parse(text: &str, removed: &mut BTreeSet<Removed>) -> Result<Element, StripEr
 
 /// Drops `image` elements left without a link. (A `use` without one draws
 /// nothing and is kept: dropping it after renaming could renumber ids.)
-fn drop_unlinked(el: &mut Element) {
-    el.children.retain(|c| match c {
-        Node::Element(e) => e.name != "image" || e.attr("href").is_some(),
-        Node::Text(_) => true,
-    });
-    for c in &mut el.children {
-        if let Node::Element(e) = c {
-            drop_unlinked(e);
-        }
+///
+/// This and the other tree walks use explicit stacks rather than recursion,
+/// so a deep drawing can't exhaust the thread's stack.
+fn drop_unlinked(root: &mut Element) {
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        el.children.retain(|c| match c {
+            Node::Element(e) => e.name != "image" || e.attr("href").is_some(),
+            Node::Text(_) => true,
+        });
+        stack.extend(el.children.iter_mut().filter_map(|c| match c {
+            Node::Element(e) => Some(e),
+            Node::Text(_) => None,
+        }));
     }
 }
 
 /// Every id and class in document order, numbered; duplicate ids go.
 fn collect_names(
-    el: &mut Element,
+    root: &mut Element,
     ids: &mut HashMap<String, String>,
     classes: &mut HashMap<String, String>,
     removed: &mut BTreeSet<Removed>,
 ) {
-    let mut duplicate = false;
-    if let Some(id) = el.attr("id") {
-        if id.is_empty() || ids.contains_key(id) {
-            duplicate = true;
-        } else {
-            let new = format!("i{}", ids.len());
-            ids.insert(id.to_string(), new);
-        }
-    }
-    if duplicate {
-        removed.insert(Removed::Names);
-        el.attrs.retain(|(n, _)| *n != "id");
-    }
-    if let Some(class) = el.attr("class") {
-        for c in class.split_ascii_whitespace() {
-            if !classes.contains_key(c) {
-                let new = format!("c{}", classes.len());
-                classes.insert(c.to_string(), new);
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        let mut duplicate = false;
+        if let Some(id) = el.attr("id") {
+            if id.is_empty() || ids.contains_key(id) {
+                duplicate = true;
+            } else {
+                let new = format!("i{}", ids.len());
+                ids.insert(id.to_string(), new);
             }
         }
-    }
-    for c in &mut el.children {
-        if let Node::Element(e) = c {
-            collect_names(e, ids, classes, removed);
+        if duplicate {
+            removed.insert(Removed::Names);
+            el.attrs.retain(|(n, _)| *n != "id");
         }
+        if let Some(class) = el.attr("class") {
+            for c in class.split_ascii_whitespace() {
+                if !classes.contains_key(c) {
+                    let new = format!("c{}", classes.len());
+                    classes.insert(c.to_string(), new);
+                }
+            }
+        }
+        // Reversed, so children are numbered in document order.
+        stack.extend(el.children.iter_mut().rev().filter_map(|c| match c {
+            Node::Element(e) => Some(e),
+            Node::Text(_) => None,
+        }));
     }
 }
 
-/// Renames ids, classes and references; cleans style sheets.
-fn rename(
+/// Renames one element's ids, classes and references, and cleans its style
+/// sheet if it is a `style` element.
+fn rename_one(
     el: &mut Element,
     ids: &HashMap<String, String>,
     classes: &HashMap<String, String>,
@@ -1256,67 +1319,132 @@ fn rename(
             })
             .collect();
         el.children.clear();
-        if let Some(sheet) = style_sheet(&text, ids, classes, removed) {
+        // Only CSS style sheets are read; any other language goes (a
+        // `text/css` type was already dropped as the default).
+        if el.attr("type").is_some() {
+            removed.insert(Removed::Vendor);
+        } else if let Some(sheet) = style_sheet(&text, ids, classes, removed) {
             if sheet != text {
                 removed.insert(Removed::Formatting);
             }
             el.children.push(Node::Text(sheet));
         }
     }
-    el.children.retain_mut(|c| match c {
-        Node::Element(e) => {
-            rename(e, ids, classes, removed);
-            !(e.name == "style" && e.children.is_empty())
-        }
-        Node::Text(_) => true,
-    });
 }
 
-/// Indexes every element by its id.
-fn index<'a>(el: &'a Element, out: &mut HashMap<&'a str, &'a Element>) {
-    if let Some(id) = el.attr("id") {
-        out.insert(id, el);
-    }
-    for c in &el.children {
-        if let Node::Element(e) = c {
-            index(e, out);
-        }
+/// Renames ids, classes and references throughout; cleans style sheets and
+/// drops `style` elements left empty.
+fn rename(
+    root: &mut Element,
+    ids: &HashMap<String, String>,
+    classes: &HashMap<String, String>,
+    removed: &mut BTreeSet<Removed>,
+) {
+    rename_one(root, ids, classes, removed);
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        // Each child is renamed here, before it is pushed, so an emptied
+        // style element can be dropped from its parent.
+        el.children.retain_mut(|c| match c {
+            Node::Element(e) => {
+                rename_one(e, ids, classes, removed);
+                !(e.name == "style" && e.children.is_empty())
+            }
+            Node::Text(_) => true,
+        });
+        stack.extend(el.children.iter_mut().filter_map(|c| match c {
+            Node::Element(e) => Some(e),
+            Node::Text(_) => None,
+        }));
     }
 }
 
-/// Counts the elements drawn with every `use` expanded, against `budget`.
-fn expand(
-    el: &Element,
-    ids: &HashMap<&str, &Element>,
-    nesting: usize,
-    budget: &mut u64,
-) -> Result<(), StripError> {
-    *budget = budget.checked_sub(1).ok_or(StripError::Unsupported)?;
-    if el.name == "use"
-        && let Some(target) = el
-            .attr("href")
+/// Checks what the drawing costs once every `use` is expanded: at most
+/// [`MAX_USE_EXPANSION`] elements drawn, `use` chains at most
+/// [`MAX_USE_NESTING`] deep, and no cycles. Each element's cost is computed
+/// once (memoised) with an explicit stack, so this is linear in the number
+/// of elements and uses no recursion.
+fn check_uses(root: &Element) -> Result<(), StripError> {
+    // Flatten: each element, its children's indexes, and ids.
+    let mut nodes: Vec<(&Element, Vec<usize>)> = vec![(root, Vec::new())];
+    let mut ids: HashMap<&str, usize> = HashMap::new();
+    let mut i = 0;
+    while i < nodes.len() {
+        let el = nodes[i].0;
+        if let Some(id) = el.attr("id") {
+            ids.insert(id, i);
+        }
+        for c in &el.children {
+            if let Node::Element(e) = c {
+                let n = nodes.len();
+                nodes.push((e, Vec::new()));
+                nodes[i].1.push(n);
+            }
+        }
+        i += 1;
+    }
+    let target = |n: usize| -> Option<usize> {
+        let el = nodes[n].0;
+        if el.name != "use" {
+            return None;
+        }
+        el.attr("href")
             .and_then(fragment)
-            .and_then(|id| ids.get(id))
-    {
-        if nesting >= MAX_USE_NESTING {
-            return Err(StripError::Unsupported);
+            .and_then(|id| ids.get(id).copied())
+    };
+    // 0: not reached; 1: in progress (on the current path); 2: done.
+    let mut state = vec![0u8; nodes.len()];
+    let mut cost = vec![0u64; nodes.len()];
+    let mut nesting = vec![0usize; nodes.len()];
+    let mut stack = vec![(0usize, false)];
+    while let Some((n, children_done)) = stack.pop() {
+        if children_done {
+            let mut c = 1u64;
+            let mut d = 0;
+            for &k in &nodes[n].1 {
+                c = c.saturating_add(cost[k]);
+                d = d.max(nesting[k]);
+            }
+            if let Some(t) = target(n) {
+                c = c.saturating_add(cost[t]);
+                d = d.max(nesting[t] + 1);
+            }
+            if c > MAX_USE_EXPANSION || d > MAX_USE_NESTING {
+                return Err(StripError::Unsupported);
+            }
+            cost[n] = c;
+            nesting[n] = d;
+            state[n] = 2;
+            continue;
         }
-        expand(target, ids, nesting + 1, budget)?;
-    }
-    for c in &el.children {
-        if let Node::Element(e) = c {
-            expand(e, ids, nesting, budget)?;
+        match state[n] {
+            2 => continue,
+            // Reached again while still on the path: a cycle.
+            1 => return Err(StripError::Unsupported),
+            _ => {}
+        }
+        state[n] = 1;
+        stack.push((n, true));
+        stack.extend(nodes[n].1.iter().map(|&k| (k, false)));
+        if let Some(t) = target(n) {
+            stack.push((t, false));
         }
     }
     Ok(())
 }
 
-fn uses_links(el: &Element) -> bool {
-    el.attr("href").is_some()
-        || el.children.iter().any(|c| match c {
-            Node::Element(e) => uses_links(e),
-            Node::Text(_) => false,
-        })
+fn uses_links(root: &Element) -> bool {
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        if el.attr("href").is_some() {
+            return true;
+        }
+        stack.extend(el.children.iter().filter_map(|c| match c {
+            Node::Element(e) => Some(e),
+            Node::Text(_) => None,
+        }));
+    }
+    false
 }
 
 fn escape(out: &mut String, s: &str, attribute: bool) {
@@ -1334,40 +1462,61 @@ fn escape(out: &mut String, s: &str, attribute: bool) {
     }
 }
 
-fn write(out: &mut String, el: &Element, root: Option<bool>) {
-    out.push('<');
-    out.push_str(el.name);
-    if let Some(xlink) = root {
-        out.push_str(" xmlns=\"");
-        out.push_str(SVG_NS);
-        out.push('"');
-        if xlink {
-            out.push_str(" xmlns:xlink=\"");
-            out.push_str(XLINK_NS);
+/// What the serialiser does next.
+enum Step<'a> {
+    Open(&'a Element),
+    Text(&'a str),
+    Close(&'static str),
+}
+
+fn write(out: &mut String, root: &Element, xlink: bool) {
+    let mut stack = vec![Step::Open(root)];
+    let mut first = true;
+    while let Some(step) = stack.pop() {
+        let el = match step {
+            Step::Text(t) => {
+                escape(out, t, false);
+                continue;
+            }
+            Step::Close(name) => {
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+                continue;
+            }
+            Step::Open(el) => el,
+        };
+        out.push('<');
+        out.push_str(el.name);
+        if first {
+            first = false;
+            out.push_str(" xmlns=\"");
+            out.push_str(SVG_NS);
+            out.push('"');
+            if xlink {
+                out.push_str(" xmlns:xlink=\"");
+                out.push_str(XLINK_NS);
+                out.push('"');
+            }
+        }
+        for (name, value) in &el.attrs {
+            out.push(' ');
+            out.push_str(if *name == "href" { "xlink:href" } else { name });
+            out.push_str("=\"");
+            escape(out, value, true);
             out.push('"');
         }
-    }
-    for (name, value) in &el.attrs {
-        out.push(' ');
-        out.push_str(if *name == "href" { "xlink:href" } else { name });
-        out.push_str("=\"");
-        escape(out, value, true);
-        out.push('"');
-    }
-    if el.children.is_empty() {
-        out.push_str("/>");
-        return;
-    }
-    out.push('>');
-    for c in &el.children {
-        match c {
-            Node::Element(e) => write(out, e, None),
-            Node::Text(t) => escape(out, t, false),
+        if el.children.is_empty() {
+            out.push_str("/>");
+            continue;
         }
+        out.push('>');
+        stack.push(Step::Close(el.name));
+        stack.extend(el.children.iter().rev().map(|c| match c {
+            Node::Element(e) => Step::Open(e),
+            Node::Text(t) => Step::Text(t),
+        }));
     }
-    out.push_str("</");
-    out.push_str(el.name);
-    out.push('>');
 }
 
 fn gunzip(b: &[u8]) -> Result<Vec<u8>, StripError> {
@@ -1403,12 +1552,9 @@ pub(super) fn clean(input: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec
     let (mut ids, mut classes) = (HashMap::new(), HashMap::new());
     collect_names(&mut root, &mut ids, &mut classes, removed);
     rename(&mut root, &ids, &classes, removed);
-    let mut by_id = HashMap::new();
-    index(&root, &mut by_id);
-    let mut budget = MAX_USE_EXPANSION;
-    expand(&root, &by_id, 0, &mut budget)?;
+    check_uses(&root)?;
     let mut out = String::with_capacity(text.len());
-    write(&mut out, &root, Some(uses_links(&root)));
+    write(&mut out, &root, uses_links(&root));
     Ok(out.into_bytes())
 }
 

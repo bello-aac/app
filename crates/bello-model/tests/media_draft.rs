@@ -257,9 +257,21 @@ fn audio_and_video() {
             &MediaDetails::new(Source::new(SourceKind::Speech)),
         )
         .unwrap();
-    for (n, kind) in [SourceKind::File, SourceKind::Import, SourceKind::Copy]
-        .into_iter()
-        .enumerate()
+    assert!(
+        !s.draft.model().items[&speech].personal,
+        "rendered speech isn't personal"
+    );
+    // Imported audio (a voice memo, a sound file) is personal by default,
+    // like a recording; an image from a file is not.
+    for (n, kind) in [
+        SourceKind::File,
+        SourceKind::Import,
+        SourceKind::Copy,
+        SourceKind::PhotoLibrary,
+        SourceKind::SymbolSet,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let id = s.ids.next_id();
         s.draft
@@ -271,8 +283,21 @@ fn audio_and_video() {
                 &MediaDetails::new(Source::new(kind)),
             )
             .unwrap();
-        assert!(!s.draft.model().items[&id].personal);
+        assert!(
+            s.draft.model().items[&id].personal,
+            "imported audio is personal by default"
+        );
     }
+    assert!(!SourceKind::File.personal_by_default(MediaKind::Image));
+    assert!(SourceKind::File.personal_by_default(MediaKind::Audio));
+    // The author can untick it.
+    let unticked = s.ids.next_id();
+    let mut details = MediaDetails::new(Source::new(SourceKind::File));
+    details.personal = Some(false);
+    s.draft
+        .add_audio(unticked, &fake_file(20, 900), "audio/mp4", 600, &details)
+        .unwrap();
+    assert!(!s.draft.model().items[&unticked].personal);
     // Video is a later feature.
     let video = s.ids.next_id();
     assert!(matches!(

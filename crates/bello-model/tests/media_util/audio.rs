@@ -88,6 +88,41 @@ fn esds() -> Vec<u8> {
     )
 }
 
+/// AAC priming (`roll`), kept; with `metadata`, a sample group of an
+/// unknown type holding the place, dropped.
+fn groups(metadata: bool) -> Vec<u8> {
+    let roll = full(
+        b"sgpd",
+        1,
+        0,
+        &[b'r', b'o', b'l', b'l', 0, 0, 0, 2, 0, 0, 0, 1, 0xFF, 0xFF],
+    );
+    let roll_map = full(
+        b"sbgp",
+        0,
+        0,
+        &[b'r', b'o', b'l', b'l', 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 1],
+    );
+    if !metadata {
+        return cat(&[&roll, &roll_map]);
+    }
+    let mut odd = b"zzzz".to_vec();
+    odd.extend_from_slice(&(SECRET.len() as u32).to_be_bytes());
+    odd.extend_from_slice(&[0, 0, 0, 1]);
+    odd.extend_from_slice(SECRET);
+    cat(&[
+        &roll,
+        &roll_map,
+        &full(b"sgpd", 1, 0, &odd),
+        &full(
+            b"sbgp",
+            0,
+            0,
+            &[b'z', b'z', b'z', b'z', 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 1],
+        ),
+    ])
+}
+
 fn mp4a() -> Vec<u8> {
     let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1]; // reserved, data reference 1
     body.extend_from_slice(&[0; 8]); // version 0, revision, vendor
@@ -120,6 +155,7 @@ fn sound_trak(offsets: &[u64], o: Mp4Opts) -> Vec<u8> {
             ),
             &full(b"stsz", 0, 0, &stsz),
             &stco(offsets, o.co64),
+            &groups(o.metadata),
         ]),
     );
     let minf = bx(
@@ -460,4 +496,86 @@ pub fn wav(metadata: bool) -> Vec<u8> {
         out.extend_from_slice(SECRET);
     }
     out
+}
+
+/// A minimal M4A with `chunks` one-byte samples, one per chunk, after
+/// `empty_mdats` empty `mdat` boxes: the shape that makes chunk checks
+/// expensive.
+pub fn mp4_chunks(chunks: usize, empty_mdats: usize) -> Vec<u8> {
+    let ftyp = bx(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
+    let empties = bx(b"mdat", &[]).repeat(empty_mdats);
+    let data_at = (ftyp.len() + empties.len() + 8) as u64;
+    let offsets: Vec<u64> = (0..chunks as u64).map(|i| data_at + i).collect();
+    let mdat = bx(b"mdat", &vec![0x42; chunks]);
+    let stbl = bx(
+        b"stbl",
+        &cat(&[
+            &full(b"stsd", 0, 0, &cat(&[&[0, 0, 0, 1], &mp4a()])),
+            &full(
+                b"stsc",
+                0,
+                0,
+                &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+            ),
+            &full(
+                b"stsz",
+                0,
+                0,
+                &cat(&[&[0, 0, 0, 1], &(chunks as u32).to_be_bytes()]),
+            ),
+            &stco(&offsets, false),
+        ]),
+    );
+    let minf = bx(
+        b"minf",
+        &cat(&[
+            &full(b"smhd", 0, 0, &[0; 4]),
+            &bx(
+                b"dinf",
+                &full(
+                    b"dref",
+                    0,
+                    0,
+                    &cat(&[&[0, 0, 0, 1], &full(b"url ", 0, 1, &[])]),
+                ),
+            ),
+            &stbl,
+        ]),
+    );
+    let mdia = bx(
+        b"mdia",
+        &cat(&[&full(b"mdhd", 0, 0, &[0; 20]), &hdlr(b"soun", b"\0"), &minf]),
+    );
+    let trak = bx(b"trak", &cat(&[&full(b"tkhd", 0, 7, &[0; 80]), &mdia]));
+    let moov = bx(b"moov", &cat(&[&full(b"mvhd", 0, 0, &[0; 96]), &trak]));
+    cat(&[&ftyp, &empties, &mdat, &moov])
+}
+
+/// An APE tag with a header, whose items hold two fake MP3 frames.
+pub fn ape_with_fake_frames() -> Vec<u8> {
+    let items = [mp3_frame(40), mp3_frame(41), SECRET.to_vec()].concat();
+    let size = (items.len() + 32) as u32;
+    let head = |header: bool| {
+        let mut h = b"APETAGEX".to_vec();
+        h.extend_from_slice(&2000u32.to_le_bytes());
+        h.extend_from_slice(&size.to_le_bytes());
+        h.extend_from_slice(&1u32.to_le_bytes());
+        h.extend_from_slice(&(if header { 0xA000_0000u32 } else { 0x8000_0000 }).to_le_bytes());
+        h.extend_from_slice(&[0; 8]);
+        h
+    };
+    [head(true), items, head(false)].concat()
+}
+
+/// A Lyrics3 version 2 tag whose lyrics field holds two fake MP3 frames.
+pub fn lyrics3_with_fake_frames() -> Vec<u8> {
+    let lyrics = [mp3_frame(50), mp3_frame(51), SECRET.to_vec()].concat();
+    let mut t = b"LYRICSBEGIN".to_vec();
+    t.extend_from_slice(b"IND00002");
+    t.extend_from_slice(b"10");
+    t.extend_from_slice(format!("LYR{:05}", lyrics.len()).as_bytes());
+    t.extend_from_slice(&lyrics);
+    let size = t.len();
+    t.extend_from_slice(format!("{size:06}LYRICS200").as_bytes());
+    t
 }

@@ -52,6 +52,7 @@ mod icc;
 mod jpeg;
 mod mp3;
 mod mp4;
+pub use mp4::MAX_CHUNKS as MAX_MP4_CHUNKS;
 mod png;
 pub mod svg;
 mod wav;
@@ -135,10 +136,11 @@ pub fn detect(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"BM") && bytes.len() >= 26 {
         return Some(ImageFormat::Bmp);
     }
-    if svg::detect(bytes) {
-        return Some(ImageFormat::Svg);
+    if let Some(f) = heif::detect(bytes) {
+        return Some(f);
     }
-    heif::detect(bytes)
+    // Last, because it claims any markup (see svg::detect).
+    svg::detect(bytes).then_some(ImageFormat::Svg)
 }
 
 /// A kind of metadata that stripping removed.

@@ -8,10 +8,12 @@
 //! The stripper walks the file frame by frame, reading each frame's length
 //! from its header, and copies the frames. Everything else goes: ID3v2 tags
 //! at the start, in the middle or at the end, ID3v1 (`TAG`), APE and Lyrics3
-//! tags, and any other bytes between or after frames. After bytes that aren't
-//! a frame, the walk resumes at the next place where two frames of the same
-//! stream follow each other (or one frame ends the file), so a tag in the
-//! middle doesn't cut the audio short.
+//! tags, and any other bytes between or after frames. Where a frame should
+//! be, tags are skipped by their declared lengths (ID3v2 sizes, ID3v1's 128
+//! bytes, an APE header's size, Lyrics3 field lengths), and the walk resumes
+//! only where two frames of the same stream follow each other, so a tag in
+//! the middle doesn't cut the audio short and bytes after the audio aren't
+//! taken for a frame. The first frame of the file may instead end it.
 //!
 //! Frames must all have the first frame's MPEG version, layer and sample
 //! rate. Free-format streams (no bitrate in the header) are refused, as is a
@@ -95,20 +97,20 @@ fn frame_of(b: &[u8], at: usize, key: Option<Key>) -> Option<(Key, usize)> {
     (key.is_none_or(|key| key == k) && at + len <= b.len()).then_some((k, len))
 }
 
-/// True if a frame at `at` is confirmed: the next frame follows it, or it
-/// ends the file.
-fn confirmed(b: &[u8], at: usize, key: Option<Key>) -> Option<(Key, usize)> {
+/// True if a frame at `at` is confirmed: the next frame of the stream
+/// follows it, or, when `eof_ok`, it ends the file.
+fn confirmed(b: &[u8], at: usize, key: Option<Key>, eof_ok: bool) -> Option<(Key, usize)> {
     let (k, len) = frame_of(b, at, key)?;
     let next = at + len;
-    (next == b.len() || frame_of(b, next, Some(k)).is_some()).then_some((k, len))
+    ((eof_ok && next == b.len()) || frame_of(b, next, Some(k)).is_some()).then_some((k, len))
 }
 
 /// The next confirmed frame at or after `from`.
-fn resync(b: &[u8], from: usize, key: Option<Key>) -> Option<(usize, Key, usize)> {
+fn resync(b: &[u8], from: usize, key: Option<Key>, eof_ok: bool) -> Option<(usize, Key, usize)> {
     let mut at = from;
     while at < b.len() {
         let next = at + b[at..].iter().position(|&c| c == 0xFF)?;
-        if let Some((k, len)) = confirmed(b, next, key) {
+        if let Some((k, len)) = confirmed(b, next, key, eof_ok) {
             return Some((next, k, len));
         }
         at = next + 1;
@@ -135,19 +137,64 @@ fn id3v2(b: &[u8], at: usize) -> Result<Option<usize>, StripError> {
     Ok(Some(len))
 }
 
-/// True if the bytes at `at` start a tag format.
-fn tag_at(b: &[u8], at: usize) -> bool {
-    let rest = &b[at..];
-    rest.starts_with(b"TAG")
-        || rest.starts_with(b"APETAGEX")
-        || rest.starts_with(b"LYRICSBEGIN")
-        || rest.starts_with(b"ID3")
-        || rest.starts_with(b"3DI")
+/// The length of the Lyrics3 tag at `at`, read from its declared field
+/// lengths (version 2), or up to its end marker within the 5,100 bytes
+/// version 1 allows.
+fn lyrics3(b: &[u8], at: usize) -> Option<usize> {
+    let rest = b.get(at..)?.strip_prefix(b"LYRICSBEGIN")?;
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    let number = |s: &[u8]| -> usize { s.iter().fold(0, |n, &c| n * 10 + usize::from(c - b'0')) };
+    // Version 2: fields of a three-letter id, a five-digit length and data,
+    // then a six-digit size and "LYRICS200".
+    let mut p = 0;
+    loop {
+        if rest.get(p + 6..p + 15) == Some(b"LYRICS200") && digits(rest.get(p..p + 6)?) {
+            return Some(11 + p + 15);
+        }
+        let id = rest.get(p..p + 3)?;
+        let len = rest.get(p + 3..p + 8)?;
+        if !id.iter().all(u8::is_ascii_uppercase) || !digits(len) {
+            break;
+        }
+        p += 8 + number(len);
+    }
+    // Version 1: up to "LYRICSEND".
+    let window = &rest[..rest.len().min(5_100)];
+    window
+        .windows(9)
+        .position(|w| w == b"LYRICSEND")
+        .map(|i| 11 + i + 9)
+}
+
+/// The length of the tag at `at`, from its declared length: ID3v2, ID3v1,
+/// an APE tag (from its header, or a lone footer) or Lyrics3.
+fn tag_len(b: &[u8], at: usize) -> Option<usize> {
+    let rest = b.get(at..)?;
+    let len = if rest.starts_with(b"ID3") {
+        id3v2(b, at).ok()??
+    } else if rest.starts_with(b"TAG") {
+        128
+    } else if rest.starts_with(b"APETAGEX") {
+        let h = rest.get(..32)?;
+        let size = u32::from_le_bytes(h[12..16].try_into().ok()?) as usize;
+        let flags = u32::from_le_bytes(h[20..24].try_into().ok()?);
+        // A header declares the items and footer after it.
+        if flags & 0x2000_0000 != 0 {
+            32 + size
+        } else {
+            32
+        }
+    } else if rest.starts_with(b"LYRICSBEGIN") {
+        lyrics3(b, at)?
+    } else {
+        return None;
+    };
+    (len <= rest.len()).then_some(len)
 }
 
 /// True if `b` starts like an MP3 file: an ID3v2 tag, or a confirmed frame.
 pub(super) fn detect(b: &[u8]) -> bool {
-    b.starts_with(b"ID3") || confirmed(b, 0, None).is_some()
+    b.starts_with(b"ID3") || confirmed(b, 0, None, true).is_some()
 }
 
 pub(super) fn strip(b: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec<u8>, StripError> {
@@ -156,7 +203,7 @@ pub(super) fn strip(b: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec<u8>
         removed.insert(Removed::Tags);
         pos += len;
     }
-    let (first, key, _) = resync(b, pos, None).ok_or(StripError::Unsupported)?;
+    let (first, key, _) = resync(b, pos, None, true).ok_or(StripError::Unsupported)?;
     if first > pos {
         removed.insert(Removed::Vendor);
     }
@@ -168,13 +215,27 @@ pub(super) fn strip(b: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec<u8>
             at += len;
             continue;
         }
-        removed.insert(if tag_at(b, at) {
-            Removed::Tags
-        } else {
-            Removed::Vendor
-        });
-        match resync(b, at + 1, Some(key)) {
-            Some((next, _, _)) => at = next,
+        // Skip tags by their declared lengths, then resume only where two
+        // frames of the stream follow each other.
+        let mut from = at + 1;
+        while let Some(len) = tag_len(b, at) {
+            removed.insert(Removed::Tags);
+            at += len;
+            from = at;
+        }
+        if from == at + 1 {
+            removed.insert(Removed::Vendor);
+        }
+        if at >= b.len() {
+            break;
+        }
+        match resync(b, from, Some(key), false) {
+            Some((next, _, _)) => {
+                if next > from {
+                    removed.insert(Removed::Vendor);
+                }
+                at = next;
+            }
             None => {
                 removed.insert(Removed::TrailingData);
                 break;

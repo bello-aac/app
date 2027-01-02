@@ -5,8 +5,12 @@
 //! WAV (RIFF WAVE): the file is rebuilt from its `fmt `, `fact` and `data`
 //! chunks.
 //!
-//! The format chunk is cut to its defined length (16 bytes, or 18 plus its
-//! extension size) and `fact` to its 4 bytes. Every other chunk goes: `LIST`
+//! The format chunk is cut to its defined length: 16 bytes, or 18 plus the
+//! extension its format tag defines (none for PCM, IEEE float, A-law and
+//! mu-law, where any other extension is cut; 22 for WAVE_FORMAT_EXTENSIBLE;
+//! the coefficient table for Microsoft ADPCM; 2 for IMA ADPCM and GSM 6.10;
+//! 12 for MP3). Other format tags, or an extension of the wrong size, are
+//! refused. `fact` is cut to its 4 bytes. Every other chunk goes: `LIST`
 //! (including `INFO` with titles, artists, dates and software), `bext`
 //! (broadcast origination, with names, dates and times), `iXML`, `axml`,
 //! `cart`, `id3 ` and `ID3 `, `_PMX` (XMP), `DISP`, `cue `, `smpl` and
@@ -31,6 +35,41 @@ const TAGS: &[&[u8; 4]] = &[
 /// True if `b` starts like a WAV file.
 pub(super) fn detect(b: &[u8]) -> bool {
     b.len() >= 12 && matches!(&b[0..4], b"RIFF" | b"RF64" | b"BW64") && &b[8..12] == b"WAVE"
+}
+
+/// How much of a format chunk to keep: 16 bytes, or 18 plus the extension
+/// size its format defines. An extension a format doesn't define is cut
+/// (PCM and the like) or refused (formats that need their exact extension).
+fn fmt_len(chunk: &[u8]) -> Result<usize, StripError> {
+    if chunk.len() < 16 {
+        return Err(StripError::Malformed);
+    }
+    let le16 = |at: usize| {
+        chunk
+            .get(at..at + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+    };
+    let tag = le16(0).ok_or(StripError::Malformed)?;
+    let extension = le16(16);
+    let expected = match tag {
+        // PCM, IEEE float, A-law, mu-law: no extension.
+        1 | 3 | 6 | 7 => {
+            return Ok(if extension == Some(0) { 18 } else { 16 });
+        }
+        // WAVE_FORMAT_EXTENSIBLE.
+        0xFFFE => 22,
+        // Microsoft ADPCM: the coefficient count, then four bytes each.
+        2 => 4 + 4 * usize::from(le16(20).ok_or(StripError::Malformed)?),
+        // IMA ADPCM and GSM 6.10: samples per block.
+        0x11 | 0x31 => 2,
+        // MPEG layer III.
+        0x55 => 12,
+        _ => return Err(StripError::Unsupported),
+    };
+    if extension.map(usize::from) != Some(expected) || chunk.len() < 18 + expected {
+        return Err(StripError::Unsupported);
+    }
+    Ok(18 + expected)
 }
 
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(), StripError> {
@@ -79,14 +118,7 @@ pub(super) fn strip(b: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec<u8>
         }
         match &kind {
             b"fmt " if fmt.is_none() && data.is_none() => {
-                let defined = match len {
-                    16 => 16,
-                    n if n >= 18 => 18 + usize::from(u16::from_le_bytes([chunk[16], chunk[17]])),
-                    _ => return Err(StripError::Malformed),
-                };
-                if defined > len {
-                    return Err(StripError::Malformed);
-                }
+                let defined = fmt_len(chunk)?;
                 if defined < len {
                     removed.insert(Removed::Vendor);
                 }

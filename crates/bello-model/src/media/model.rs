@@ -57,16 +57,22 @@ enumerated! {
 }
 
 impl SourceKind {
-    /// True for the family's own photos, drawings and recordings: the
-    /// default of the `personal` flag.
-    pub fn personal_by_default(self) -> bool {
-        matches!(
-            self,
-            SourceKind::Camera
-                | SourceKind::PhotoLibrary
-                | SourceKind::Drawing
-                | SourceKind::Recording
-        )
+    /// The default of the `personal` flag for a new item of `kind` from this
+    /// source: true for the family's own photos and drawings (camera, photo
+    /// library, drawing) and for all audio (recordings and imported sound
+    /// files alike, such as voice memos) except rendered speech, which the
+    /// app makes from the board's words. The author can change it.
+    pub fn personal_by_default(self, kind: MediaKind) -> bool {
+        match kind {
+            MediaKind::Audio => self != SourceKind::Speech,
+            _ => matches!(
+                self,
+                SourceKind::Camera
+                    | SourceKind::PhotoLibrary
+                    | SourceKind::Drawing
+                    | SourceKind::Recording
+            ),
+        }
     }
 }
 
