@@ -1,0 +1,20 @@
+# Fuzz targets
+
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets for Bello's decoders. This crate is outside the main workspace because libFuzzer needs a nightly toolchain; CI does not run it.
+
+| Target | What it checks |
+| --- | --- |
+| `cbor_decode` | The CBOR profile decoder never panics, and anything it accepts re-encodes to the input. |
+| `envelope_decode` | Envelope decoding never panics, anything it accepts re-encodes to the input, and the decoded header re-encodes to `header_bytes`. |
+| `envelope_open` | Opening never panics, at a receiver that matches `docs/design/vectors/envelope.json`, so seeding with those envelopes reaches every check. |
+
+```sh
+cargo install cargo-fuzz
+python3 -I fuzz/seed_corpus.py   # seeds from the test vectors, plus two hostile inputs
+cd fuzz
+cargo +nightly fuzz run envelope_open -- -max_len=4194304 -max_total_time=300
+```
+
+`seed_corpus.py` writes every envelope and CBOR encoding from `docs/design/vectors`, and two inputs that once made decoding allocate far beyond their size (a 4 MiB array of zeros, and 16 nested arrays each claiming the remaining length), into `corpus/` for each target.
+
+Corpora, crash artifacts and the lock file stay local (`.gitignore`).
