@@ -1089,6 +1089,56 @@ async fn over_quota_recovery_still_works() {
     assert_eq!(pc.append(&e).await.0, 0);
 }
 
+/// Past quota, a kit recovery whose device removes itself can't be
+/// repeated to refill the list: a second recovery entry is refused until
+/// 72 hours after the first.
+#[tokio::test]
+async fn over_quota_recovery_cycles_are_limited() {
+    let server = small_quota_server().await;
+    let admin = Dev::admin();
+    let mut log = Log::new();
+    let mut a = server.create(&mut log, &admin).await;
+    let rec = Dev::recovery();
+    let e = log.entry(&admin, vec![rec.add()]);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    fill_past_quota(&mut a, &mut log, &admin).await;
+    let mut rc = server.authed(&log, &rec).await;
+    let recovery = |log: &Log, d: &Dev| {
+        log.entry(
+            &rec,
+            vec![
+                d.add(),
+                AccessOp::Propose(vec![InnerOp::SetFlag(d.id(), Flag::Admin)]),
+            ],
+        )
+    };
+
+    // One cycle: recovery entry, the device removes itself (lapsing the
+    // proposal), and the rotate check 8 requires.
+    let d1 = Dev::member();
+    let e = recovery(&log, &d1);
+    assert_eq!(rc.append(&e).await.0, 0);
+    log.accepted(&e);
+    let mut dc = server.authed(&log, &d1).await;
+    let e = log.entry(&d1, vec![AccessOp::Remove(d1.id())]);
+    assert_eq!(dc.append(&e).await.0, 0);
+    log.accepted(&e);
+    let rotate = log.draft(&admin, vec![]).new_epoch().sign(&admin);
+    assert_eq!(a.append(&rotate).await.0, 0);
+    log.accepted(&rotate);
+
+    // A second recovery entry is refused until 72 hours have passed.
+    let d2 = Dev::member();
+    let (status, body) = rc.append(&recovery(&log, &d2)).await;
+    assert_eq!((status, detail(&body)), (11, code(Detail::Quota)));
+    server.clock.advance(PROPOSAL_DELAY - 1);
+    assert_eq!(rc.append(&recovery(&log, &d2)).await.0, 11);
+    server.clock.advance(1);
+    let e = recovery(&log, &d2);
+    assert_eq!(rc.append(&e).await.0, 0);
+}
+
 /// Past quota, an admin can still cancel another admin's proposal.
 #[tokio::test]
 async fn over_quota_cancel_still_works() {

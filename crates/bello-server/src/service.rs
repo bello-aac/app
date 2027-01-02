@@ -534,7 +534,7 @@ impl Service {
             .space_quota_bytes
             .saturating_add(self.config.log_margin_bytes);
         if used.saturating_add(stored.size()) > limit
-            && !allowed_over_quota(&state, &entry, !removed.is_empty())
+            && !allowed_over_quota(&state, &entry, !removed.is_empty(), now)
         {
             return Err(Refusal::new(Status::QuotaExceeded, Detail::Quota));
         }
@@ -1352,22 +1352,28 @@ impl Owners {
 /// `entry` (already accepted by the append checks against `state`).
 ///
 /// Accepted: the recovery key's entry (its shape is fixed by the rules: one
-/// `add` and its activation proposal, one pending at a time); otherwise an
-/// entry with no top-level `add` or `propose` that removes a key, is the
-/// new-epoch entry a self-removal requires, or cancels or executes a
-/// proposal. Each kind is bounded: removals consume a finite list that no
-/// entry here can refill, and cancels and executes consume at most the 64
-/// pending admin proposals, which can't be replenished while proposing is
-/// refused. So the space stays manageable (a lost device can be removed, a
-/// thief's proposal cancelled, a kit recovery started and activated) and
+/// `add` and its activation proposal), but only if no recovery proposal was
+/// received in the last 72 hours; otherwise an entry with no top-level
+/// `add` or `propose` that removes a key, is the new-epoch entry a
+/// self-removal requires, or cancels or executes a proposal. Each kind is
+/// bounded: removals consume a list that only a recovery entry can refill,
+/// at most one key per 72 hours; cancels and executes consume at most the
+/// 64 pending admin proposals, which can't be replenished while proposing
+/// is refused. So the space stays manageable (a lost device can be removed,
+/// a thief's proposal cancelled, a kit recovery started and activated) and
 /// its growth past quota stays bounded.
-fn allowed_over_quota(state: &SpaceState, entry: &LogEntry, removes_a_key: bool) -> bool {
+fn allowed_over_quota(state: &SpaceState, entry: &LogEntry, removes_a_key: bool, now: u64) -> bool {
     let ops = &entry.header.ops;
     if state
         .log_signer(&entry.header.signer)
         .is_some_and(|e| e.flag == Flag::Recovery)
     {
-        return true;
+        // Without this, a recovery entry, its device removing itself and
+        // the rotate that follows could be repeated without bound.
+        return !state.proposals.iter().any(|p| {
+            p.proposer_flag == Flag::Recovery
+                && now < p.received_at.saturating_add(rules::PROPOSAL_DELAY)
+        });
     }
     if ops
         .iter()
