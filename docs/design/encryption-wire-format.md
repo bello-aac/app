@@ -740,6 +740,8 @@ CodeOffer = {
 4. The PAKE password is the six ASCII digits. The PAKE transcript hash MUST cover both PAKE messages, the mailbox id, the nameplate number and the X-Wing public key in slot 0; its exact formula is defined with the PAKE in chunk 8. The device that typed the code plays the scanning device's role throughout: it writes `PairingFirst`, and its channel messages use `k_s2d`.
 5. `psk = HKDF(PAKE session key, empty, "bello/pairing/pake/v1" || 0x00 || PAKE transcript hash, 32)`. The protocol continues as in 8.3 with this PSK, with `H(public key)` taken over the key in slot 0. A failed decryption of slot 2 ends the run and the displaying device closes the mailbox. If the chosen PAKE needs explicit key confirmation messages, chunk 8 inserts slots after slot 1 and renumbers.
 
+Nameplate numbers are short, so someone who claims numbers at random (within the per-IP rate limit) can take a nameplate before the intended device does. That disrupts one pairing attempt, which the users see and retry; it doesn't break pairing, because the claimer doesn't know the six-digit code and gets one PAKE guess per run.
+
 ## 9. Invitations
 
 ### 9.1 Link
@@ -906,7 +908,7 @@ Response    = [2, req-id: uint, status: uint, body: { * uint => any }]
 Notify      = [3, { 1: uint, ? 2: uint }]               ; space connections only: log head seq, latest envelope cursor
 ```
 
-The server sends `ServerHello` first on every connection. This document defines protocol version 1. A body with no fields is the empty map `0xa0`.
+The server sends `ServerHello` first on every connection. This document defines protocol version 1. Clients keep request ids unique on a connection so they can match responses; servers need not enforce it. A body with no fields is the empty map `0xa0`.
 
 | Status | Meaning |
 | --- | --- |
@@ -930,7 +932,7 @@ If the server cannot read a frame's request id (the message is not canonical CBO
 
 ### 11.3 Connection authentication
 
-The first client frame on a space connection is `Auth` (type 1) or `CreateSpace` (type 2). Any other request before success gets status 4 and the connection closes. A failed `Auth` or `CreateSpace` also closes the connection: each challenge allows one attempt. An unknown space id in `Auth` gets the same status as a device id that is not on the list.
+The first client frame on a space connection is `Auth` (type 1) or `CreateSpace` (type 2). Any other request before success gets status 4 and the connection closes. A failed `Auth` or `CreateSpace` also closes the connection: each challenge allows one attempt. Every `Auth` failure (an unknown space id, a device id not on the list, or a signature that fails) gets the same status and the same detail code, so `Auth` reveals nothing about which spaces exist. A space connection that has not authenticated within a server-chosen deadline (10 to 30 seconds is suitable) is closed.
 
 ```
 exporter = TLS-Exporter(label = "EXPORTER-Channel-Binding", context = empty, length = 32)   ; RFC 9266
@@ -1004,6 +1006,8 @@ The server accepts an entry only if all hold, and then applies it and its ops at
 
 Clients apply the same checks, except the 72-hour delay, to classify forgeries (section 5.9).
 
+**Storage quota.** Separately from checks 1 to 8, a server enforces a per-space storage quota covering log entries, envelopes and media. Log appends never count against the plain quota: a space may store log entries up to its quota plus a fixed margin (operator-configured). Past that, the server accepts only an entry whose ops remove a key from the list (top-level or through an executed proposal), or the new-epoch entry that check 8 requires after a self-removal, and refuses every other entry with status 11. So a lost or hostile device can always be removed. Clients cannot see quotas, so this refusal is not part of the forgery test; like any refusal, it never causes a client to reject an entry the server accepted.
+
 ### 11.6 Mailbox requests
 
 | Type | Request | Body | OK body | Rules |
@@ -1015,7 +1019,7 @@ Clients apply the same checks, except the 72-hour delay, to classify forgeries (
 | 24 | `NameplateClaim` | `{1: number}` | `{1: mailbox id}` | Single claim; the number is freed. |
 | 25 | `MailboxClose` | `{1: mailbox id}` | `{}` | Deletes the mailbox and its slots. |
 
-All mailbox requests are rate-limited per IP address. Expired mailboxes are deleted with their contents. A request naming a mailbox that has expired but not yet been deleted gets status 10; one naming a closed or deleted mailbox gets status 3. A closed mailbox keeps a tombstone until its expiry, so its id cannot be created again during its lifetime.
+All mailbox requests are rate-limited per IP address (status 7). The server also caps the number of open mailboxes and the bytes held in slots, in total and per creating IP address; a `MailboxCreate`, `NameplateAllocate` or `MailboxPost` over a cap gets status 11. Expired mailboxes are deleted with their contents. A server may process the requests on one connection in order, so a `MailboxFetch` that waits delays later requests on that connection; a client that needs to wait on two slots at once uses two connections. A request naming a mailbox that has expired but not yet been deleted gets status 10; one naming a closed or deleted mailbox gets status 3. A closed mailbox keeps a tombstone until its expiry, so its id cannot be created again during its lifetime.
 
 ## 12. Versioning
 
@@ -1122,7 +1126,7 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Recovery cancellation:** the cancel entry itself carries the removal and new epoch (type 14 with fields 3, 9, 10 and 11).
 - **Server-side document listing** (`ListDocuments`) and space-wide envelope cursors, needed by a new device and not described in the design.
 - **Server rule details fixed in chunk 7:** `add` keys must be valid Ed25519 keys under section 2.1, checked at decoding, so also inside a `propose`; the last-admin rule is judged after all of an entry's ops; lapses take effect after each op; the self-removal rule counts removals by an executed proposal's inner ops; keys added by an executed proposal are sponsored by the proposer; members never remove the recovery key; at most 64 admin proposals pending; `set-flag` must change the flag.
-- **Server protocol details fixed in chunk 7:** unreadable frames are answered with request id 0 and end the connection; a failed `Auth` or `CreateSpace` ends the connection, and `Auth` does not reveal whether a space exists; status 12 for server failures; device-only connections cannot append, and only admin and member connections upload media; a complete blob is not stored twice; closed mailbox ids stay taken until they expire.
+- **Server protocol details fixed in chunk 7:** unreadable frames are answered with request id 0 and end the connection; a failed `Auth` or `CreateSpace` ends the connection, `Auth` does not reveal whether a space exists, and unauthenticated connections time out; status 12 for server failures; log appends past quota plus a margin are limited to removals and the rotate a self-removal requires; mailbox caps answer status 11; device-only connections cannot append, and only admin and member connections upload media; a complete blob is not stored twice; closed mailbox ids stay taken until they expire.
 
 ## 16. Appendix: worked examples
 

@@ -67,10 +67,7 @@ async fn channel_binding_refuses_another_exporter_value() {
             ],
         )
         .await;
-    assert_eq!(
-        (status, detail(&body)),
-        (4, code(Detail::BadConnectionSignature))
-    );
+    assert_eq!((status, detail(&body)), (4, code(Detail::AuthFailed)));
     assert!(c.is_closed().await, "a failed Auth ends the connection");
 
     // A relay: a signature made for one TLS connection, presented on
@@ -128,11 +125,11 @@ async fn unauthenticated_and_unknown_keys_are_refused() {
 
     let mut c = server.space().await;
     let (status, body) = c.auth(&server, &log, &Dev::admin()).await;
-    assert_eq!((status, detail(&body)), (4, code(Detail::NotOnList)));
+    assert_eq!((status, detail(&body)), (4, code(Detail::AuthFailed)));
 
     let mut c = server.space().await;
     let (status, body) = c.auth(&server, &Log::new(), &admin).await;
-    assert_eq!((status, detail(&body)), (4, code(Detail::NotOnList)));
+    assert_eq!((status, detail(&body)), (4, code(Detail::AuthFailed)));
 
     // Unsupported protocol version.
     let mut c = server.space().await;
@@ -316,15 +313,18 @@ async fn access_list_enforcement_over_the_wire() {
     );
     assert_eq!(field(&body, 3), Value::Uint(log.head_seq));
 
-    // Removing the member disconnects it at its next request.
+    // Removing the member disconnects it: at once when the server tells
+    // its connection about the removal, or at its next request if that
+    // request gets there first.
     let e = log
         .draft(&admin, vec![AccessOp::Remove(m.id())])
         .new_epoch()
         .sign(&admin);
     assert_eq!(a.append(&e).await.0, 0);
     log.accepted(&e);
-    let (status, body) = mc.request(10, vec![]).await;
-    assert_eq!((status, detail(&body)), (4, code(Detail::NoLongerOnList)));
+    if let Some((status, body)) = mc.try_request(10, vec![]).await {
+        assert_eq!((status, detail(&body)), (4, code(Detail::NoLongerOnList)));
+    }
     assert!(mc.is_closed().await);
 }
 
@@ -649,16 +649,17 @@ async fn oversized_messages() {
     // The connection still works.
     assert_eq!(a.request(10, vec![]).await.0, 0);
 
-    // A message over the frame limit: the server refuses it from the
-    // frame header, answers with request id 0 and status 6, and closes.
-    // The server may close while the client is still writing, in which
-    // case the client can lose the response to the reset; either way the
-    // connection ends.
-    a.try_send_raw(vec![0u8; bello_server::service::MAX_FRAME + 1])
-        .await;
-    if let Some((id, status, _)) = a.response().await {
-        assert_eq!((id, status), (0, 6));
-    }
+    // A frame header announcing more than the frame limit: the server
+    // refuses it from the header alone, answers with request id 0 and
+    // status 6, and closes. Only the header is written, so the client
+    // never has unsent data for the server's close to reset.
+    let len = (bello_server::service::MAX_FRAME + 1) as u64;
+    let mut header = vec![0x82, 0x80 | 127];
+    header.extend(len.to_be_bytes());
+    header.extend([0x11, 0x22, 0x33, 0x44]);
+    a.write_raw_tls(&header).await;
+    let (id, status, _) = a.response().await.unwrap();
+    assert_eq!((id, status), (0, 6));
     assert!(a.is_closed().await);
 }
 
@@ -939,4 +940,176 @@ async fn deleted_space_is_read_only() {
         .request(4, vec![(1, Value::Uint(0)), (3, Value::Uint(3))])
         .await;
     assert_eq!(status, 0);
+}
+
+#[tokio::test]
+async fn unauthenticated_space_connections_time_out() {
+    let server = TestServer::start_with(|c| c.auth_timeout_seconds = 1).await;
+    let mut c = server.space().await;
+    let start = std::time::Instant::now();
+    assert!(c.is_closed().await);
+    assert!(start.elapsed() >= Duration::from_millis(900));
+    // Mailbox connections don't authenticate and aren't affected.
+    let mut m = server.mailbox().await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(m.request(20, mbox_create(random(), 1, None)).await.0, 0);
+}
+
+#[tokio::test]
+async fn connection_caps() {
+    let server = TestServer::start_with(|c| c.max_connections_per_ip = 2).await;
+    let a = server.mailbox().await;
+    let _b = server.mailbox().await;
+    // The third connection from this address is dropped before TLS.
+    let refused =
+        tokio::time::timeout(Duration::from_secs(5), common::net::try_tls_stream(&server))
+            .await
+            .unwrap();
+    assert!(refused.is_err());
+    // Closing one frees its slot.
+    drop(a);
+    let mut ok = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if common::net::try_tls_stream(&server).await.is_ok() {
+            ok = true;
+            break;
+        }
+    }
+    assert!(ok);
+
+    let server = TestServer::start_with(|c| c.max_connections = 1).await;
+    let _a = server.mailbox().await;
+    assert!(common::net::try_tls_stream(&server).await.is_err());
+}
+
+/// Past quota plus the log margin, only entries that keep removal
+/// possible are accepted.
+#[tokio::test]
+async fn log_appends_over_quota() {
+    let server = TestServer::start_with(|c| {
+        c.space_quota_bytes = 4 * 1024;
+        c.log_margin_bytes = 4 * 1024;
+    })
+    .await;
+    let admin = Dev::admin();
+    let mut log = Log::new();
+    let mut a = server.create(&mut log, &admin).await;
+    let (m1, m2) = (Dev::member(), Dev::member());
+    let e = log.entry(&admin, vec![m1.add(), m2.add()]);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    // Fill past quota plus margin with large bodies.
+    let mut refused = None;
+    for _ in 0..10 {
+        let mut d = log.draft(&admin, vec![]);
+        d.body = vec![0; 2000];
+        let e = d.sign(&admin);
+        let (status, body) = a.append(&e).await;
+        if status == 0 {
+            log.accepted(&e);
+        } else {
+            refused = Some((status, detail(&body)));
+            break;
+        }
+    }
+    assert_eq!(refused, Some((11, code(Detail::Quota))));
+    // A removal is still accepted.
+    let e = log
+        .draft(&admin, vec![AccessOp::Remove(m1.id())])
+        .new_epoch()
+        .sign(&admin);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    // So is a self-removal, and the new epoch it requires.
+    let mut mc = server.authed(&log, &m2).await;
+    let e = log.entry(&m2, vec![AccessOp::Remove(m2.id())]);
+    assert_eq!(mc.append(&e).await.0, 0);
+    log.accepted(&e);
+    let rotate = log.draft(&admin, vec![]).new_epoch().sign(&admin);
+    assert_eq!(a.append(&rotate).await.0, 0);
+    log.accepted(&rotate);
+    // Anything else is still refused.
+    assert_eq!(a.append(&log.entry(&admin, vec![])).await.0, 11);
+}
+
+#[tokio::test]
+async fn mailbox_caps() {
+    let server = TestServer::start_with(|c| {
+        c.max_mailboxes_per_ip = 2;
+        c.max_mailbox_bytes = 100;
+    })
+    .await;
+    let mut m = server.mailbox().await;
+    let (x, y) = (random(), random());
+    assert_eq!(m.request(20, mbox_create(x, 1, None)).await.0, 0);
+    assert_eq!(m.request(20, mbox_create(y, 1, None)).await.0, 0);
+    let (status, body) = m.request(20, mbox_create(random(), 1, None)).await;
+    assert_eq!((status, detail(&body)), (11, code(Detail::Quota)));
+    assert_eq!(m.request(23, vec![]).await.0, 11, "nameplates count too");
+    // Closing one frees a place.
+    assert_eq!(
+        m.request(25, vec![(1, Value::Bytes(x.to_vec()))]).await.0,
+        0
+    );
+    assert_eq!(m.request(20, mbox_create(random(), 1, None)).await.0, 0);
+    // Expired mailboxes stop counting.
+    server.clock.advance(600);
+    assert_eq!(m.request(20, mbox_create(random(), 2, None)).await.0, 0);
+    // The global byte cap.
+    let z = random();
+    assert_eq!(m.request(20, mbox_create(z, 2, None)).await.0, 0);
+    assert_eq!(m.request(21, mbox_post(z, 0, &[0; 80])).await.0, 0);
+    let (status, _) = m.request(21, mbox_post(z, 1, &[0; 30])).await;
+    assert_eq!(status, 11);
+}
+
+#[tokio::test]
+async fn document_cap() {
+    let server = TestServer::start_with(|c| c.max_documents = 2).await;
+    let admin = Dev::admin();
+    let mut log = Log::new();
+    let mut a = server.create(&mut log, &admin).await;
+    assert_eq!(
+        a.upload(envelope(&log, &admin, [1; 16], 1, 1, 10)).await.0,
+        0
+    );
+    assert_eq!(
+        a.upload(envelope(&log, &admin, [2; 16], 2, 1, 10)).await.0,
+        0
+    );
+    let (status, body) = a.upload(envelope(&log, &admin, [3; 16], 3, 1, 10)).await;
+    assert_eq!((status, detail(&body)), (11, code(Detail::Quota)));
+    assert_eq!(
+        a.upload(envelope(&log, &admin, [1; 16], 3, 1, 10)).await.0,
+        0
+    );
+}
+
+/// A device removed from the list is disconnected, and hears no Notify
+/// about the entry that removed it.
+#[tokio::test]
+async fn removed_devices_are_disconnected_without_notify() {
+    let server = TestServer::start().await;
+    let admin = Dev::admin();
+    let mut log = Log::new();
+    let mut a = server.create(&mut log, &admin).await;
+    let (m, keep) = (Dev::member(), Dev::member());
+    let e = log.entry(&admin, vec![m.add(), keep.add()]);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    let mut mc = server.authed(&log, &m).await;
+    let mut kc = server.authed(&log, &keep).await;
+    let e = log
+        .draft(&admin, vec![AccessOp::Remove(m.id())])
+        .new_epoch()
+        .sign(&admin);
+    assert_eq!(a.append(&e).await.0, 0);
+    log.accepted(&e);
+    // The removed device's next frame is the close, not a Notify.
+    assert!(mc.is_closed().await);
+    // A remaining device is notified.
+    let notify = kc.recv().await.unwrap().into_array().unwrap();
+    assert_eq!(notify[0], Value::Uint(3));
+    assert_eq!(field(&notify[1], 1), Value::Uint(log.head_seq));
 }

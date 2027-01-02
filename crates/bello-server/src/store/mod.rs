@@ -271,6 +271,16 @@ pub trait Store: Send + Sync {
     /// Deletes expired mailboxes and nameplates, spaces past their deletion
     /// grace period, and stale incomplete uploads.
     fn purge(&self, policy: PurgePolicy) -> StoreResult<()>;
+
+    /// Whether the space has any envelope for `document` (an indexed
+    /// lookup).
+    fn has_document(&self, space: &SpaceId, document: &DocumentId) -> StoreResult<bool>;
+
+    /// Number of distinct documents with envelopes in the space.
+    fn document_count(&self, space: &SpaceId) -> StoreResult<u64>;
+
+    /// Open mailboxes and the bytes stored in all mailbox slots.
+    fn mailbox_usage(&self) -> StoreResult<(u64, u64)>;
 }
 
 #[cfg(test)]
@@ -363,6 +373,9 @@ pub(crate) mod tests {
         assert!(docs.iter().all(|(_, c)| *c <= latest));
         assert_eq!(store.documents(&s, 3).unwrap(), (vec![], 3));
         assert_eq!(store.latest_cursor(&s).unwrap(), 3);
+        assert!(store.has_document(&s, &d1).unwrap());
+        assert!(!store.has_document(&s, &[0xd3; 16]).unwrap());
+        assert_eq!(store.document_count(&s).unwrap(), 2);
 
         // Media.
         let addr = [0xaa; 32];
@@ -406,7 +419,9 @@ pub(crate) mod tests {
         assert_eq!(store.mailbox_post(&m, 0, b"again"), Err(StoreError::Exists));
         assert_eq!(store.mailbox_fetch(&m, 0).unwrap(), Some(b"hi".to_vec()));
         assert_eq!(store.mailbox_fetch(&m, 1).unwrap(), None);
+        assert_eq!(store.mailbox_usage().unwrap(), (1, 2));
         store.mailbox_close(&m).unwrap();
+        assert_eq!(store.mailbox_usage().unwrap(), (0, 0));
         assert!(store.mailbox(&m).unwrap().unwrap().closed);
         assert_eq!(store.mailbox_fetch(&m, 0).unwrap(), None);
         assert_eq!(store.mailbox_create(&m, 1, 600), Err(StoreError::Exists));

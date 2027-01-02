@@ -30,7 +30,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - name: Insecure test key wrappers stay out of the app library
+      - name: Insecure test key wrappers stay out of the app library and the server
         run: |
           # Print each package with the features it ends up with, however they
           # were enabled (a dependency edge or the command line).
@@ -41,6 +41,17 @@ jobs:
           fi
           if grep -q 'insecure-test-key-wrappers' <<<"$tree"; then
             echo "::error::bello-ffi's normal build enables bello-core's insecure-test-key-wrappers feature"
+            exit 1
+          fi
+          # The server binary's normal build (it doesn't use bello-core today,
+          # so only the feature check applies).
+          tree="$(cargo tree -p bello-server -e normal -f '{p} [{f}]')"
+          if ! grep -q 'bello-server' <<<"$tree"; then
+            echo "::error::cargo tree output is missing bello-server; the check below would prove nothing"
+            exit 1
+          fi
+          if grep -q 'insecure-test-key-wrappers' <<<"$tree"; then
+            echo "::error::bello-server's normal build enables bello-core's insecure-test-key-wrappers feature"
             exit 1
           fi
 

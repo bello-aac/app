@@ -27,8 +27,14 @@ Usage: bello-server [options]
   --key PATH             PEM private key
   --self-signed HOST     Generate a throwaway self-signed certificate for HOST
                          instead of --cert and --key (local development only)
-  --creation-token TOKEN Require this token to create a space (repeatable)
+  --creation-token TOKEN Require this token to create a space (repeatable;
+                         visible in the process list, so prefer the two below)
+  --creation-token-file PATH
+                         Read creation tokens from a file, one per line
   --help                 Show this help
+
+Environment:
+  BELLO_CREATION_TOKENS  Creation tokens, separated by commas
 ";
 
 struct Args {
@@ -51,6 +57,14 @@ fn parse_args() -> Result<Args, String> {
         self_signed: None,
         tokens: Vec::new(),
     };
+    if let Ok(list) = std::env::var("BELLO_CREATION_TOKENS") {
+        args.tokens.extend(
+            list.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| t.as_bytes().to_vec()),
+        );
+    }
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         if flag == "--help" || flag == "-h" {
@@ -69,6 +83,16 @@ fn parse_args() -> Result<Args, String> {
             "--key" => args.key = Some(PathBuf::from(value)),
             "--self-signed" => args.self_signed = Some(value),
             "--creation-token" => args.tokens.push(value.into_bytes()),
+            "--creation-token-file" => {
+                let text =
+                    std::fs::read_to_string(&value).map_err(|e| format!("reading {value}: {e}"))?;
+                args.tokens.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(|t| t.as_bytes().to_vec()),
+                );
+            }
             _ => return Err(format!("unknown option {flag}")),
         }
     }

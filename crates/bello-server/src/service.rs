@@ -19,7 +19,7 @@ use subtle::ConstantTimeEq;
 
 use crate::cbor::{self, MapReader, Value, Writer};
 use crate::clock::Clock;
-use crate::config::{Config, RateLimiter};
+use crate::config::{Config, RateLimiter, ip_key};
 use crate::rules::{self, verify_connection};
 use crate::state::SpaceState;
 use crate::status::{Detail, Refusal, Status};
@@ -83,7 +83,7 @@ pub struct Connection {
 }
 
 /// A change other connections to the space should hear about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceEvent {
     /// The space.
     pub space: SpaceId,
@@ -91,10 +91,13 @@ pub struct SpaceEvent {
     pub head_seq: u64,
     /// Its latest envelope cursor, 0 if none.
     pub cursor: u64,
+    /// Devices the change removed from the access list. Their connections
+    /// are closed rather than notified.
+    pub removed: Arc<[DeviceId]>,
 }
 
 /// Something other connections should hear about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A space's log head or envelopes changed.
     Space(SpaceEvent),
@@ -254,6 +257,7 @@ pub struct Service {
     mailbox_requests: RateLimiter<IpAddr>,
     envelope_uploads: RateLimiter<SpaceId>,
     appends: RateLimiter<SpaceId>,
+    mailbox_owners: MailboxOwners,
 }
 
 impl Service {
@@ -268,6 +272,7 @@ impl Service {
             config,
             clock,
             space_locks: Mutex::new(HashMap::new()),
+            mailbox_owners: MailboxOwners::default(),
         }
     }
 
@@ -281,6 +286,7 @@ impl Service {
     /// periodically.
     pub fn purge(&self) -> Result<(), StoreError> {
         let now = self.clock.now();
+        self.mailbox_owners.sweep(now);
         self.store.purge(PurgePolicy {
             now,
             deleted_before: now.saturating_sub(self.config.deletion_grace_seconds),
@@ -308,7 +314,7 @@ impl Service {
             .map_err(internal)?
             // Reported like a key that isn't on the list, so Auth is no
             // oracle for which space ids exist.
-            .ok_or(Refusal::unauthorised(Detail::NotOnList))
+            .ok_or(Refusal::unauthorised(Detail::AuthFailed))
     }
 
     /// Handles one binary message on a space connection.
@@ -427,7 +433,7 @@ impl Service {
         let state = self.state(&space)?;
         let entry = state
             .device(&device)
-            .ok_or(Refusal::unauthorised(Detail::NotOnList))?;
+            .ok_or(Refusal::unauthorised(Detail::AuthFailed))?;
         if !verify_connection(
             &entry.content_key,
             &self.config.origin,
@@ -436,7 +442,7 @@ impl Service {
             &conn.exporter,
             &sig,
         ) {
-            return Err(Refusal::unauthorised(Detail::BadConnectionSignature));
+            return Err(Refusal::unauthorised(Detail::AuthFailed));
         }
         conn.session = Some(Session { space, device });
         Ok((auth_ok(&state), None))
@@ -464,7 +470,7 @@ impl Service {
             }
         }
         let now = self.clock.now();
-        if !self.creations.allow(conn.ip, now) {
+        if !self.creations.allow(ip_key(conn.ip), now) {
             return Err(Refusal::new(Status::RateLimited, Detail::RateLimited));
         }
         let lock = self.lock_space(&space);
@@ -512,13 +518,31 @@ impl Service {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = self.state(&s.space)?;
         let next = rules::check_append(&state, &s.space, &entry, now, self.config.key_limits)?;
+        let removed: Arc<[DeviceId]> = state
+            .access
+            .iter()
+            .filter(|e| next.device(&e.device_id).is_none())
+            .map(|e| e.device_id)
+            .collect();
+        let stored = stored_entry(&entry, now);
+        // Over quota plus the log margin, accept only what keeps removal
+        // possible: an entry that removes a key, or the new epoch a
+        // self-removal requires.
+        let used = self.store.bytes_used(&s.space).map_err(internal)?;
+        let limit = self
+            .config
+            .space_quota_bytes
+            .saturating_add(self.config.log_margin_bytes);
+        if used.saturating_add(stored.size()) > limit
+            && removed.is_empty()
+            && state.self_removed.is_none()
+        {
+            return Err(Refusal::new(Status::QuotaExceeded, Detail::Quota));
+        }
         if !self.appends.allow(s.space, now) {
             return Err(Refusal::new(Status::RateLimited, Detail::RateLimited));
         }
-        match self
-            .store
-            .append_entry(&s.space, &stored_entry(&entry, now), &next)
-        {
+        match self.store.append_entry(&s.space, &stored, &next) {
             Ok(()) => {}
             Err(StoreError::Conflict) => {
                 return Err(Refusal::new(Status::Conflict, Detail::Conflict));
@@ -539,6 +563,7 @@ impl Service {
                 space: s.space,
                 head_seq: next.head_seq,
                 cursor,
+                removed,
             }),
         ))
     }
@@ -678,9 +703,12 @@ impl Service {
         if used.saturating_add(env.bytes.len() as u64) > self.config.space_quota_bytes {
             return Err(Refusal::new(Status::QuotaExceeded, Detail::Quota));
         }
-        let (docs, _) = self.store.documents(&s.space, 0).map_err(internal)?;
-        if docs.len() as u64 >= self.config.max_documents
-            && !docs.iter().any(|(d, _)| *d == h.document_id)
+        // Count documents only when this envelope would start a new one.
+        if !self
+            .store
+            .has_document(&s.space, &h.document_id)
+            .map_err(internal)?
+            && self.store.document_count(&s.space).map_err(internal)? >= self.config.max_documents
         {
             return Err(Refusal::new(Status::QuotaExceeded, Detail::Quota));
         }
@@ -709,6 +737,7 @@ impl Service {
                 space: s.space,
                 head_seq: state.head_seq,
                 cursor,
+                removed: Arc::from([]),
             }),
         ))
     }
@@ -949,14 +978,14 @@ impl Service {
             }
         };
         let req_id = req.req_id;
-        if !self.mailbox_requests.allow(ip, self.clock.now()) {
+        if !self.mailbox_requests.allow(ip_key(ip), self.clock.now()) {
             return Reply::send(refusal_frame(
                 req_id,
                 Refusal::new(Status::RateLimited, Detail::RateLimited),
             ));
         }
         let kind = req.kind;
-        let reply = match self.mailbox_request(req) {
+        let reply = match self.mailbox_request(ip_key(ip), req) {
             Ok(MailboxOutcome::Body(body)) => Reply::send(response(req_id, Status::Ok, &body)),
             Ok(MailboxOutcome::Changed(body, id)) => Reply::Send {
                 frame: response(req_id, Status::Ok, &body),
@@ -979,15 +1008,15 @@ impl Service {
         reply
     }
 
-    fn mailbox_request(&self, req: Request) -> Result<MailboxOutcome, Refusal> {
+    fn mailbox_request(&self, ip: IpAddr, req: Request) -> Result<MailboxOutcome, Refusal> {
         let b = req.body;
         match req.kind {
-            20 => self.mailbox_create(b),
+            20 => self.mailbox_create(ip, b),
             21 => self.mailbox_post(b),
             22 => self.mailbox_fetch(b),
             23 => {
                 b.finish()?;
-                self.nameplate_allocate()
+                self.nameplate_allocate(ip)
             }
             24 => self.nameplate_claim(b),
             25 => self.mailbox_close(b),
@@ -1010,7 +1039,23 @@ impl Service {
         Ok(())
     }
 
-    fn mailbox_create(&self, mut b: MapReader) -> Result<MailboxOutcome, Refusal> {
+    /// Checks the global and per-IP mailbox caps before creating one.
+    fn mailbox_room(&self, ip: IpAddr) -> Result<(), Refusal> {
+        let full = Refusal::new(Status::QuotaExceeded, Detail::Quota);
+        let (open, bytes) = self.store.mailbox_usage().map_err(internal)?;
+        if open >= self.config.max_mailboxes || bytes >= self.config.max_mailbox_bytes {
+            return Err(full);
+        }
+        if self
+            .mailbox_owners
+            .full(ip, self.clock.now(), self.config.max_mailboxes_per_ip)
+        {
+            return Err(full);
+        }
+        Ok(())
+    }
+
+    fn mailbox_create(&self, ip: IpAddr, mut b: MapReader) -> Result<MailboxOutcome, Refusal> {
         let id = u16_id(b.required(1)?)?;
         let purpose = b.required(2)?.into_uint()?;
         let lifetime = b.optional(3).map(Value::into_uint).transpose()?;
@@ -1024,9 +1069,10 @@ impl Service {
         if lifetime == 0 || lifetime > max {
             return Err(Refusal::malformed(Detail::BadLifetime));
         }
+        self.mailbox_room(ip)?;
         let expires_at = self.clock.now() + lifetime;
         match self.store.mailbox_create(&id, purpose, expires_at) {
-            Ok(()) => {}
+            Ok(()) => self.mailbox_owners.add(id, ip, expires_at),
             Err(StoreError::Exists) => {
                 return Err(Refusal::new(Status::Taken, Detail::MailboxExists));
             }
@@ -1049,6 +1095,10 @@ impl Service {
             return Err(Refusal::new(Status::TooLarge, Detail::TooLarge));
         }
         self.open_mailbox(&id)?;
+        let (_, bytes) = self.store.mailbox_usage().map_err(internal)?;
+        if bytes.saturating_add(msg.len() as u64) > self.config.max_mailbox_bytes {
+            return Err(Refusal::new(Status::QuotaExceeded, Detail::Quota));
+        }
         match self.store.mailbox_post(&id, slot, &msg) {
             Ok(()) => Ok(MailboxOutcome::Changed(EMPTY_MAP.to_vec(), id)),
             Err(StoreError::Exists) => Err(Refusal::new(Status::Taken, Detail::SlotTaken)),
@@ -1107,7 +1157,8 @@ impl Service {
         refusal_frame(req_id, Refusal::new(Status::NotFound, Detail::SlotEmpty))
     }
 
-    fn nameplate_allocate(&self) -> Result<MailboxOutcome, Refusal> {
+    fn nameplate_allocate(&self, ip: IpAddr) -> Result<MailboxOutcome, Refusal> {
+        self.mailbox_room(ip)?;
         let now = self.clock.now();
         let in_use = self.store.nameplate_count().map_err(internal)?;
         // Numbers start at three digits and grow a digit whenever half of
@@ -1123,6 +1174,7 @@ impl Service {
         self.store
             .mailbox_create(&mailbox, 1, expires_at)
             .map_err(internal)?;
+        self.mailbox_owners.add(mailbox, ip, expires_at);
         for _ in 0..32 {
             let r = u64::from_be_bytes(random()?);
             let number = low + r % span;
@@ -1173,6 +1225,7 @@ impl Service {
             .filter(|m| !m.closed)
             .ok_or(Refusal::new(Status::NotFound, Detail::NoSuchMailbox))?;
         self.store.mailbox_close(&id).map_err(internal)?;
+        self.mailbox_owners.remove(&id);
         Ok(MailboxOutcome::Changed(EMPTY_MAP.to_vec(), id))
     }
 }
@@ -1214,5 +1267,84 @@ fn stored_entry(entry: &LogEntry, now: u64) -> StoredEntry {
         body: entry.body.clone(),
         wraps_bytes: entry.wraps_bytes.clone(),
         received_at: now,
+    }
+}
+
+/// Which address created each open mailbox, for the per-IP cap. Kept in
+/// memory only, so no IP address is ever written to storage; after a
+/// restart older mailboxes simply don't count.
+#[derive(Default)]
+struct MailboxOwners(Mutex<Owners>);
+
+#[derive(Default)]
+struct Owners {
+    by_id: HashMap<[u8; 16], (IpAddr, u64)>,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl MailboxOwners {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Owners> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, id: [u8; 16], ip: IpAddr, expires_at: u64) {
+        let mut o = self.lock();
+        o.by_id.insert(id, (ip, expires_at));
+        *o.per_ip.entry(ip).or_default() += 1;
+    }
+
+    fn remove(&self, id: &[u8; 16]) {
+        let mut o = self.lock();
+        if let Some((ip, _)) = o.by_id.remove(id) {
+            Owners::release(&mut o.per_ip, ip);
+        }
+    }
+
+    /// Whether `ip` has `cap` open mailboxes. Expired ones are forgotten
+    /// first, but only when `ip` looks full, so the usual case is O(1).
+    fn full(&self, ip: IpAddr, now: u64, cap: usize) -> bool {
+        let mut o = self.lock();
+        if o.per_ip.get(&ip).copied().unwrap_or(0) < cap {
+            return false;
+        }
+        let expired: Vec<([u8; 16], IpAddr)> = o
+            .by_id
+            .iter()
+            .filter(|(_, (owner, exp))| *owner == ip && *exp <= now)
+            .map(|(id, (owner, _))| (*id, *owner))
+            .collect();
+        for (id, owner) in expired {
+            o.by_id.remove(&id);
+            Owners::release(&mut o.per_ip, owner);
+        }
+        o.per_ip.get(&ip).copied().unwrap_or(0) >= cap
+    }
+
+    /// Forgets every expired mailbox.
+    fn sweep(&self, now: u64) {
+        let mut o = self.lock();
+        let expired: Vec<([u8; 16], IpAddr)> = o
+            .by_id
+            .iter()
+            .filter(|(_, (_, exp))| *exp <= now)
+            .map(|(id, (owner, _))| (*id, *owner))
+            .collect();
+        for (id, owner) in expired {
+            o.by_id.remove(&id);
+            Owners::release(&mut o.per_ip, owner);
+        }
+    }
+}
+
+impl Owners {
+    fn release(per_ip: &mut HashMap<IpAddr, usize>, ip: IpAddr) {
+        if let Some(n) = per_ip.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                per_ip.remove(&ip);
+            }
+        }
     }
 }

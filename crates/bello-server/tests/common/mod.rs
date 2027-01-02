@@ -418,6 +418,11 @@ pub mod net {
     }
 
     pub async fn tls_stream(server: &TestServer) -> TlsStream<TcpStream> {
+        try_tls_stream(server).await.expect("TLS connection")
+    }
+
+    /// A TLS connection, or the error if the server refused it.
+    pub async fn try_tls_stream(server: &TestServer) -> std::io::Result<TlsStream<TcpStream>> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(server.cert.clone()).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -433,7 +438,6 @@ pub mod net {
         TlsConnector::from(Arc::new(config))
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
             .await
-            .unwrap()
     }
 
     impl Client {
@@ -442,7 +446,7 @@ pub mod net {
             let mut exporter = [0u8; 32];
             tls.get_ref()
                 .1
-                .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
+                .export_keying_material(&mut exporter, EXPORTER_LABEL, Some(&[]))
                 .unwrap();
             let url = format!("wss://localhost:{}{path}", server.port);
             let (ws, _) = tokio_tungstenite::client_async(url, tls).await.unwrap();
@@ -474,6 +478,14 @@ pub mod net {
 
         pub async fn send_text(&mut self, text: &str) {
             self.ws.send(Message::text(text)).await.unwrap();
+        }
+
+        /// Writes raw bytes to the TLS stream under the WebSocket layer.
+        pub async fn write_raw_tls(&mut self, bytes: &[u8]) {
+            use tokio::io::AsyncWriteExt;
+            let tls = self.ws.get_mut();
+            tls.write_all(bytes).await.unwrap();
+            tls.flush().await.unwrap();
         }
 
         /// Sends a message, ignoring a reset by the server.

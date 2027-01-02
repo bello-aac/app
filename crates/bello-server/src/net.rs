@@ -12,9 +12,10 @@
 //! Session resumption is turned off, so every connection runs a full
 //! handshake and clients can't carry sessions between spaces.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -26,8 +27,9 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::{self, Message, http};
+use tokio_tungstenite::tungstenite::{self, Bytes, Message, http};
 
+use crate::config::ip_key;
 use crate::service::{
     Connection, Endpoint, Event, MAX_FRAME, Reply, Service, notify, refusal_frame, server_hello,
     too_large_frame,
@@ -52,8 +54,16 @@ pub fn tls_config(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
+    // No resumption: every connection runs a full handshake, so nothing
+    // from one space's connection (a session or ticket) can be carried into
+    // another's, as wire format 11.1 requires of clients. It also keeps the
+    // exporter value fresh for every connection.
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
+    // No 0-RTT data: early data is replayable and precedes the exporter
+    // the connection signature binds to. This is rustls's default, set
+    // explicitly so a later default can't change it.
+    config.max_early_data_size = 0;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
@@ -74,6 +84,58 @@ struct Shared {
     acceptor: TlsAcceptor,
     events: broadcast::Sender<Event>,
     idle: Duration,
+    auth_timeout: Duration,
+    connections: Arc<ConnTracker>,
+}
+
+/// Counts open connections, in total and per IP address (IPv6 by /64).
+struct ConnTracker {
+    max_total: usize,
+    max_per_ip: usize,
+    open: Mutex<(usize, HashMap<IpAddr, usize>)>,
+}
+
+/// Held for the life of one connection; releases its slot when dropped.
+struct ConnSlot {
+    tracker: Arc<ConnTracker>,
+    ip: IpAddr,
+}
+
+impl ConnTracker {
+    fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnSlot> {
+        let ip = ip_key(ip);
+        let mut open = self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let per_ip = open.1.get(&ip).copied().unwrap_or(0);
+        if open.0 >= self.max_total || per_ip >= self.max_per_ip {
+            return None;
+        }
+        open.0 += 1;
+        open.1.insert(ip, per_ip + 1);
+        Some(ConnSlot {
+            tracker: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        let mut open = self
+            .tracker
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        open.0 = open.0.saturating_sub(1);
+        if let Some(n) = open.1.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                open.1.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// A running server.
@@ -102,8 +164,15 @@ pub fn spawn(
     let local_addr = listener.local_addr()?;
     let (shutdown, mut stop) = watch::channel(false);
     let (events, _) = broadcast::channel(1024);
+    let config = service.config();
     let shared = Arc::new(Shared {
-        idle: Duration::from_secs(service.config().idle_timeout_seconds.max(1)),
+        idle: Duration::from_secs(config.idle_timeout_seconds.max(1)),
+        auth_timeout: Duration::from_secs(config.auth_timeout_seconds.max(1)),
+        connections: Arc::new(ConnTracker {
+            max_total: config.max_connections,
+            max_per_ip: config.max_connections_per_ip,
+            open: Mutex::new((0, HashMap::new())),
+        }),
         service,
         acceptor: TlsAcceptor::from(tls),
         events,
@@ -123,11 +192,18 @@ pub fn spawn(
                 }
                 accepted = listener.accept() => match accepted {
                     Ok((tcp, peer)) => {
+                        // Over a connection cap: drop the TCP connection
+                        // before spending a TLS handshake on it.
+                        let Some(slot) = shared.connections.acquire(peer.ip()) else {
+                            tracing::debug!("connection refused: connection cap");
+                            continue;
+                        };
                         let shared = shared.clone();
                         tokio::spawn(async move {
                             if let Err(reason) = connection(shared, tcp, peer).await {
                                 tracing::debug!(reason, "connection ended");
                             }
+                            drop(slot);
                         });
                     }
                     Err(e) => {
@@ -171,7 +247,7 @@ async fn connection(
     let mut exporter = [0u8; 32];
     tls.get_ref()
         .1
-        .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
+        .export_keying_material(&mut exporter, EXPORTER_LABEL, Some(&[]))
         .map_err(|_| "exporter unavailable")?;
 
     let mut endpoint = None;
@@ -211,13 +287,20 @@ async fn connection(
         session: None,
     };
     let mut events = shared.events.subscribe();
+    // A space connection that hasn't authenticated by this time is closed.
+    let auth_deadline = tokio::time::Instant::now() + shared.auth_timeout;
     loop {
+        let wait = if endpoint == Endpoint::Space && conn.session.is_none() {
+            auth_deadline.saturating_duration_since(tokio::time::Instant::now())
+        } else {
+            shared.idle
+        };
         tokio::select! {
-            incoming = tokio::time::timeout(shared.idle, stream.next()) => {
+            incoming = tokio::time::timeout(wait, stream.next()) => {
                 let bytes = match incoming {
                     Err(_) => break,
                     Ok(None) | Ok(Some(Ok(Message::Close(_)))) => break,
-                    Ok(Some(Ok(Message::Binary(b)))) => b.to_vec(),
+                    Ok(Some(Ok(Message::Binary(b)))) => b,
                     Ok(Some(Ok(Message::Text(_)))) => {
                         let frame = refusal_frame(0, Refusal::malformed(Detail::Malformed));
                         let _ = sink.send(Message::binary(frame)).await;
@@ -276,6 +359,10 @@ async fn connection(
             event = events.recv(), if conn.session.is_some() => {
                 match event {
                     Ok(Event::Space(e)) if conn.session.is_some_and(|s| s.space == e.space) => {
+                        // A device the change removed hears nothing more.
+                        if conn.session.is_some_and(|s| e.removed.contains(&s.device)) {
+                            break;
+                        }
                         sink.send(Message::binary(notify(&e))).await.map_err(|_| "send failed")?;
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -293,7 +380,7 @@ async fn handle(
     endpoint: Endpoint,
     mut conn: Connection,
     ip: IpAddr,
-    bytes: Vec<u8>,
+    bytes: Bytes,
 ) -> Option<(Reply, Connection)> {
     let service = shared.service.clone();
     blocking(move || {

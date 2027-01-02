@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 
 use crate::rules::KeyLimits;
@@ -43,6 +44,22 @@ pub struct Config {
     pub stale_upload_seconds: u64,
     /// Seconds a connection may stay silent before it is closed.
     pub idle_timeout_seconds: u64,
+    /// Seconds a space connection has to authenticate after `ServerHello`.
+    pub auth_timeout_seconds: u64,
+    /// Open connections in total.
+    pub max_connections: usize,
+    /// Open connections per IP address (IPv6 grouped by /64).
+    pub max_connections_per_ip: usize,
+    /// Bytes of log entries a space may store beyond its quota. Past
+    /// quota plus this margin, only entries that remove a key, or the new
+    /// epoch a self-removal requires, are accepted.
+    pub log_margin_bytes: u64,
+    /// Open mailboxes in total.
+    pub max_mailboxes: u64,
+    /// Bytes stored in mailbox slots in total.
+    pub max_mailbox_bytes: u64,
+    /// Open mailboxes created from one IP address (IPv6 grouped by /64).
+    pub max_mailboxes_per_ip: usize,
 }
 
 impl Config {
@@ -62,6 +79,13 @@ impl Config {
             deletion_grace_seconds: 30 * 24 * 3600,
             stale_upload_seconds: 24 * 3600,
             idle_timeout_seconds: 600,
+            auth_timeout_seconds: 20,
+            max_connections: 10_000,
+            max_connections_per_ip: 64,
+            log_margin_bytes: 16 << 20,
+            max_mailboxes: 100_000,
+            max_mailbox_bytes: 256 << 20,
+            max_mailboxes_per_ip: 64,
         }
     }
 }
@@ -122,11 +146,32 @@ pub fn is_valid_origin(s: &str) -> bool {
     }
 }
 
+/// The address limits are counted against: an IPv4 address, or the /64
+/// an IPv6 address is in (an IPv4-mapped IPv6 address counts as IPv4), so
+/// one host can't escape per-IP limits by rotating through its /64.
+pub fn ip_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
 /// A fixed-window rate limiter.
 pub struct RateLimiter<K> {
     window: u64,
     limit: Option<u32>,
-    counts: Mutex<HashMap<K, (u64, u32)>>,
+    counts: Mutex<Counts<K>>,
+}
+
+struct Counts<K> {
+    map: HashMap<K, (u64, u32)>,
+    last_sweep: u64,
 }
 
 impl<K: Hash + Eq> RateLimiter<K> {
@@ -136,7 +181,10 @@ impl<K: Hash + Eq> RateLimiter<K> {
         Self {
             window,
             limit,
-            counts: Mutex::new(HashMap::new()),
+            counts: Mutex::new(Counts {
+                map: HashMap::new(),
+                last_sweep: 0,
+            }),
         }
     }
 
@@ -148,11 +196,16 @@ impl<K: Hash + Eq> RateLimiter<K> {
         let Ok(mut counts) = self.counts.lock() else {
             return false;
         };
-        if counts.len() > 100_000 {
-            let window = self.window;
-            counts.retain(|_, (start, _)| now < start.saturating_add(window));
+        // Drop finished windows at most once per window, so the sweep
+        // costs O(1) per call amortised.
+        let window = self.window;
+        if now >= counts.last_sweep.saturating_add(window) {
+            counts
+                .map
+                .retain(|_, (start, _)| now < start.saturating_add(window));
+            counts.last_sweep = now;
         }
-        let e = counts.entry(key).or_insert((now, 0));
+        let e = counts.map.entry(key).or_insert((now, 0));
         if now >= e.0.saturating_add(self.window) {
             *e = (now, 0);
         }
@@ -193,6 +246,17 @@ mod tests {
         ] {
             assert!(!is_valid_origin(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn ip_keys_group_ipv6_by_slash_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_key(a), ip_key(b));
+        assert_ne!(ip_key(a), ip_key(c));
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(ip_key(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
     }
 
     #[test]

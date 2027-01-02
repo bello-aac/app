@@ -393,6 +393,26 @@ impl Writer {
     }
 }
 
+/// Length of the canonical encoding of `v`, without encoding it.
+pub fn encoded_len(v: &Value) -> usize {
+    match v {
+        Value::Uint(n) => head_len(*n),
+        Value::Bytes(b) => head_len(b.len() as u64) + b.len(),
+        Value::Text(t) => head_len(t.len() as u64) + t.len(),
+        Value::Array(items) => {
+            head_len(items.len() as u64) + items.iter().map(encoded_len).sum::<usize>()
+        }
+        Value::Map(entries) => {
+            head_len(entries.len() as u64)
+                + entries
+                    .iter()
+                    .map(|(k, v)| head_len(*k) + encoded_len(v))
+                    .sum::<usize>()
+        }
+        Value::Bool(_) | Value::Null => 1,
+    }
+}
+
 /// Encoded length of a CBOR head with argument `arg`.
 pub fn head_len(arg: u64) -> usize {
     match arg {
@@ -622,6 +642,13 @@ mod tests {
         fn decode_then_encode_is_identity(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..64)) {
             if let Ok(v) = decode(&bytes) {
                 proptest::prop_assert_eq!(encode(&v), bytes);
+            }
+        }
+
+        #[test]
+        fn encoded_len_matches(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..64)) {
+            if let Ok(v) = decode(&bytes) {
+                proptest::prop_assert_eq!(encoded_len(&v), bytes.len());
             }
         }
 
