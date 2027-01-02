@@ -12,7 +12,7 @@
 
 use bello_crypto::kdf::{self, EpochKey, EpochKeyId};
 use bello_crypto::sign::{SignedPayload, VerifyingKey};
-use bello_crypto::{EntryHash, EnvelopeHash, EnvelopeKind, KeyId, SpaceId, Zeroizing};
+use bello_crypto::{EntryHash, EnvelopeHash, KeyId, SpaceId, Zeroizing};
 use bello_crypto::{hash, padding};
 
 use crate::envelope::Envelope;
@@ -54,6 +54,12 @@ pub struct EpochCommitment {
 pub trait LogView {
     /// Check 2: the entry hash at `seq`, or `None` if `seq` is beyond the
     /// local verified head.
+    ///
+    /// Check 2 runs before the signature check, so the position an envelope
+    /// names is unauthenticated when it is compared here. A mismatch is not
+    /// by itself fork evidence; chunk 5 decides that (for example after
+    /// verifying the sender's signature against this device's own entry at
+    /// that seq).
     fn entry_hash(&self, seq: u64) -> Option<EntryHash>;
 
     /// Check 3: the content signing key of `sender` if it is a member device
@@ -61,18 +67,22 @@ pub trait LogView {
     fn sender_key(&self, position: &LogPosition, sender: &KeyId) -> Option<VerifyingKey>;
 
     /// Check 5: cuts, then the permission for the kind, for a sender that
-    /// [`LogView::sender_key`] found.
-    fn authorise(
-        &self,
-        position: &LogPosition,
-        sender: &KeyId,
-        device_seq: u64,
-        kind: EnvelopeKind,
-    ) -> Authorisation;
+    /// [`LogView::sender_key`] found. The whole header is given (position,
+    /// sender, device seq, kind and document), so rules that depend on any
+    /// of them, such as per-document permissions, can be added without
+    /// changing this trait.
+    fn authorise(&self, header: &EnvelopeHeader) -> Authorisation;
 
     /// Check 6: the epoch in effect at `position` and its commitment, or
-    /// `None` if that epoch has no trusted key because a no-op entry started
-    /// it.
+    /// `None` if no epoch with a trusted key is in effect there. That is the
+    /// case:
+    ///
+    /// - when a no-op entry started the current epoch, until a valid entry
+    ///   starts a new one; and
+    /// - after a removal whose new epoch hasn't started yet (invariant 5),
+    ///   for example just after a self-removal, whose next entry must start
+    ///   a new epoch: no content is sealed in between, so envelopes naming
+    ///   such a position are refused.
     fn epoch_at(&self, position: &LogPosition) -> Option<EpochCommitment>;
 }
 
@@ -80,8 +90,11 @@ pub trait LogView {
 /// against its commitment when it was unwrapped. Provided by the key
 /// hierarchy (encryption chunk 6).
 pub trait EpochKeys {
-    /// The key of `epoch`, or `None` if this device doesn't hold it.
-    fn epoch_key(&self, epoch: u64) -> Option<&EpochKey>;
+    /// The key of `epoch`, or `None` if this device doesn't hold it. The key
+    /// is returned owned, so an implementation can unwrap it on demand (for
+    /// example through the platform `KeyWrapper`) without interior
+    /// mutability. It is dropped, and zeroized, when opening returns.
+    fn epoch_key(&self, epoch: u64) -> Option<EpochKey>;
 }
 
 /// What this device has already accepted from a sender at a device seq.
@@ -95,7 +108,17 @@ pub enum SeqStatus {
     /// caller compares plaintexts: the same plaintext under a newer epoch is
     /// an honest re-seal after a stale-epoch rejection; different plaintexts
     /// are equivocation, and both envelopes are quarantined.
-    Reused,
+    ///
+    /// Note for chunk 5: an honest device can also re-seal the same seq in
+    /// the same epoch with the same plaintext, after a crash between sealing
+    /// and recording the upload. Acceptance must be a pure function of the
+    /// envelopes and the log, so for equal epochs and equal plaintexts the
+    /// tie-break keeps the envelope with the lower envelope hash. (To be
+    /// recorded in the design with chunk 5.)
+    Reused {
+        /// The hash of the envelope already accepted at this device seq.
+        accepted: EnvelopeHash,
+    },
 }
 
 /// Device sequence numbers already seen in one space. Provided by the
@@ -138,6 +161,11 @@ pub struct PublishOrder {
 
 /// An envelope that passed every check, with its plaintext for the CRDT
 /// layer (check 10). Its `Debug` output leaves the plaintext out.
+///
+/// It is not yet accepted when `seq_status` is [`SeqStatus::Reused`]: the
+/// caller must first compare its plaintext with the accepted envelope's to
+/// tell a re-seal from equivocation.
+#[must_use = "an opened envelope is not accepted until the caller records it, and resolves SeqStatus::Reused"]
 pub struct Opened {
     /// The envelope as received.
     pub envelope: Envelope,
@@ -226,10 +254,7 @@ pub fn open_envelope(envelope: Envelope, ctx: &OpenContext<'_>) -> Result<Opened
 
     // Check 5: cuts and the permission for the kind.
     let kind = header.kind.envelope_kind();
-    match ctx
-        .log
-        .authorise(&position, &header.sender, header.device_seq, kind)
-    {
+    match ctx.log.authorise(&header) {
         Authorisation::Allowed => {}
         Authorisation::AboveCut => return Err(OpenError::AboveCut),
         Authorisation::KindNotPermitted => return Err(OpenError::KindNotPermitted),
@@ -252,7 +277,7 @@ pub fn open_envelope(envelope: Envelope, ctx: &OpenContext<'_>) -> Result<Opened
     let seq_status = ctx
         .seqs
         .status(&header.sender, header.device_seq, &envelope_hash);
-    if seq_status == SeqStatus::Duplicate {
+    if matches!(seq_status, SeqStatus::Duplicate) {
         return Err(OpenError::Duplicate);
     }
 
@@ -269,11 +294,11 @@ pub fn open_envelope(envelope: Envelope, ctx: &OpenContext<'_>) -> Result<Opened
         .keys
         .epoch_key(header.epoch)
         .ok_or(OpenError::MissingEpochKey)?;
-    if kdf::epoch_key_id(epoch_key, &header.space_id, header.epoch) != header.epoch_key_id {
+    if kdf::epoch_key_id(&epoch_key, &header.space_id, header.epoch) != header.epoch_key_id {
         return Err(OpenError::EpochKeyMismatch);
     }
     let content_key = kdf::content_key(
-        epoch_key,
+        &epoch_key,
         &header.space_id,
         &header.document_id,
         kind,

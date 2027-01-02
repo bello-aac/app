@@ -4,6 +4,7 @@
 
 //! Sealing (wire format section 6.2).
 
+use bello_cbor::Value;
 use bello_crypto::aead::FreshNonce;
 use bello_crypto::kdf::{self, EpochKey};
 use bello_crypto::padding;
@@ -100,9 +101,14 @@ pub(crate) fn seal_with_nonce(
         ciphertext_hash: hash::sha256(&ciphertext),
     });
 
-    let envelope = Envelope::from_parts(header, header_bytes, ciphertext, signature);
-    if envelope.to_bytes().len() > MAX_ENVELOPE_LEN {
+    let bytes = bello_cbor::encode(&Value::Array(vec![
+        Value::Bytes(header_bytes),
+        Value::Bytes(ciphertext),
+        Value::Bytes(signature.to_bytes().to_vec()),
+    ]))
+    .expect("an array of byte strings is always in the profile");
+    if bytes.len() > MAX_ENVELOPE_LEN {
         return Err(SealError::TooLarge);
     }
-    Ok(envelope)
+    Ok(Envelope::from_sealed(bytes, header))
 }

@@ -331,16 +331,61 @@ mod tests {
         }
     }
 
+    /// No label string is used for two purposes, across every registry in
+    /// the wire format: signature contexts (4.1), HKDF labels (4.2), HPKE
+    /// labels (4.3), hash labels (4.4), the invitation associated-data label
+    /// (4.5) and the device-local labels (4.6).
     #[test]
-    fn every_hash_label_is_distinct_from_every_other_label() {
+    fn every_label_is_distinct_from_every_other_label() {
+        use crate::sign::SignedPayload;
+
+        let contexts = [
+            SignedPayload::Envelope {
+                header_hash: [0; 32],
+                ciphertext_hash: [0; 32],
+            },
+            SignedPayload::Log {
+                header_hash: [0; 32],
+            },
+            SignedPayload::Connection {
+                origin_hash: [0; 32],
+                space_id: SpaceId([0; 16]),
+                challenge: [0; 32],
+                tls_exporter: [0; 32],
+            },
+            SignedPayload::Pairing {
+                transcript_hash: [0; 32],
+                space_id: SpaceId([0; 16]),
+            },
+            SignedPayload::Invitation {
+                m1_hash: [0; 32],
+                device_record_hash: [0; 32],
+            },
+        ]
+        .map(|p| p.context().to_string());
+
+        let mut all: Vec<String> = Vec::new();
+        all.extend(contexts);
+        all.extend(crate::kdf::registry_labels().into_iter().map(String::from));
+        all.extend(crate::hpke::registry_labels());
+        all.extend(HashLabel::ALL.map(|l| l.as_str().to_string()));
+        // Defined outside this crate: section 4.5 and the device-local
+        // labels of section 4.6 (bello-core).
+        all.extend(
+            [
+                "bello/invite/msg/v1",
+                "bello/keyblob/v1",
+                "bello/test-key-wrapper/v1",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(all.len(), 5 + 11 + 5 + 15 + 3);
+
         let mut seen = std::collections::HashSet::new();
-        for label in crate::kdf::registry_labels() {
-            assert!(seen.insert(label), "{label} reused");
-        }
-        for label in HashLabel::ALL {
-            assert!(seen.insert(label.as_str()), "{label:?} reused");
-            assert!(label.as_str().starts_with("bello/"));
-            assert!(label.as_str().ends_with("/v1"));
+        for label in &all {
+            assert!(seen.insert(label.as_str()), "{label} reused");
+            assert!(label.starts_with("bello/"), "{label}");
+            assert!(label.ends_with("/v1"), "{label}");
         }
     }
 

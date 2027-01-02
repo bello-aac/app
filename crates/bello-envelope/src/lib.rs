@@ -45,8 +45,10 @@ mod seal;
 mod tests;
 
 pub use envelope::{Envelope, MAX_ENVELOPE_LEN};
-pub use error::{DecodeError, HeaderError, OpenError, SealError};
-pub use header::{EnvelopeHeader, Kind, LogPosition, MAX_PUBLISH_COUNTER, NONCE_LEN, SUITE};
+pub use error::{DecodeError, Disposition, HeaderError, OpenError, SealError};
+pub use header::{
+    EnvelopeHeader, HEADER_MAX_ITEMS, Kind, LogPosition, MAX_PUBLISH_COUNTER, NONCE_LEN, SUITE,
+};
 pub use open::{
     Authorisation, DeviceSeqs, EpochCommitment, EpochKeys, LogView, OpenContext, Opened,
     PublishOrder, SeqStatus, open, open_envelope,

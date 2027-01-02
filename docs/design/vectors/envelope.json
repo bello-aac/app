@@ -296,6 +296,42 @@
       "valid": false
     },
     {
+      "error": "too-large",
+      "inputs": {
+        "envelope_zero_bytes": 4194305
+      },
+      "name": "4 MiB + 1 bytes (zeros)",
+      "type": "open",
+      "valid": false
+    },
+    {
+      "error": "bad-envelope",
+      "inputs": {
+        "envelope_hex": "83418059011044e8eda92c24679491a2c94c6013e4a56e674ec276b4414dd5ada7070ca6e46d8d91c0469a66deb10bd1875c2ce206e7d12d11ff52ef1d2e064ab931d510e107c8c79878908c5f86e1fcb42e29a49ba57847514cfc2156db52a88b42a4a52426bd91a310e93b1b93463f202d856a1819a05c1fcd0a5fde66e40fa0ae9df27bf6acd2ac0473ff9ee10c6e28701a9b058f06b47fab3819cb198ff4a2e79d36b09bea8c0647d36cb9945313e43f5705d476088503eaad32ccf1c2787dc3c2e79a00b2c67fa1bca7c2fdb8ac3a35bf65f78b34cfb9ada7679610596d86948a8f83ecfbbfac1e108d6e3c5aaca962dcfcd67c664557f421c958cc3996422048c43cc65dc34e3e69cc87ef10621e0661c61f0a5840bb3f55003b328254d17619a32b274112050dfe0fadbc9c6ee7f754f5a16709d8f1a169b089920f307e044a1a6463f89c0d22cb38384a02c18b870cd94867ac04"
+      },
+      "name": "header_bytes holds an empty array, not a map",
+      "type": "open",
+      "valid": false
+    },
+    {
+      "error": "bad-envelope",
+      "inputs": {
+        "envelope_hex": "835889ab010102030350000102030405060708090a0b0c0d0e0f0450d00000000000000000000000000000000500065820d5fc84dfb71b76d92ec85c16174b458e78ec5ca4c360fe7c9dbfd3dd3f840e36075082905c226dba1e5a368688bbbee13f32080109050a5820e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e000000000000000050c0159011044e8eda92c24679491a2c94c6013e4a56e674ec276b4414dd5ada7070ca6e46d8d91c0469a66deb10bd1875c2ce206e7d12d11ff52ef1d2e064ab931d510e107c8c79878908c5f86e1fcb42e29a49ba57847514cfc2156db52a88b42a4a52426bd91a310e93b1b93463f202d856a1819a05c1fcd0a5fde66e40fa0ae9df27bf6acd2ac0473ff9ee10c6e28701a9b058f06b47fab3819cb198ff4a2e79d36b09bea8c0647d36cb9945313e43f5705d476088503eaad32ccf1c2787dc3c2e79a00b2c67fa1bca7c2fdb8ac3a35bf65f78b34cfb9ada7679610596d86948a8f83ecfbbfac1e108d6e3c5aaca962dcfcd67c664557f421c958cc3996422048c43cc65dc34e3e69cc87ef10621e0661c61f0a5840978d614f2966eb0e01de44611e147ed303ba567cdad03d08fdd29249c8621858b3a80deaff04da4fbd510de0537463e7f0f9a46f8d1e0d1b7e5fad837a625f01"
+      },
+      "name": "header without field 11 (nonce)",
+      "type": "open",
+      "valid": false
+    },
+    {
+      "error": "bad-cbor",
+      "inputs": {
+        "envelope_hex": "8358a4ac020301010350000102030405060708090a0b0c0d0e0f0450d00000000000000000000000000000000500065820d5fc84dfb71b76d92ec85c16174b458e78ec5ca4c360fe7c9dbfd3dd3f840e36075082905c226dba1e5a368688bbbee13f32080109050a5820e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e000000000000000050b58182424242424242424242424242424242424242424242424240c0159011044e8eda92c24679491a2c94c6013e4a56e674ec276b4414dd5ada7070ca6e46d8d91c0469a66deb10bd1875c2ce206e7d12d11ff52ef1d2e064ab931d510e107c8c79878908c5f86e1fcb42e29a49ba57847514cfc2156db52a88b42a4a52426bd91a310e93b1b93463f202d856a1819a05c1fcd0a5fde66e40fa0ae9df27bf6acd2ac0473ff9ee10c6e28701a9b058f06b47fab3819cb198ff4a2e79d36b09bea8c0647d36cb9945313e43f5705d476088503eaad32ccf1c2787dc3c2e79a00b2c67fa1bca7c2fdb8ac3a35bf65f78b34cfb9ada7679610596d86948a8f83ecfbbfac1e108d6e3c5aaca962dcfcd67c664557f421c958cc3996422048c43cc65dc34e3e69cc87ef10621e0661c61f0a5840f91121e50a4f1daf9589f1c0d157b60224e522d104bfd4c6d6286df61ef1471c7c58ecd54e2765f5a39eeef8c029dae51525e9b32bf5f69451793966d4382405"
+      },
+      "name": "header keys 2 and 1 out of order",
+      "type": "open",
+      "valid": false
+    },
+    {
       "error": "wrong-space",
       "inputs": {
         "envelope_hex": "8358a4ac010102030350ffffffffffffffffffffffffffffffff0450d00000000000000000000000000000000500065820d5fc84dfb71b76d92ec85c16174b458e78ec5ca4c360fe7c9dbfd3dd3f840e36075082905c226dba1e5a368688bbbee13f32080109050a5820e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e000000000000000050b58182424242424242424242424242424242424242424242424240c0159011044e8eda92c24679491a2c94c6013e4a56e674ec276b4414dd5ada7070ca6e46d8d91c0469a66deb10bd1875c2ce206e7d12d11ff52ef1d2e064ab931d510e107c8c79878908c5f86e1fcb42e29a49ba57847514cfc2156db52a88b42a4a52426bd91a310e93b1b93463f202d856a1819a05c1fcd0a5fde66e40fa0ae9df27bf6acd2ac0473ff9ee10c6e28701a9b058f06b47fab3819cb198ff4a2e79d36b09bea8c0647d36cb9945313e43f5705d476088503eaad32ccf1c2787dc3c2e79a00b2c67fa1bca7c2fdb8ac3a35bf65f78b34cfb9ada7679610596d86948a8f83ecfbbfac1e108d6e3c5aaca962dcfcd67c664557f421c958cc3996422048c43cc65dc34e3e69cc87ef10621e0661c61f0a58407003cc69ccdecd2b1e84ae5bf3d9c38066fdb98eb03c26129ad82e5bd6a763404fb09a7a92297f095a81e592104dbb3f243f0e67890f50cd2ac81937e4c1ea0e"
@@ -475,7 +511,7 @@
       "valid": true
     }
   ],
-  "description": "Content envelopes (wire format section 6). Case types: 'header' encodes an EnvelopeHeader; 'seal' seals a plaintext (the nonce is an input) and gives every intermediate value; 'open' opens an invalid envelope at the receiver described in 'receiver' and gives the error of the first failing check in encryption.md's order; 'publish-order' sorts publishes of one document by (log seq, counter, sender key id, envelope hash). The receiver holds log entries 0 to 5, one member (the signer, allowed every kind, no cut), epoch 0 in effect from genesis, the epoch 0 key, and no envelopes seen. Error codes: bad-cbor, too-large, bad-envelope, unsupported-suite, wrong-space, hold-for-log, fork, unknown-sender, bad-signature, above-cut, kind-not-permitted, untrusted-epoch, wrong-epoch, epoch-key-id-mismatch, duplicate, missing-epoch-key, epoch-key-mismatch, decryption, bad-padding (checks 5 and 7 and the key lookup depend on membership state these vectors don't vary).",
+  "description": "Content envelopes (wire format section 6). Case types: 'header' encodes an EnvelopeHeader; 'seal' seals a plaintext (the nonce is an input) and gives every intermediate value; 'open' opens an invalid envelope (given as 'envelope_hex', or as 'envelope_zero_bytes', that many zero bytes) at the receiver described in 'receiver' and gives the error of the first failing check in encryption.md's order; 'publish-order' sorts publishes of one document by (log seq, counter, sender key id, envelope hash). The receiver holds log entries 0 to 5, one member (the signer, allowed every kind, no cut), epoch 0 in effect from genesis, the epoch 0 key, and no envelopes seen. Error codes: bad-cbor, too-large, bad-envelope, unsupported-suite, wrong-space, hold-for-log, fork, unknown-sender, bad-signature, above-cut, kind-not-permitted, untrusted-epoch, wrong-epoch, epoch-key-id-mismatch, duplicate, missing-epoch-key, epoch-key-mismatch, decryption, bad-padding (checks 5 and 7 and the key lookup depend on membership state these vectors don't vary). Decoding order (wire format section 6.4): size; the outer array, read item by item (a well-formed item of the wrong type or length is bad-envelope, a break of the CBOR profile bad-cbor), then no trailing bytes; the header: not a map is bad-envelope, a first key 1 holding an unsigned integer other than 1 is unsupported-suite, then the whole header is decoded within 32 items (more is bad-cbor) and its fields checked in ascending order.",
   "file_format": 1,
   "name": "envelope",
   "receiver": {

@@ -145,13 +145,20 @@ pub enum OpenError {
     /// Check 1: the header names a different space.
     WrongSpace,
     /// Check 2: the envelope names a log seq beyond the local verified head.
-    /// Hold it until the log catches up; warn after 7 days.
+    /// Hold it until the log catches up. The position is unauthenticated at
+    /// this point (the signature is check 4), so this result alone doesn't
+    /// start the design's 7-day warning; chunk 5 decides when a held
+    /// envelope counts towards it.
     HoldForLog {
         /// The log seq the envelope names.
         log_seq: u64,
     },
-    /// Check 2: the local entry at the named seq has a different hash. This
-    /// is fork evidence: reject and raise a fork alert.
+    /// Check 2: the local entry at the named seq has a different hash than
+    /// the envelope claims. The claim is unauthenticated at this point (the
+    /// signature is check 4), so this is not by itself fork evidence and the
+    /// caller must not raise a fork alert on it alone: chunk 5 decides
+    /// whether it is, for example after verifying the sender's signature
+    /// against this device's own entry at that seq.
     Fork {
         /// The log seq the envelope names.
         log_seq: u64,
@@ -165,8 +172,10 @@ pub enum OpenError {
     /// Check 5: the sender's role at the named position does not allow this
     /// kind of envelope.
     KindNotPermitted,
-    /// Check 6: the epoch in effect at the named position has no trusted key
-    /// (a no-op entry started it).
+    /// Check 6: no epoch with a trusted key is in effect at the named
+    /// position: a no-op entry started the current epoch, or a removal's new
+    /// epoch hasn't started yet (invariant 5, for example just after a
+    /// self-removal).
     UntrustedEpoch,
     /// Check 6: the header's epoch is not the one in effect at the named
     /// position.
@@ -225,6 +234,68 @@ impl OpenError {
             OpenError::EpochKeyMismatch => "epoch-key-mismatch",
             OpenError::Decryption => "decryption",
             OpenError::BadPadding => "bad-padding",
+        }
+    }
+}
+
+/// What a receiver does with an envelope that failed a check, following
+/// encryption.md ("Authorisation by log position", "Device sequence numbers"
+/// and wire format section 12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Keep it and try again later: the log or a key may still arrive.
+    Hold,
+    /// Discard it. Nothing authenticated it, so no member vouched for it and
+    /// keeping it would only let a hostile server fill storage; or it is a
+    /// duplicate.
+    Drop,
+    /// Keep it, don't apply it, quarantine envelopes that depend on it, and
+    /// tell admins. It carries a valid signature from a member at its
+    /// position, so it is attributable.
+    Quarantine,
+    /// Possible fork evidence, not yet confirmed. Chunk 5 decides whether
+    /// to raise a fork alert; until then treat it as rejected.
+    ForkAlertCandidate,
+    /// Hold it and tell the user to update: it is from a later suite.
+    UpdateNotice,
+}
+
+impl OpenError {
+    /// What the receiver does next.
+    ///
+    /// | Disposition | Errors |
+    /// | --- | --- |
+    /// | `UpdateNotice` | `Decode(UnsupportedSuite)` |
+    /// | `Drop` | other decode errors, `WrongSpace`, `UnknownSender`, `BadSignature`, `Duplicate` |
+    /// | `Hold` | `HoldForLog`, `MissingEpochKey`, `EpochKeyMismatch` |
+    /// | `ForkAlertCandidate` | `Fork` |
+    /// | `Quarantine` | `AboveCut`, `KindNotPermitted`, `UntrustedEpoch`, `WrongEpoch`, `EpochKeyIdMismatch`, `Decryption`, `BadPadding` |
+    ///
+    /// Everything failing before the signature check (apart from a hold or
+    /// a possible fork) is unauthenticated, and so is dropped. From check 5
+    /// on the envelope is signed by a member at its position, so a failure
+    /// is attributable and quarantined. `EpochKeyMismatch` means this
+    /// device's key store disagrees with its log, a local fault, so the
+    /// envelope is held until the key store is repaired.
+    pub fn disposition(&self) -> Disposition {
+        match self {
+            OpenError::Decode(DecodeError::UnsupportedSuite(_)) => Disposition::UpdateNotice,
+            OpenError::Decode(_)
+            | OpenError::WrongSpace
+            | OpenError::UnknownSender
+            | OpenError::BadSignature
+            | OpenError::Duplicate => Disposition::Drop,
+            OpenError::HoldForLog { .. }
+            | OpenError::MissingEpochKey
+            | OpenError::EpochKeyMismatch => Disposition::Hold,
+            OpenError::Fork { .. } => Disposition::ForkAlertCandidate,
+            OpenError::AboveCut
+            | OpenError::KindNotPermitted
+            | OpenError::UntrustedEpoch
+            | OpenError::WrongEpoch
+            | OpenError::EpochKeyIdMismatch
+            | OpenError::Decryption
+            | OpenError::BadPadding => Disposition::Quarantine,
         }
     }
 }

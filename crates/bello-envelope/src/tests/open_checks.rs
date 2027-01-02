@@ -522,6 +522,37 @@ fn check_6_untrusted_epoch() {
     assert_eq!(err(&f, &bytes), OpenError::UntrustedEpoch);
 }
 
+/// Invariant 5: after a self-removal at seq 4, no content is sealed until
+/// the next entry starts a new epoch, so envelopes naming seq 4 are refused
+/// even though they claim the epoch that was current before it.
+#[test]
+fn check_6_no_trusted_epoch_after_a_removal_until_the_new_epoch() {
+    let mut f = Fixture::new();
+    f.log.removal_pending_new_epoch(4);
+    let key1 = EpochKey::from_secret_bytes(&[0x43; 32]);
+    f.log
+        .start_epoch(5, 1, Some(kdf::epoch_key_id(&key1, &SPACE, 1)));
+    f.keys.insert(1, key1);
+
+    let at = |seq: u64, epoch: u64, key: &EpochKey| {
+        let mut p = params(Kind::Change);
+        p.epoch = epoch;
+        p.log_position = LogPosition {
+            seq,
+            entry_hash: entry_hash(seq),
+        };
+        seal_fixed(&p, key, b"x").to_bytes()
+    };
+    // Before the removal, epoch 0 is in effect.
+    assert!(open_bytes(&f, &at(3, 0, &epoch_key())).is_ok());
+    // Just after it, nothing is.
+    assert_eq!(err(&f, &at(4, 0, &epoch_key())), OpenError::UntrustedEpoch);
+    // Once the next entry starts epoch 1, it is in effect.
+    let key1 = EpochKey::from_secret_bytes(&[0x43; 32]);
+    assert!(open_bytes(&f, &at(5, 1, &key1)).is_ok());
+    assert_eq!(err(&f, &at(5, 0, &epoch_key())), OpenError::WrongEpoch);
+}
+
 // Check 7.
 
 #[test]
@@ -545,7 +576,12 @@ fn check_7_duplicates_are_dropped_and_reuse_is_reported() {
         b"other",
     );
     let opened = open_bytes(&f, &other.to_bytes()).unwrap();
-    assert_eq!(opened.seq_status, SeqStatus::Reused);
+    assert_eq!(
+        opened.seq_status,
+        SeqStatus::Reused {
+            accepted: envelope.hash()
+        }
+    );
     assert_eq!(opened.plaintext.as_slice(), b"other");
 }
 
@@ -572,7 +608,12 @@ fn check_7_honest_reseal_under_a_new_epoch_is_reported_as_reuse() {
     };
     let second = seal_fixed(&p, &EpochKey::from_secret_bytes(&[0x43; 32]), b"edit");
     let opened = open_bytes(&f, &second.to_bytes()).unwrap();
-    assert_eq!(opened.seq_status, SeqStatus::Reused);
+    assert_eq!(
+        opened.seq_status,
+        SeqStatus::Reused {
+            accepted: first.hash()
+        }
+    );
     assert_eq!(opened.plaintext.as_slice(), b"edit");
 }
 
@@ -863,6 +904,45 @@ fn signature_is_checked_before_decryption() {
         err(&f, &with_parts(&envelope, None, None, Some(sig))),
         OpenError::BadSignature
     );
+}
+
+#[test]
+fn dispositions_follow_the_design() {
+    use crate::Disposition::*;
+    let cases = [
+        (
+            OpenError::Decode(DecodeError::UnsupportedSuite(2)),
+            UpdateNotice,
+        ),
+        (OpenError::Decode(DecodeError::TooLarge), Drop),
+        (
+            OpenError::Decode(DecodeError::Cbor(bello_cbor::Error::Tag)),
+            Drop,
+        ),
+        (OpenError::Decode(DecodeError::InvalidField(8)), Drop),
+        (OpenError::WrongSpace, Drop),
+        (OpenError::HoldForLog { log_seq: 9 }, Hold),
+        (OpenError::Fork { log_seq: 5 }, ForkAlertCandidate),
+        (OpenError::UnknownSender, Drop),
+        (OpenError::BadSignature, Drop),
+        (OpenError::AboveCut, Quarantine),
+        (OpenError::KindNotPermitted, Quarantine),
+        (OpenError::UntrustedEpoch, Quarantine),
+        (OpenError::WrongEpoch, Quarantine),
+        (OpenError::EpochKeyIdMismatch, Quarantine),
+        (OpenError::Duplicate, Drop),
+        (OpenError::MissingEpochKey, Hold),
+        (OpenError::EpochKeyMismatch, Hold),
+        (OpenError::Decryption, Quarantine),
+        (OpenError::BadPadding, Quarantine),
+    ];
+    for (e, d) in cases {
+        assert_eq!(e.disposition(), d, "{e:?}");
+        // Only failures after the signature check are quarantined.
+        if d == Quarantine {
+            assert!(e.check() >= 5, "{e:?}");
+        }
+    }
 }
 
 #[test]

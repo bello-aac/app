@@ -4,7 +4,7 @@
 
 //! The envelope header (wire format section 6.1).
 
-use bello_cbor::{Fields, Value};
+use bello_cbor::{Decoder, Error as CborError, Fields, Limits, Value};
 use bello_crypto::kdf::EpochKeyId;
 use bello_crypto::{DocumentId, EntryHash, EnvelopeKind, KeyId, SpaceId};
 
@@ -15,6 +15,10 @@ pub const SUITE: u64 = 1;
 
 /// The highest publish counter allowed (2^53).
 pub const MAX_PUBLISH_COUNTER: u64 = 1 << 53;
+
+/// The most CBOR items a header may hold when decoded: a map of 12 fields is
+/// 25 (the map, 12 keys and 12 values).
+pub const HEADER_MAX_ITEMS: usize = 32;
 
 /// The length of the header nonce (field 11).
 pub const NONCE_LEN: usize = bello_crypto::aead::NONCE_LEN;
@@ -124,12 +128,37 @@ impl EnvelopeHeader {
 
     /// Decodes `header_bytes` strictly (wire format sections 1.3 and 6.1).
     ///
-    /// The suite is checked first, right after the CBOR profile, so a header
-    /// from a later suite is reported as [`DecodeError::UnsupportedSuite`]
-    /// (hold and show an update notice, section 12) rather than as
-    /// malformed.
+    /// The suite is read first. Across suites the header stays a map whose
+    /// first key is 1, the suite as an unsigned integer, so a header that
+    /// starts with another suite is reported as
+    /// [`DecodeError::UnsupportedSuite`] (hold and show an update notice,
+    /// section 12) before anything else in it is checked. Then the whole
+    /// header is decoded within a budget of [`HEADER_MAX_ITEMS`] items, so
+    /// hostile input can't make the decoder allocate more than a few
+    /// kilobytes beyond the input, and every field is checked.
     pub fn decode(header_bytes: &[u8]) -> Result<Self, DecodeError> {
-        let value = bello_cbor::decode(header_bytes).map_err(DecodeError::Cbor)?;
+        let mut d = Decoder::new(header_bytes);
+        match d.map_len() {
+            Err(CborError::UnexpectedType) => return Err(DecodeError::HeaderNotAMap),
+            Err(e) => return Err(DecodeError::Cbor(e)),
+            Ok(0) => {}
+            Ok(_) => {
+                if let (Ok(1), Ok(suite)) = (d.map_key(None), d.uint())
+                    && suite != SUITE
+                {
+                    return Err(DecodeError::UnsupportedSuite(suite));
+                }
+            }
+        }
+
+        let value = bello_cbor::decode_with_limits(
+            header_bytes,
+            Limits {
+                max_items: HEADER_MAX_ITEMS,
+                max_depth: bello_cbor::MAX_DEPTH,
+            },
+        )
+        .map_err(DecodeError::Cbor)?;
         let map = value.as_map().ok_or(DecodeError::HeaderNotAMap)?;
         let mut f = Fields::new(map);
 

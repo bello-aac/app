@@ -269,6 +269,45 @@ fn suite_is_checked_before_the_rest_of_the_header() {
 }
 
 #[test]
+fn header_shape_and_item_budget() {
+    let envelope = sample();
+    let ct = envelope.ciphertext().to_vec();
+    // Not a map: an empty array, a byte string, an integer.
+    for header in [vec![0x80], vec![0x40], vec![0x01]] {
+        assert_eq!(
+            decode_err(&assemble(header, ct.clone())),
+            DecodeError::HeaderNotAMap
+        );
+    }
+    // A forbidden type is a profile error, not a shape error.
+    assert_eq!(
+        decode_err(&assemble(vec![0x20], ct.clone())),
+        DecodeError::Cbor(bello_cbor::Error::NegativeInteger)
+    );
+    // A map claiming far more entries than a header holds fails at its
+    // head, before anything is decoded or allocated.
+    let mut many = vec![0xb8, 0x40];
+    for k in 0..0x40u8 {
+        many.extend([0x18, 0x20 + k, 0x00]);
+    }
+    assert_eq!(
+        decode_err(&assemble(many, ct.clone())),
+        DecodeError::Cbor(bello_cbor::Error::TooManyItems)
+    );
+    // A suite-1 header with a huge array in a field fails on the budget.
+    let bytes = with_header_map(|m| set(m, 5, Value::Array(vec![Value::Uint(0); 100])));
+    assert_eq!(
+        decode_err(&bytes),
+        DecodeError::Cbor(bello_cbor::Error::TooManyItems)
+    );
+    // An empty map is a map, with every field missing.
+    assert_eq!(
+        decode_err(&assemble(vec![0xa0], ct)),
+        DecodeError::MissingField(1)
+    );
+}
+
+#[test]
 fn unknown_and_missing_fields() {
     let bytes = with_header_map(|m| m.push((13, Value::Uint(0))));
     assert_eq!(decode_err(&bytes), DecodeError::UnknownField(13));

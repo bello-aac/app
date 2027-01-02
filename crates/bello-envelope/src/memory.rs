@@ -15,7 +15,7 @@ use bello_crypto::kdf::{EpochKey, EpochKeyId};
 use bello_crypto::sign::VerifyingKey;
 use bello_crypto::{EntryHash, EnvelopeHash, EnvelopeKind, KeyId};
 
-use crate::header::LogPosition;
+use crate::header::{EnvelopeHeader, LogPosition};
 use crate::open::{Authorisation, DeviceSeqs, EpochCommitment, EpochKeys, LogView, SeqStatus};
 
 /// One member device, as the log would describe it.
@@ -69,10 +69,19 @@ impl MemoryLog {
     }
 
     /// Records that the entry at `seq` started `epoch` with commitment
-    /// `key_id`, or an epoch with no trusted key if `key_id` is `None`.
+    /// `key_id`, or an epoch with no trusted key if `key_id` is `None` (a
+    /// no-op entry started it).
     pub fn start_epoch(&mut self, seq: u64, epoch: u64, key_id: Option<EpochKeyId>) {
         self.epochs
             .insert(seq, key_id.map(|key_id| EpochCommitment { epoch, key_id }));
+    }
+
+    /// Records that the entry at `seq` removed a device without starting a
+    /// new epoch (a self-removal): from that position until the next
+    /// [`MemoryLog::start_epoch`], no epoch with a trusted key is in effect
+    /// (invariant 5).
+    pub fn removal_pending_new_epoch(&mut self, seq: u64) {
+        self.epochs.insert(seq, None);
     }
 }
 
@@ -90,20 +99,14 @@ impl LogView for MemoryLog {
         member.then_some(m.key)
     }
 
-    fn authorise(
-        &self,
-        _position: &LogPosition,
-        sender: &KeyId,
-        device_seq: u64,
-        kind: EnvelopeKind,
-    ) -> Authorisation {
-        let Some(m) = self.members.get(sender) else {
+    fn authorise(&self, header: &EnvelopeHeader) -> Authorisation {
+        let Some(m) = self.members.get(&header.sender) else {
             return Authorisation::KindNotPermitted;
         };
-        if m.cut.is_some_and(|cut| device_seq > cut) {
+        if m.cut.is_some_and(|cut| header.device_seq > cut) {
             return Authorisation::AboveCut;
         }
-        if !m.kinds.contains(&kind) {
+        if !m.kinds.contains(&header.kind.envelope_kind()) {
             return Authorisation::KindNotPermitted;
         }
         Authorisation::Allowed
@@ -136,8 +139,10 @@ impl MemoryEpochKeys {
 }
 
 impl EpochKeys for MemoryEpochKeys {
-    fn epoch_key(&self, epoch: u64) -> Option<&EpochKey> {
-        self.keys.get(&epoch)
+    fn epoch_key(&self, epoch: u64) -> Option<EpochKey> {
+        self.keys
+            .get(&epoch)
+            .map(|k| EpochKey::from_secret_bytes(k.expose_secret()))
     }
 }
 
@@ -164,7 +169,7 @@ impl DeviceSeqs for MemoryDeviceSeqs {
         match self.seen.get(&(*sender, device_seq)) {
             None => SeqStatus::New,
             Some(h) if h == envelope_hash => SeqStatus::Duplicate,
-            Some(_) => SeqStatus::Reused,
+            Some(h) => SeqStatus::Reused { accepted: *h },
         }
     }
 }

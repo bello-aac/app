@@ -558,7 +558,7 @@ EnvelopeHeader = {
 }
 ```
 
-Decoders reject a device seq of 0, a kind other than 1 to 3, a publish counter outside 1 to 2^53, field 12 in a kind 1 or 2 header, and a kind 3 header without it. They read the suite (field 1) before any other field, right after checking the CBOR profile, so a header from a later suite is reported as an unsupported suite (held, with an update notice, section 12) and not as malformed.
+Decoders reject a device seq of 0, a kind other than 1 to 3, a publish counter outside 1 to 2^53, field 12 in a kind 1 or 2 header, and a kind 3 header without it. Two things are fixed across suites: the envelope is a 3-element array of byte strings, and its header is a map whose first key is 1, the suite as an unsigned integer (so no suite uses key 0). Decoders read the suite before anything else in the header, so a header from a later suite is reported as an unsupported suite (held, with an update notice, section 12) and not as malformed, whatever else it contains.
 
 ### 6.2 Sealing
 
@@ -583,12 +583,12 @@ Publish counters and ordering are per document id. A publishing device sets fiel
 
 Receivers run the checks in encryption.md's [opening](encryption.md#content-envelopes) list in order and stop at the first failure. At the byte level:
 
-1. Decoding checks, in this order: the encoded size (at most 4 MiB), the CBOR profile of the outer array, its shape (`[bstr, bstr, bstr .size 64]`), the CBOR profile of `header_bytes`, the suite, then the rest of the header. The header's space id must equal the space the envelope was fetched for.
-2. Log position: the envelope is judged at the membership state just after the entry at field 9. If field 9 is beyond the receiver's verified head, the envelope is held; if the receiver's entry hash at that seq differs from field 10, it is fork evidence.
+1. Decoding checks, in this order: the encoded size (at most 4 MiB); the outer array, read item by item as `[bstr, bstr, bstr .size 64]` with nothing after it (a well-formed item of the wrong type or length is a shape error, anything else a CBOR profile error); that `header_bytes` holds a map; the suite, if the map's first key is 1 holding an unsigned integer; then the whole header under the CBOR profile, within 32 data items (map keys count), and each field. The item budget and the item-by-item reading keep decoding from allocating much more than the input, whatever it claims. The header's space id must equal the space the envelope was fetched for.
+2. Log position: the envelope is judged at the membership state just after the entry at field 9. If field 9 is beyond the receiver's verified head, the envelope is held; if the receiver's entry hash at that seq differs from field 10, the envelope is refused. Fields 9 and 10 are not yet authenticated at this check, so a mismatch is not by itself fork evidence; the membership log layer (encryption chunk 5) decides whether it is.
 3. The sender is looked up by field 7 in the membership at that position.
 4. The signature is verified over `"bello/envelope/v1" || 0x00 || H(header_bytes) || H(ciphertext)`, with the bytes as received.
 5. Cuts, then the permission for the kind.
-6. The epoch in effect at that position must equal field 5, and its commitment must equal field 6. An epoch started by a no-op entry has no trusted key, and envelopes claiming it are rejected.
+6. The epoch in effect at that position must equal field 5, and its commitment must equal field 6. No epoch with a trusted key is in effect when a no-op entry started the current one, or after a removal whose new epoch hasn't started yet (invariant 5, for example just after a self-removal); envelopes naming such a position are rejected.
 7. An envelope whose hash equals one already accepted at the same sender and device seq is a duplicate and is dropped. A different envelope at the same sender and device seq continues through decryption, because telling an honest re-seal from equivocation needs both plaintexts; the comparison happens after check 9.
 8. Publish ordering decides which publish a communicator device shows. It never rejects a publish, because lower-ordered publishes are still kept for version history.
 9. The receiver derives the content key from its own copy of the epoch key. A receiver that holds no key for the epoch cannot open the envelope yet. Before decrypting it confirms that the key's commitment equals field 6. Decryption uses nonce field 11 and associated data `header_bytes`; unpadding follows section 3.1.
@@ -1040,7 +1040,7 @@ All mailbox requests are rate-limited per IP address. Expired mailboxes are dele
 
 | Item | Where | Value in this document | Rule for an unknown value |
 | --- | --- | --- | --- |
-| Suite | `LogHeader` 1, `EnvelopeHeader` 1, `PairingKey` 1, `CodeOffer` 1, `M1` 1, `Kit` 2, `PairingQrBody` 2 | 1 (encodes as the single byte `0x01`) | Reject. For a log entry, stop processing the space and tell the user to update; never skip the entry. For an envelope, hold it and show an update notice. |
+| Suite | `LogHeader` 1, `EnvelopeHeader` 1, `PairingKey` 1, `CodeOffer` 1, `M1` 1, `Kit` 2, `PairingQrBody` 2 | 1 (encodes as the single byte `0x01`) | Reject. For a log entry, stop processing the space and tell the user to update; never skip the entry. For an envelope, hold it and show an update notice; the envelope's outer array and the header's first key (1, the suite) stay the same in every suite so the suite can always be read (section 6.1). |
 | Structure formats | `PairingQrBody` 1, `Kit` 1, invitation link prefix `1.`, `QrPayload` type | 1 | Reject and tell the user to update. |
 | Server protocol | `ServerHello` 1, `Auth` and `CreateSpace` 1 | 1 | The client picks the highest version both support; status 8 if none. |
 | Labels | `/v1` suffix | v1 | A change to a label's inputs or layout makes a new label (`/v2`); labels are never reinterpreted. |
@@ -1089,7 +1089,7 @@ Files marked "yes" exist; the rest are planned.
 
 | File | Exists | Contents |
 | --- | --- | --- |
-| `cbor.json` | yes | Accepted and rejected encodings for the section 1.2 rules (non-shortest integers, indefinite lengths, unsorted and duplicate keys, floats, tags, trailing bytes, deep nesting) |
+| `cbor.json` | yes | Accepted and rejected encodings for the section 1.2 rules (non-shortest integers, indefinite lengths, reserved additional information, unsorted and duplicate keys, floats, tags, trailing bytes, deep nesting) |
 | `padding.json` | | `padded_len` and `pad` outputs, including the boundaries 255, 256, powers of two, and unpad rejections |
 | `key-id.json` | yes | Typed keys and key ids for Ed25519 and X-Wing keys, including section 16.2 |
 | `ed25519-keys.json` | yes | Ed25519 public keys accepted and rejected under section 2.1: the RFC 8032 keys, the ed25519-speccheck keys (small-order and mixed-order), the small-order points and the non-canonical encodings `y = p + k`, each rejection with the first rule it breaks |
@@ -1144,7 +1144,7 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Recovery cancellation:** the cancel entry itself carries the removal and new epoch (type 14 with fields 3, 9, 10 and 11).
 - **Server-side document listing** (`ListDocuments`) and space-wide envelope cursors, needed by a new device and not described in the design.
 - **Ed25519 key encoding:** only the canonical encoding of a point in the prime-order subgroup is accepted (section 2.1), stricter than `verify_strict`, so the server and every client accept the same keys and each key has one key id.
-- **Envelope decoding and opening details** (sections 6.1 and 6.4): device seq 0 is rejected; the suite is read before the rest of the header; a reused device seq is resolved after decryption; publish ordering never rejects; the receiver confirms its epoch key against the header's commitment before decrypting.
+- **Envelope decoding and opening details** (sections 6.1 and 6.4): device seq 0 is rejected; the outer array and the header's first key are fixed across suites and the suite is read first; the header is decoded within 32 items; a reused device seq is resolved after decryption; publish ordering never rejects; the receiver confirms its epoch key against the header's commitment before decrypting.
 
 ## 16. Appendix: worked examples
 

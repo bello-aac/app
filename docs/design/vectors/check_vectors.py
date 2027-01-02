@@ -12,6 +12,13 @@ encryption-wire-format.md, RFC 8949 (CBOR), RFC 8032 (Ed25519), RFC 8439
 XChaCha20-Poly1305) and RFC 5869 (HKDF). It shares no code with the Rust
 crates, so a mistake in either shows up as a mismatch.
 
+One thing is mirrored rather than derived independently: which error code
+is reported when an input breaks several rules at once. The specification
+fixes the order of the envelope checks, but the order in which a CBOR decoder
+meets profile violations inside one item, and the item-by-item reading of the
+outer array and header (wire format section 6.4), follow the Rust decoder so
+the codes agree.
+
 Run from anywhere:  python3 -I docs/design/vectors/check_vectors.py
 It prints one line per file and exits non-zero on the first mismatch.
 """
@@ -51,9 +58,10 @@ class CborError(Exception):
 
 
 class Reader:
-    def __init__(self, data):
+    def __init__(self, data, max_items=None, start=0):
         self.data = data
-        self.pos = 0
+        self.pos = start
+        self.items_left = max_items
 
     def remaining(self):
         return len(self.data) - self.pos
@@ -85,7 +93,28 @@ class Reader:
             raise CborError("truncated")
         return n
 
+    def spend(self, n):
+        if self.items_left is not None:
+            if n > self.items_left:
+                raise CborError("too-many-items")
+            self.items_left -= n
+
+    def budget_allows(self, n):
+        return self.items_left is None or n <= self.items_left
+
+    def map_key(self, previous):
+        key_initial = self.take(1)[0]
+        if key_initial >> 5 != 0:
+            raise CborError("non-integer-key")
+        key = self.argument(key_initial & 0x1F)
+        if previous is not None and key == previous:
+            raise CborError("duplicate-key")
+        if previous is not None and key < previous:
+            raise CborError("unsorted-keys")
+        return key
+
     def item(self, depth):
+        self.spend(1)
         initial = self.take(1)[0]
         major, ai = initial >> 5, initial & 0x1F
         if major == 0:
@@ -105,37 +134,70 @@ class Reader:
                 raise CborError("too-deep")
             if major == 4:
                 n = self.length(ai, 1)
+                if not self.budget_allows(n):
+                    raise CborError("too-many-items")
                 return ("array", [self.item(depth + 1) for _ in range(n)])
             n = self.length(ai, 2)
+            if self.items_left is not None and n > self.items_left // 2:
+                raise CborError("too-many-items")
             entries = []
             for _ in range(n):
-                key_initial = self.take(1)[0]
-                if key_initial >> 5 != 0:
-                    raise CborError("non-integer-key")
-                key = self.argument(key_initial & 0x1F)
-                if entries and key == entries[-1][0]:
-                    raise CborError("duplicate-key")
-                if entries and key < entries[-1][0]:
-                    raise CborError("unsorted-keys")
+                self.spend(1)
+                key = self.map_key(entries[-1][0] if entries else None)
                 entries.append((key, self.item(depth + 1)))
             return ("map", entries)
         if major == 6:
             raise CborError("tag")
-        if ai == 20:
-            return ("bool", False)
-        if ai == 21:
-            return ("bool", True)
-        if ai == 22:
-            return ("null", None)
-        if ai in (25, 26, 27):
-            raise CborError("float")
-        if ai == 31:
-            raise CborError("indefinite-length")
-        raise CborError("simple-value")
+        return simple(ai)
+
+    def head(self, expected):
+        """Pull reading: the head of an item that must have major type
+        `expected`. A well-formed item of another type raises
+        'unexpected-type'."""
+        initial = self.take(1)[0]
+        major, ai = initial >> 5, initial & 0x1F
+        if major == 1:
+            raise CborError("negative-integer")
+        if major == 6:
+            raise CborError("tag")
+        if major == 7:
+            simple(ai)
+            raise CborError("unexpected-type")
+        if major != expected:
+            raise CborError("unexpected-type")
+        return ai
+
+    def pull_uint(self):
+        return self.argument(self.head(0))
+
+    def pull_bytes(self):
+        return self.take(self.length(self.head(2), 1))
+
+    def pull_array_len(self):
+        return self.length(self.head(4), 1)
+
+    def pull_map_len(self):
+        return self.length(self.head(5), 2)
 
 
-def cbor_decode(data):
-    r = Reader(data)
+def simple(ai):
+    if ai == 20:
+        return ("bool", False)
+    if ai == 21:
+        return ("bool", True)
+    if ai == 22:
+        return ("null", None)
+    if ai in (25, 26, 27):
+        raise CborError("float")
+    if ai in (28, 29, 30):
+        raise CborError("reserved")
+    if ai == 31:
+        raise CborError("indefinite-length")
+    raise CborError("simple-value")
+
+
+def cbor_decode(data, max_items=None):
+    r = Reader(data, max_items)
     value = r.item(1)
     if r.pos != len(data):
         raise CborError("trailing-bytes")
@@ -482,9 +544,26 @@ class EnvelopeError(Exception):
         self.code = code
 
 
+HEADER_MAX_ITEMS = 32
+
+
 def decode_header(header_bytes):
+    # The suite first: the header is a map whose first key is 1.
+    r = Reader(header_bytes)
     try:
-        value = cbor_decode(header_bytes)
+        n = r.pull_map_len()
+    except CborError as e:
+        raise EnvelopeError("bad-envelope" if e.code == "unexpected-type" else "bad-cbor")
+    if n > 0:
+        try:
+            key = r.map_key(None)
+            suite = r.pull_uint()
+        except CborError:
+            key = suite = None
+        if key == 1 and suite is not None and suite != 1:
+            raise EnvelopeError("unsupported-suite")
+    try:
+        value = cbor_decode(header_bytes, HEADER_MAX_ITEMS)
     except CborError:
         raise EnvelopeError("bad-cbor")
     if value[0] != "map":
@@ -543,18 +622,23 @@ def decode_header(header_bytes):
 
 
 def decode_envelope(data):
+    """Reads the outer array item by item, as section 6.4 orders it."""
     if len(data) > MAX_ENVELOPE_LEN:
         raise EnvelopeError("too-large")
+    r = Reader(data)
     try:
-        value = cbor_decode(data)
-    except CborError:
+        if r.pull_array_len() != 3:
+            raise EnvelopeError("bad-envelope")
+        h = r.pull_bytes()
+        c = r.pull_bytes()
+        s = r.pull_bytes()
+    except CborError as e:
+        raise EnvelopeError("bad-envelope" if e.code == "unexpected-type" else "bad-cbor")
+    if len(s) != 64:
+        raise EnvelopeError("bad-envelope")
+    if r.pos != len(data):
         raise EnvelopeError("bad-cbor")
-    if value[0] != "array" or len(value[1]) != 3:
-        raise EnvelopeError("bad-envelope")
-    h, c, s = value[1]
-    if h[0] != "bytes" or c[0] != "bytes" or s[0] != "bytes" or len(s[1]) != 64:
-        raise EnvelopeError("bad-envelope")
-    return decode_header(h[1]), h[1], c[1], s[1]
+    return decode_header(h), h, c, s
 
 
 def encode_header(f):
@@ -739,8 +823,12 @@ def check_envelopes():
                 check(open_envelope(envelope, receiver) == plaintext, name + ": opens")
                 opened += 1
         elif case["type"] == "open":
+            if "envelope_zero_bytes" in inputs:
+                raw = bytes(inputs["envelope_zero_bytes"])
+            else:
+                raw = unhex(inputs["envelope_hex"])
             try:
-                open_envelope(unhex(inputs["envelope_hex"]), receiver)
+                open_envelope(raw, receiver)
                 got = None
             except EnvelopeError as e:
                 got = e.code
@@ -790,6 +878,19 @@ def self_test():
         epoch_key_id(b"\x42" * 32, bytes(range(16)), 0).hex()
         == "d5fc84dfb71b76d92ec85c16174b458e78ec5ca4c360fe7c9dbfd3dd3f840e36",
         "section 16.3 epoch_key_id",
+    )
+    # Wire format section 16.3: the log body and content keys, checked as
+    # literals here (the Rust crate can't export them).
+    space = bytes(range(16))
+    check(
+        hkdf(b"\x42" * 32, space, b"bello/log-body/v1\x00" + u64(0), 32).hex()
+        == "bee5a4fe75257c5e84b9839beb64db70ea0aa01bc6bb49c21024d6d8872b08cc",
+        "section 16.3 log body key",
+    )
+    check(
+        content_key(b"\x42" * 32, space, b"\xd0" + bytes(15), 3, 0).hex()
+        == "3dd46277892d40b2be3ce3aa5d5d5d5be2348171cf97292043e0b37250491192",
+        "section 16.3 content key",
     )
     # Wire format section 16.1.
     for n, want in [(0, 256), (255, 256), (256, 272), (300, 304), (1000, 1024), (4095, 4096),

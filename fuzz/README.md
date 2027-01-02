@@ -10,16 +10,11 @@
 
 ```sh
 cargo install cargo-fuzz
+python3 -I fuzz/seed_corpus.py   # seeds from the test vectors, plus two hostile inputs
 cd fuzz
-# Seed the envelope corpora from the test vectors (optional).
-mkdir -p corpus/envelope_open corpus/envelope_decode
-python3 -I -c 'import json; d = json.load(open("../docs/design/vectors/envelope.json"))
-for i, c in enumerate(d["cases"]):
-    h = c.get("outputs", {}).get("envelope_hex") or c.get("inputs", {}).get("envelope_hex")
-    if h:
-        for t in ("envelope_open", "envelope_decode"):
-            open("corpus/%s/vector-%02d" % (t, i), "wb").write(bytes.fromhex(h))'
-cargo +nightly fuzz run envelope_open -- -max_total_time=300
+cargo +nightly fuzz run envelope_open -- -max_len=4194304 -max_total_time=300
 ```
+
+`seed_corpus.py` writes every envelope and CBOR encoding from `docs/design/vectors`, and two inputs that once made decoding allocate far beyond their size (a 4 MiB array of zeros, and 16 nested arrays each claiming the remaining length), into `corpus/` for each target.
 
 Corpora, crash artifacts and the lock file stay local (`.gitignore`).
