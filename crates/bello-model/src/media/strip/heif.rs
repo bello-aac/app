@@ -115,28 +115,28 @@ pub(super) fn detect(b: &[u8]) -> Option<ImageFormat> {
     None
 }
 
-fn be64(b: &[u8], at: usize) -> Result<u64, StripError> {
+pub(super) fn be64(b: &[u8], at: usize) -> Result<u64, StripError> {
     let s = slice(b, at, 8)?;
     Ok(u64::from_be_bytes(
         s.try_into().map_err(|_| StripError::Malformed)?,
     ))
 }
 
-fn usize_of(n: u64) -> Result<usize, StripError> {
+pub(super) fn usize_of(n: u64) -> Result<usize, StripError> {
     usize::try_from(n).map_err(|_| StripError::Malformed)
 }
 
 /// One box: its type, where it starts, where its payload starts and where it
 /// ends.
 #[derive(Clone, Copy, Debug)]
-struct BoxRef {
-    kind: [u8; 4],
-    start: usize,
-    body: usize,
-    end: usize,
+pub(super) struct BoxRef {
+    pub(super) kind: [u8; 4],
+    pub(super) start: usize,
+    pub(super) body: usize,
+    pub(super) end: usize,
 }
 
-fn boxes(b: &[u8], start: usize, end: usize) -> Result<Vec<BoxRef>, StripError> {
+pub(super) fn boxes(b: &[u8], start: usize, end: usize) -> Result<Vec<BoxRef>, StripError> {
     let mut out = Vec::new();
     let mut pos = start;
     while pos < end {

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use bello_model::invariants::Phase;
 use bello_model::media::draft::{
-    AUDIO_SOURCE_REFUSED, ImageIds, MediaDetails, MediaEdit, MediaLibraryDraft, VIDEO_REFUSED,
+    ImageIds, MediaDetails, MediaEdit, MediaLibraryDraft, VIDEO_REFUSED,
 };
 use bello_model::media::model::{MediaKind, Source, SourceKind};
 use bello_model::media::seal::SealedImage;
@@ -244,8 +244,9 @@ fn audio_and_video() {
         ),
         vec!["media-fields"]
     );
-    // Speech is accepted; imported audio files are not, until their
-    // metadata is stripped.
+    // Speech and imported audio files are recorded too: import_audio
+    // strips imported files before they reach the draft (tested in
+    // media_audio).
     let speech = s.ids.next_id();
     s.draft
         .add_audio(
@@ -256,19 +257,47 @@ fn audio_and_video() {
             &MediaDetails::new(Source::new(SourceKind::Speech)),
         )
         .unwrap();
-    for kind in [SourceKind::File, SourceKind::Import, SourceKind::Copy] {
+    assert!(
+        !s.draft.model().items[&speech].personal,
+        "rendered speech isn't personal"
+    );
+    // Imported audio (a voice memo, a sound file) is personal by default,
+    // like a recording; an image from a file is not.
+    for (n, kind) in [
+        SourceKind::File,
+        SourceKind::Import,
+        SourceKind::Copy,
+        SourceKind::PhotoLibrary,
+        SourceKind::SymbolSet,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let id = s.ids.next_id();
-        assert!(matches!(
-            s.draft.add_audio(
+        s.draft
+            .add_audio(
                 id,
-                &fake_file(9, 900),
+                &fake_file(9 + n as u8, 900),
                 "audio/mp4",
                 600,
-                &MediaDetails::new(Source::new(kind))
-            ),
-            Err(ActionError::InvalidArgument(AUDIO_SOURCE_REFUSED))
-        ));
+                &MediaDetails::new(Source::new(kind)),
+            )
+            .unwrap();
+        assert!(
+            s.draft.model().items[&id].personal,
+            "imported audio is personal by default"
+        );
     }
+    assert!(!SourceKind::File.personal_by_default(MediaKind::Image));
+    assert!(SourceKind::File.personal_by_default(MediaKind::Audio));
+    // The author can untick it.
+    let unticked = s.ids.next_id();
+    let mut details = MediaDetails::new(Source::new(SourceKind::File));
+    details.personal = Some(false);
+    s.draft
+        .add_audio(unticked, &fake_file(20, 900), "audio/mp4", 600, &details)
+        .unwrap();
+    assert!(!s.draft.model().items[&unticked].personal);
     // Video is a later feature.
     let video = s.ids.next_id();
     assert!(matches!(
