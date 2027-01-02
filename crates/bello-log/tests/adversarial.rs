@@ -8,9 +8,11 @@
 //! limitation in the threat model.
 //!
 //! Not yet here, because later chunks implement what they attack: key
-//! substitution in pairing (chunk 8) and invitations (chunk 9), and forged
-//! wrap contents (chunk 6; a server can't change wraps without breaking the
-//! signed wraps hash, which is covered below).
+//! substitution in pairing (chunk 8) and invitations (chunk 9), and wrap
+//! contents (chunk 6): a member's wrap addressed to a device that doesn't
+//! decrypt. A server can't change wraps without breaking the signed wraps
+//! hash, and a member leaving a device out of the recipients is decided
+//! from the plaintext ids; both are covered below.
 
 mod common;
 mod harness;
@@ -422,6 +424,15 @@ fn equivocation_quarantines_both_and_reseals_keep_one() {
             Some(&Quarantine::Equivocation)
         );
         assert!(ev.equivocations.contains(&(net.node("editor").id(), 5)));
+        // Raised at most once per log, however often it is evaluated.
+        let equivocation_alerts = net
+            .alerts("admin")
+            .iter()
+            .filter(|a| matches!(a, Alert::Equivocation { device_seq: 5, .. }))
+            .count();
+        assert!(equivocation_alerts <= 1);
+        net.evaluate("admin");
+        assert!(net.alerts("admin").is_empty());
         let (keep, lose) = if a.hash() < b.hash() {
             (&a, &b)
         } else {
@@ -506,6 +517,16 @@ fn a_withheld_removal_shows_as_a_stale_device() {
     let editor2 = net.node("editor2").id();
     assert!(
         ev.stale_senders(&net.node("admin").log)
+            .contains_key(&editor2)
+    );
+    // Once it syncs and writes again, it is no longer stale, although its
+    // earlier envelope named the old position.
+    net.sync("editor2");
+    let fresh = net.seal("editor2", 1, Kind::Change, b"caught up");
+    net.deliver("admin", fresh);
+    let ev = net.evaluate("admin");
+    assert!(
+        !ev.stale_senders(&net.node("admin").log)
             .contains_key(&editor2)
     );
 }
@@ -712,4 +733,125 @@ fn opening_one_envelope_at_a_time_sees_accepted_seqs() {
     );
     assert_eq!(ev.contiguous(&net.node("editor").id()), 1);
     assert!(ev.gaps().is_empty());
+}
+
+#[test]
+fn a_dishonest_self_removal_header_does_not_make_a_device_unremovable() {
+    let (mut net, _) = family();
+    let editor2 = net.node("editor2").id();
+    // editor2's header removes its own key; its body doesn't decode. The
+    // server drops the key; every device still counts it as a member.
+    let mut d = net.world.draft(false, LogBody::new(EntryType::SelfRemoval));
+    d.ops = vec![AccessOp::Remove(editor2)];
+    let key = net.world.key(net.world.server.as_ref().unwrap().epoch);
+    let entry = d
+        .seal_plaintext(
+            &[0xa0],
+            &key,
+            net.nodes["editor2"].dev.signer(),
+            bello_crypto::aead::FreshNonce::generate().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        net.world.submit(entry).unwrap(),
+        EntryStatus::InvalidByMember(_)
+    ));
+    for n in names(&net) {
+        net.sync(n);
+        assert!(net.node(n).log.membership().devices.contains_key(&editor2));
+    }
+    // An admin removes it anyway, with no op for the key the server
+    // already dropped; its later envelopes are above the cut.
+    let late = net.seal("editor2", 1, Kind::Change, b"after its removal");
+    let mut body = LogBody::new(EntryType::Remove);
+    body.removed = Some(vec![editor2]);
+    body.cuts = Some(cuts(&[editor2]));
+    assert_eq!(net.act("admin", body), EntryStatus::Valid);
+    for n in names(&net) {
+        if n == "editor2" {
+            continue;
+        }
+        assert!(!net.node(n).log.membership().devices.contains_key(&editor2));
+        net.deliver(n, late.clone());
+        assert_eq!(
+            net.evaluate(n).quarantined.get(&late.hash()),
+            Some(&Quarantine::Check(OpenError::AboveCut))
+        );
+    }
+}
+
+#[test]
+fn leaving_a_member_out_of_the_wraps_does_not_stall_it() {
+    let (mut net, _) = family();
+    // The admin starts an epoch whose wraps leave the viewer out.
+    let mut rotate = LogBody::new(EntryType::Rotate);
+    rotate.key_link = Some(net.world.link());
+    let mut d = net.world.draft(true, rotate);
+    let viewer_id = net.nodes["viewer"].dev.id();
+    let mut recipients: Vec<_> = net
+        .world
+        .client
+        .membership()
+        .devices
+        .iter()
+        .filter(|(id, _)| **id != viewer_id)
+        .map(|(_, dev)| dev.kem_key_id)
+        .collect();
+    recipients.sort();
+    d.wraps = Some(placeholder_wraps(&recipients));
+    let key = net.world.key(d.body_epoch);
+    let entry = d.seal(&key, net.nodes["admin"].dev.signer()).unwrap();
+    assert_eq!(
+        net.world.submit(entry.clone()).unwrap(),
+        EntryStatus::InvalidByMember(bello_log::Invalid::Wraps)
+    );
+    // The viewer, without the new key, reaches the same verdict and goes on.
+    let mut old_keys = bello_envelope::memory::MemoryEpochKeys::new();
+    old_keys.insert(
+        0,
+        bello_crypto::kdf::EpochKey::from_secret_bytes(&net.world.keys[&0]),
+    );
+    let viewer = net.node_mut("viewer");
+    assert_eq!(
+        viewer
+            .log
+            .append(entry, bello_log::Arrival::default(), &old_keys),
+        Ok(EntryStatus::InvalidByMember(bello_log::Invalid::Wraps))
+    );
+}
+
+#[test]
+fn a_promotion_never_applies_to_an_earlier_position() {
+    let (mut net, _) = family();
+    let viewer = net.node("viewer").id();
+    let author = match &net.world.client.membership().devices[&viewer].owner {
+        bello_log::membership::Owner::Author(a) => *a,
+        _ => unreachable!(),
+    };
+    let keys = net.keys_of("viewer");
+    let (seq, hash) = net.node("viewer").log.head().unwrap();
+    net.act("admin", change_role(author, Role::Editor, &[viewer]));
+    // Named at the position before the promotion, above its cut (0): still
+    // judged as a viewer. Named after it: allowed.
+    let early = seal_as(
+        &net.node("viewer").dev,
+        &keys,
+        net.world.space,
+        seq,
+        hash,
+        0,
+        1,
+        1,
+        Kind::Change,
+        b"early",
+    );
+    let now = net.seal("viewer", 1, Kind::Change, b"now");
+    net.deliver("admin", early.clone());
+    net.deliver("admin", now.clone());
+    let ev = net.evaluate("admin");
+    assert_eq!(
+        ev.quarantined.get(&early.hash()),
+        Some(&Quarantine::Check(OpenError::KindNotPermitted))
+    );
+    assert!(ev.accepted.contains_key(&now.hash()));
 }

@@ -67,7 +67,8 @@ impl Net {
 
     /// Adds a node for `dev` (already added to the log, or the creator).
     pub fn join(&mut self, name: &'static str, dev: Dev) {
-        let log = MembershipLog::new(self.world.space);
+        let mut log = MembershipLog::new(self.world.space);
+        log.set_own_device(dev.id());
         self.nodes.insert(
             name,
             Node {

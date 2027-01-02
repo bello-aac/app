@@ -342,11 +342,12 @@ impl Evaluation {
         out
     }
 
-    /// Member devices whose accepted envelopes name a log position before
-    /// the latest entry that removed a device: they haven't learned of the
-    /// removal, so what they write is still readable by the removed device.
-    /// Admin devices show a device that keeps doing this for more than a
-    /// day. Returns each device with the oldest position it named.
+    /// Member devices that haven't learned of the latest removal: each
+    /// device is judged by its newest accepted envelope (highest device
+    /// seq), and listed if that still names a log position before the
+    /// latest entry that removed a device, with that position. What such a
+    /// device writes is still readable by the removed device. Admin devices
+    /// show a device that stays on this list for more than a day.
     pub fn stale_senders(&self, log: &MembershipLog) -> BTreeMap<DeviceId, u64> {
         let latest_removal = log
             .history()
@@ -358,28 +359,42 @@ impl Evaluation {
         let Some(removal) = latest_removal else {
             return out;
         };
+        // Each device's newest envelope: (device seq, named position).
+        let mut newest: BTreeMap<DeviceId, (u64, u64)> = BTreeMap::new();
         for a in self.accepted.values() {
-            let named = a.header.log_position.seq;
-            if named < removal && log.member_at_head(&a.header.sender) {
-                out.entry(a.header.sender.0)
-                    .and_modify(|s| *s = (*s).min(named))
-                    .or_insert(named);
+            let entry = (a.header.device_seq, a.header.log_position.seq);
+            newest
+                .entry(a.header.sender.0)
+                .and_modify(|n| *n = (*n).max(entry))
+                .or_insert(entry);
+        }
+        for (device, (_, named)) in newest {
+            if named < removal && log.member_at_head(&bello_crypto::KeyId(device)) {
+                out.insert(device, named);
             }
         }
         out
     }
 
-    /// Raises this evaluation's alerts on `log`: one fork alert per device
-    /// that gave fork evidence.
+    /// Raises this evaluation's alerts on `log`: a fork alert for each
+    /// device that gave fork evidence, and an equivocation alert for each
+    /// device and device seq that equivocated. Each is raised once per log,
+    /// however often the envelopes are evaluated again.
     pub fn raise_alerts(&self, log: &mut MembershipLog) {
         let mut seen = BTreeSet::new();
         for (device, seq) in self.fork_evidence.values() {
             if seen.insert(*device) {
-                log.raise(Alert::EnvelopeFork {
+                log.raise_once(Alert::EnvelopeFork {
                     seq: *seq,
                     device: *device,
                 });
             }
+        }
+        for (device, device_seq) in &self.equivocations {
+            log.raise_once(Alert::Equivocation {
+                device: *device,
+                device_seq: *device_seq,
+            });
         }
     }
 

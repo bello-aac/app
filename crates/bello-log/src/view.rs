@@ -81,9 +81,12 @@ impl MembershipLog {
     }
 
     /// The role an author device's envelope is judged with: the author's
-    /// role at the named position, then the role after each later change
-    /// whose cut for this device is below the envelope's device seq
-    /// (encryption.md, cuts).
+    /// role at the named position, then, for each later change that lowers
+    /// what the role may send and whose cut for this device is below the
+    /// envelope's device seq, the lower role (encryption.md, cuts). A
+    /// change that raises the role never applies to an envelope naming an
+    /// earlier position: a promotion takes effect only from positions at or
+    /// after it, so a pending admin's waiting period gates its writes.
     fn effective_role(
         &self,
         author: &AuthorId,
@@ -95,15 +98,26 @@ impl MembershipLog {
         let at = self.history().role_at(author, position)?;
         let mut role = (at.role, at.can_publish);
         for span in spans.iter().filter(|s| s.seq > position) {
-            if span
-                .cuts
-                .get(device)
-                .is_some_and(|cut| header.device_seq > *cut)
+            if rank(span.role, span.can_publish) < rank(role.0, role.1)
+                && span
+                    .cuts
+                    .get(device)
+                    .is_some_and(|cut| header.device_seq > *cut)
             {
                 role = (span.role, span.can_publish);
             }
         }
         Some(role)
+    }
+}
+
+/// What a role may send: 2 publishes, 1 draft writes only, 0 nothing.
+fn rank(role: Role, can_publish: bool) -> u8 {
+    match role {
+        Role::Admin => 2,
+        Role::Editor if can_publish => 2,
+        Role::Editor => 1,
+        Role::Viewer | Role::PendingAdmin => 0,
     }
 }
 

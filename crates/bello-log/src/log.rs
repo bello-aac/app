@@ -124,6 +124,14 @@ pub enum Alert {
         /// Header field 5 of the diverging entry.
         signer: KeyId,
     },
+    /// A device signed two different envelopes with the same device seq;
+    /// both are quarantined. Admins should remove the device.
+    Equivocation {
+        /// The device.
+        device: DeviceId,
+        /// The device seq.
+        device_seq: u64,
+    },
     /// An envelope showed, with a valid signature from a current member
     /// device, that its sender is on another branch of the log.
     EnvelopeFork {
@@ -283,6 +291,8 @@ pub struct MembershipLog {
     first_seen: std::collections::BTreeMap<crate::wire::ProposalRef, u64>,
     /// This device's id in the space, if it is a member.
     own_device: Option<DeviceId>,
+    /// Alerts raised with `raise_once`.
+    raised: Vec<Alert>,
 }
 
 impl MembershipLog {
@@ -300,6 +310,7 @@ impl MembershipLog {
             refused: false,
             first_seen: Default::default(),
             own_device: None,
+            raised: Vec::new(),
         }
     }
 
@@ -381,9 +392,19 @@ impl MembershipLog {
         std::mem::take(&mut self.alerts)
     }
 
-    /// Raises an alert (the envelope layer uses this for fork evidence).
+    /// Raises an alert.
     pub fn raise(&mut self, alert: Alert) {
         self.alerts.push(alert);
+    }
+
+    /// Raises an alert unless the same alert was raised before through this
+    /// method: the envelope layer's alerts, which every evaluation finds
+    /// again.
+    pub fn raise_once(&mut self, alert: Alert) {
+        if !self.raised.contains(&alert) {
+            self.raised.push(alert.clone());
+            self.alerts.push(alert);
+        }
     }
 
     /// Checks the head the server claims against the verified head and the

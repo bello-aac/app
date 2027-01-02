@@ -211,6 +211,14 @@ fn scenario(choices: &[u8]) -> (Net, Vec<Envelope>) {
     (net, envelopes)
 }
 
+/// `PROPTEST_CASES` overrides the default case count.
+fn cases(default: u32) -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 /// Feeds a fresh receiver the log and the envelopes interleaved as
 /// `order` says, evaluating along the way, and returns its final
 /// decisions.
@@ -254,7 +262,7 @@ fn receive(net: &Net, envelopes: &[Envelope], order: &[u8]) -> Decisions {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(24), failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
     fn acceptance_is_deterministic(
