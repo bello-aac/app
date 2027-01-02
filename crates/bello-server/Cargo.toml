@@ -1,0 +1,23 @@
+[package]
+name = "bello-server"
+description = "Bello AAC sync server core: an operator-blind relay for encrypted log entries, envelopes, media and mailboxes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Versions are pinned exactly so upgrades are deliberate. Licences:
+# rusqlite is MIT, bundled SQLite is public domain, sha2 is MIT/Apache-2.0.
+# No GPL or AGPL code.
+[dependencies]
+bello-crypto = { path = "../bello-crypto" }
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
+sha2 = { version = "=0.11.3", default-features = false }
+
+[dev-dependencies]
+getrandom = { version = "=0.4.4", default-features = false }
+proptest = "=1.12.0"

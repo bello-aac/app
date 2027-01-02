@@ -71,6 +71,28 @@ impl Label {
     }
 }
 
+/// Every registry label, so tests elsewhere in the crate can check that no
+/// label is used for two purposes.
+#[cfg(test)]
+pub(crate) fn registry_labels() -> Vec<&'static str> {
+    [
+        Label::Content,
+        Label::LogBody,
+        Label::EpochCommit,
+        Label::PairingPake,
+        Label::InviteId,
+        Label::InviteAdminToInvitee,
+        Label::InviteInviteeToAdmin,
+        Label::SafetyCode,
+        Label::RecoverySign,
+        Label::RecoveryKem,
+        Label::Local,
+    ]
+    .into_iter()
+    .map(Label::as_str)
+    .collect()
+}
+
 /// HKDF-SHA256 with `info` given as parts that are concatenated.
 fn hkdf_sha256(salt: Option<&[u8]>, ikm: &[u8], info: &[&[u8]], okm: &mut [u8]) {
     Hkdf::<Sha256>::new(salt, ikm)
@@ -424,22 +446,9 @@ mod tests {
 
     #[test]
     fn every_label_is_distinct() {
-        let labels = [
-            Label::Content,
-            Label::LogBody,
-            Label::EpochCommit,
-            Label::PairingPake,
-            Label::InviteId,
-            Label::InviteAdminToInvitee,
-            Label::InviteInviteeToAdmin,
-            Label::SafetyCode,
-            Label::RecoverySign,
-            Label::RecoveryKem,
-            Label::Local,
-        ];
         let mut seen = std::collections::HashSet::new();
-        for label in labels {
-            assert!(seen.insert(label.as_str()), "{label:?} reused");
+        for label in registry_labels() {
+            assert!(seen.insert(label), "{label} reused");
         }
     }
 

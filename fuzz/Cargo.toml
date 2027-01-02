@@ -1,0 +1,42 @@
+[package]
+name = "bello-fuzz"
+description = "cargo-fuzz targets for Bello AAC's decoders. Not part of the workspace; needs a nightly toolchain and cargo-fuzz."
+version = "0.0.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace, so the main workspace's stable toolchain and lints never
+# build it.
+[workspace]
+
+[dependencies]
+bello-cbor = { path = "../crates/bello-cbor" }
+bello-crypto = { path = "../crates/bello-crypto" }
+bello-envelope = { path = "../crates/bello-envelope" }
+# (MIT OR Apache-2.0) AND NCSA. Links LLVM's libFuzzer into fuzz builds only.
+libfuzzer-sys = "=0.4.13"
+
+[[bin]]
+name = "cbor_decode"
+path = "fuzz_targets/cbor_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope_decode"
+path = "fuzz_targets/envelope_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope_open"
+path = "fuzz_targets/envelope_open.rs"
+test = false
+doc = false
+bench = false
