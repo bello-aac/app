@@ -17,6 +17,9 @@ bello-crypto = { path = "../bello-crypto" }
 bello-envelope = { path = "../bello-envelope" }
 
 [dev-dependencies]
+# The insecure software KeyWrapper, to show a device's KEM key coming out of
+# the platform key store. Test builds only.
+bello-core = { path = "../bello-core", features = ["insecure-test-key-wrappers"] }
 # Fixed nonces, so the known-answer vectors in docs/design/vectors are
 # reproducible. Test builds only.
 bello-crypto = { path = "../bello-crypto", features = ["known-answer-tests"] }

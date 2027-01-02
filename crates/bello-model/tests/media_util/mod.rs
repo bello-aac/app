@@ -9,6 +9,9 @@
 
 #![allow(dead_code)]
 
+pub mod audio;
+pub mod svg;
+
 use std::io::Cursor;
 
 use bello_model::media::model::{ContentAddress, MediaKeyBytes, MediaRef};

@@ -1,5 +1,5 @@
 {
- "source": "draft-ietf-hpke-pq test vectors for MLKEM768-X25519 (X-Wing, KEM 0x647a), HKDF-SHA256, ChaCha20Poly1305, base mode, from https://github.com/hpkewg/hpke-pq/blob/11b5b9541e9976fc9ce25902011d20dacc089066/test-vectors.json. Only the receiver side (skRm, pkRm, enc, encryptions, exports) is checked; ikmR/ikmE use that draft's DeriveKeyPair, which Bello does not use.",
+ "source": "draft-ietf-hpke-pq test vectors for MLKEM768-X25519 (X-Wing, KEM 0x647a), HKDF-SHA256, ChaCha20Poly1305, base mode, from https://github.com/hpkewg/hpke-pq/blob/11b5b9541e9976fc9ce25902011d20dacc089066/test-vectors.json. The receiver side (skRm, pkRm, enc, encryptions, exports) is checked, and the sender side too: ikmE is X-Wing's derandomized encapsulation seed, and the derandomized seal behind Bello's wraps reproduces enc and the first ciphertext from it. ikmR uses that draft's DeriveKeyPair, which Bello does not use.",
  "vectors": [
   {
    "mode": 0,

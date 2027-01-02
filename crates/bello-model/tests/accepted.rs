@@ -8,8 +8,8 @@
 //! the accepted set, routing by document id, and replicas built from it,
 //! including after a cut (data model chunk D4).
 //!
-//! Epoch keys come from `bello-envelope`'s memory stub; wraps are
-//! placeholders (their contents are encryption chunk 6).
+//! Epoch keys come from `bello-envelope`'s memory stub; entries carry real
+//! wraps derived from them.
 
 use std::collections::BTreeMap;
 
@@ -24,10 +24,10 @@ use bello_log::body::{
     AuthorId, AuthorRecord, Cut, DeviceRecord, EntryType, KeyHistoryLink, LogBody, Role, SpaceKind,
     Transcript, TranscriptKind,
 };
-use bello_log::entry::{EntryDraft, Wrap, encode_wraps};
+use bello_log::entry::{EntryDraft, build_wraps};
 use bello_log::rules::{self, Delay, KeyLimits};
 use bello_log::state::SpaceState;
-use bello_log::wire::{DeviceId, KeyId, LogEntry, ed25519_key_id};
+use bello_log::wire::{DeviceId, LogEntry, ed25519_key_id};
 use bello_log::{Arrival, Invalid, MembershipLog};
 use bello_model::accepted::{directory, route};
 use bello_model::change::ChangePayload;
@@ -140,6 +140,20 @@ impl World {
             p = self.log.prepare(signer.id(), &body);
         }
         let p = p?;
+        let key = self.key(p.body_epoch);
+        // Real wraps, derived from the epoch key (wire format section 5.3).
+        let wraps = p.wrap_keys.as_ref().map(|keys| {
+            let recipients: Vec<_> = keys.iter().map(|(id, k)| (*id, &**k)).collect();
+            build_wraps(
+                &self.space,
+                p.seq,
+                &p.prev_hash,
+                p.body_epoch,
+                &key,
+                &recipients,
+            )
+            .unwrap()
+        });
         let draft = EntryDraft {
             space_id: self.space,
             seq: p.seq,
@@ -148,9 +162,8 @@ impl World {
             new_epoch: p.new_epoch,
             ops: p.ops,
             body,
-            wraps: p.wrap_recipients.map(|r| wraps(&r)),
+            wraps,
         };
-        let key = self.key(p.body_epoch);
         Ok(draft.seal(&key, &signer.log).unwrap())
     }
 
@@ -198,20 +211,6 @@ impl World {
             epoch,
         )
     }
-}
-
-fn wraps(recipients: &[KeyId]) -> Vec<u8> {
-    encode_wraps(
-        recipients
-            .iter()
-            .map(|r| Wrap {
-                recipient: *r,
-                enc: vec![0; 1120],
-                ct: [0; 48],
-            })
-            .collect(),
-    )
-    .unwrap()
 }
 
 /// A device's writer for one document: its sessions, sealed spans and

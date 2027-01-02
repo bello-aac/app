@@ -11,7 +11,8 @@
 | `log_append` | Appending a hostile entry to a small verified log (genesis and an added device) never panics, and a refused entry never advances the log. Seed it with `BELLO_FUZZ_SEED=corpus/log_append cargo +nightly fuzz run log_append -- -runs=1`, which writes a valid next entry, plus the log entry seeds. |
 | `envelope_open` | Opening never panics, at a receiver that matches `docs/design/vectors/envelope.json`, so seeding with those envelopes reaches every check. |
 | `change_import` | Loro import through the core's change envelope checks never panics, never lets a root outside the schema into the working copy, and gives the same statuses, version vector and document in both check modes and both arrival orders. The first byte chooses whether the rest is a whole change payload or the Loro updates inside one. Run it as a release build (`-O`), as the Loro crates are built without debug assertions everywhere; for example `cargo +nightly fuzz run -O change_import -- -max_len=4194304 -rss_limit_mb=4096`. A panic inside Loro aborts as a crash (a Loro bug); set `BELLO_FUZZ_CATCH=1` to exercise the core's catching instead. Seed it with exported Loro updates. |
-| `media_strip` | Image metadata stripping never panics, and whatever it accepts strips again to the same bytes with nothing removed. Seed it with small images of each format. |
+| `media_strip` | Image and audio metadata stripping, and SVG cleaning, never panic, and whatever they accept strips again to the same bytes with nothing removed. Seed it with small images and audio files of each format. |
+| `svg_clean` | The SVG cleaner never panics, whatever it accepts cleans again to the same bytes, and its output holds no script, `foreignObject`, animation or `iframe` element. Each input is also tried inside an `svg` root. Seed it with small drawings. |
 
 ```sh
 cargo install cargo-fuzz

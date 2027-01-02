@@ -40,6 +40,11 @@ crc32fast = "=1.5.6"
 # zlib for PNG iCCP profiles, which are scrubbed (MIT OR Apache-2.0). The
 # same version the png crate already uses, with its pure-Rust backend.
 flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] }
+# XML parsing for the SVG cleaner (MIT). Pure Rust and streaming: it never
+# reads a DTD, expands an entity or fetches anything, and works in linear
+# time on the input, so the cleaner sets its own depth and count limits. No
+# default features (no encoding conversion: the cleaner accepts UTF-8 only).
+quick-xml = { version = "=0.43.0", default-features = false }
 # Media keys inside MediaRef zeroize on drop.
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 

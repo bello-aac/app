@@ -35,7 +35,7 @@ fn detects_formats() {
     assert_eq!(detect(&webp(8, 8)), Some(ImageFormat::WebP));
     assert_eq!(detect(&bmp(8, 8)), Some(ImageFormat::Bmp));
     assert_eq!(detect(&heif(&[], 2).bytes), Some(ImageFormat::Heic));
-    assert_eq!(detect(b"<svg/>"), None);
+    assert_eq!(detect(b"<svg/>"), Some(ImageFormat::Svg));
     assert_eq!(strip(&bmp(8, 8)), Err(StripError::UnsupportedFormat));
 }
 

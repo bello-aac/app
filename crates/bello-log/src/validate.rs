@@ -16,7 +16,9 @@
 //! checked by the forgery test.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use bello_crypto::hpke::KemPublicKey;
 use bello_crypto::kdf::{self, EpochKey};
 
 use crate::body::{
@@ -89,8 +91,15 @@ pub enum Invalid {
     /// Header field 8 doesn't match the entry type.
     EpochFlag,
     /// The wraps are absent, present, or addressed to other recipients than
-    /// the entry type requires.
+    /// the entry type requires; or a wrap doesn't match its derivation from
+    /// the epoch key, or this device's own wrap doesn't open to the committed
+    /// key (wire format section 5.3).
     Wraps,
+    /// This device can't read the body: the entry starts an epoch that the
+    /// key history chain it walked when joining passes over, so a no-op
+    /// entry started it, and no key for it reaches this device. Devices that
+    /// hold the key report the actual reason.
+    Unreadable,
     /// The key history link doesn't carry the last valid epoch's key.
     KeyHistory,
     /// The entry would leave no admin (invariant 2).
@@ -132,6 +141,7 @@ impl Invalid {
             Invalid::OpsMismatch => "ops-mismatch",
             Invalid::EpochFlag => "epoch-flag",
             Invalid::Wraps => "wraps",
+            Invalid::Unreadable => "unreadable",
             Invalid::KeyHistory => "key-history",
             Invalid::LastAdmin => "last-admin",
             Invalid::RecoveryPending => "recovery-pending",
@@ -240,6 +250,9 @@ pub(crate) struct Outcome {
     pub new_epoch: bool,
     /// Who the wraps must be addressed to, if the entry has wraps.
     pub wraps: Option<BTreeSet<KeyId>>,
+    /// The KEM public key of each wrap recipient, in recipient order, from
+    /// the membership just after the entry.
+    pub wrap_keys: Option<Vec<(KeyId, Arc<KemPublicKey>)>>,
 }
 
 /// Who signed, in the valid log.
@@ -510,6 +523,7 @@ impl<'a> V<'a> {
                 content_key: record.content,
                 log_key: record.log,
                 kem_key_id: record.kem_key_id(),
+                kem_key: std::sync::Arc::new(record.kem.clone()),
                 owner,
                 sponsor,
                 added_seq: self.seq(),
@@ -934,6 +948,7 @@ impl<'a> V<'a> {
                 content_key: record.sign,
                 log_key: None,
                 kem_key_id: record.kem_key_id(),
+                kem_key: std::sync::Arc::new(record.kem.clone()),
                 owner: Owner::Recovery,
                 sponsor: Some(self.ctx.signer),
                 added_seq: self.seq(),
@@ -1304,6 +1319,15 @@ impl<'a> V<'a> {
             });
         }
         self.next.lapse_proposals();
+        let wrap_keys = expected.as_ref().map(|ids| {
+            ids.iter()
+                .filter_map(|id| {
+                    self.next
+                        .by_kem_key_id(id)
+                        .map(|(_, d)| (*id, d.kem_key.clone()))
+                })
+                .collect()
+        });
         Ok(Outcome {
             next: self.next,
             events: self.events,
@@ -1312,6 +1336,7 @@ impl<'a> V<'a> {
             ops: self.ops,
             new_epoch: self.new_epoch,
             wraps: expected,
+            wrap_keys,
         })
     }
 }

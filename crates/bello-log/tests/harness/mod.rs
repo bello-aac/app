@@ -9,21 +9,27 @@
 //! checks of wire format 11.4); tests play the adversarial server by
 //! choosing what each device is served.
 //!
-//! Epoch keys are handed out by the harness, not unwrapped (encryption
-//! chunk 6): a device gets the key of every epoch started while it was a
-//! member, and none after its removal.
+//! Each device has its own [`Keyring`]: it opens its wraps with its own KEM
+//! key as entries arrive, walks the key history chain back when it joins,
+//! and opens and seals envelopes only with the keys its keyring offers for
+//! envelopes. Devices build their entries with [`build_entry`], so every
+//! new epoch key is fresh and reaches the other devices only through wraps.
+//! The reference client in [`World`] is told every key, so it can check
+//! every entry the honest server accepts.
 
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
 
-use bello_crypto::kdf::EpochKey;
 use bello_crypto::{DocumentId, EntryHash, SpaceId as CryptoSpaceId};
+use bello_envelope::EpochKeys;
 use bello_envelope::memory::MemoryEpochKeys;
 use bello_envelope::{Envelope, Kind, LogPosition, SealParams, seal};
 use bello_log::accept::{EnvelopeSet, Evaluation, evaluate};
+use bello_log::epochs::{BuildFailure, HeadScan, JoinState, open_wrap};
+use bello_log::rules::RuleError;
 use bello_log::wire::{DeviceId, Flag, LogEntry};
-use bello_log::{Alert, Arrival, EntryStatus, MembershipLog, Rejection};
+use bello_log::{Alert, Arrival, EntryStatus, Keyring, MembershipLog, Rejection, build_entry};
 
 use crate::common::{Dev, World};
 
@@ -31,6 +37,7 @@ use crate::common::{Dev, World};
 pub struct Node {
     pub dev: Dev,
     pub log: MembershipLog,
+    pub keyring: Keyring,
     pub store: EnvelopeSet,
     pub next_seq: u64,
 }
@@ -65,15 +72,48 @@ impl Net {
         net
     }
 
-    /// Adds a node for `dev` (already added to the log, or the creator).
+    /// Adds a node for `dev` (already added to the log, or the creator): it
+    /// walks the key history chain from its first wrap, then verifies the
+    /// log from genesis. If its chain passed over epochs, its user confirms
+    /// the join with the admin's device (the "check this device is up to
+    /// date" scan), as the app would ask.
     pub fn join(&mut self, name: &'static str, dev: Dev) {
+        self.join_unconfirmed(name, dev);
+        if matches!(
+            self.node(name).keyring.join_state(&self.node(name).log),
+            JoinState::NeedsConfirmation { .. }
+        ) {
+            self.sync("admin");
+            let scan = self.scan("admin");
+            let node = self.node_mut(name);
+            node.keyring
+                .confirm_join(&node.log, &scan)
+                .expect("the admin's device classifies the log alike");
+        }
+    }
+
+    /// What `name` shows in a "check this device is up to date" scan.
+    pub fn scan(&self, name: &str) -> HeadScan {
+        let node = self.node(name);
+        node.keyring.scan(&node.log, node.id()).unwrap()
+    }
+
+    /// As [`Net::join`], leaving a join whose chain passed over epochs
+    /// unconfirmed.
+    pub fn join_unconfirmed(&mut self, name: &'static str, dev: Dev) {
         let mut log = MembershipLog::new(self.world.space);
         log.set_own_device(dev.id());
+        let mut keyring = Keyring::new(self.world.space, dev.kem_id());
+        let served: Vec<LogEntry> = self.world.served.iter().map(|(e, _)| e.clone()).collect();
+        keyring
+            .join(&served, &dev.kem_private)
+            .expect("a device joins from its first wrap");
         self.nodes.insert(
             name,
             Node {
                 dev,
                 log,
+                keyring,
                 store: EnvelopeSet::new(),
                 next_seq: 1,
             },
@@ -89,27 +129,15 @@ impl Net {
         self.nodes.get_mut(name).unwrap()
     }
 
-    /// The epoch keys `name` holds: those of every epoch started while it
-    /// was a member (by the reference log).
+    /// A snapshot of the epoch keys `name`'s keyring offers for envelopes,
+    /// for tests that seal envelopes by hand.
     pub fn keys_of(&self, name: &str) -> MemoryEpochKeys {
-        let id = self.node(name).id();
-        let history = self.world.client.history();
-        let removed_at = history
-            .devices
-            .get(&id)
-            .and_then(|d| d.removed.map(|(s, _)| s));
-        let starts: BTreeMap<u64, u64> = self
-            .world
-            .served
-            .iter()
-            .filter(|(e, _)| e.header.new_epoch)
-            .map(|(e, _)| (e.header.body_epoch, e.header.seq))
-            .collect();
+        let node = self.node(name);
+        let usable = node.keyring.envelope_keys(&node.log);
         let mut keys = MemoryEpochKeys::new();
-        for (epoch, bytes) in &self.world.keys {
-            let started = starts.get(epoch).copied().unwrap_or(0);
-            if removed_at.is_none_or(|r| started < r) {
-                keys.insert(*epoch, EpochKey::from_secret_bytes(bytes));
+        for epoch in node.keyring.epochs() {
+            if let Some(k) = usable.epoch_key(epoch) {
+                keys.insert(epoch, k);
             }
         }
         keys
@@ -128,50 +156,95 @@ impl Net {
         name: &str,
         entries: &[(LogEntry, u64)],
     ) -> Vec<Result<EntryStatus, Rejection>> {
-        let keys = self.keys_of(name);
         let node = self.node_mut(name);
         let from = node.log.len() as usize;
         entries
             .iter()
             .skip(from)
             .map(|(e, t)| {
-                node.log.append(
+                node.keyring.append(
+                    &mut node.log,
                     e.clone(),
                     Arrival {
                         received_at: *t,
                         local_time: Some(*t),
                     },
-                    &keys,
+                    &node.dev.kem_private,
                 )
             })
             .collect()
     }
 
-    /// Builds and appends an entry through the honest server, then syncs
-    /// every node.
-    pub fn act(&mut self, signer: &str, body: bello_log::body::LogBody) -> EntryStatus {
-        let e = self.world.build(&self.nodes[signer].dev, body);
-        let status = self.world.submit(e).unwrap();
+    /// Builds the next entry as `signer` would, from its own log and
+    /// keyring (a fresh key if it starts an epoch).
+    pub fn build(
+        &self,
+        signer: &str,
+        body: bello_log::body::LogBody,
+    ) -> Result<LogEntry, BuildFailure> {
+        let node = self.node(signer);
+        build_entry(&node.log, &node.keyring, node.id(), node.dev.signer(), body)
+    }
+
+    /// Submits an entry `signer` built to the honest server. The reference
+    /// client, which checks every accepted entry, learns a new epoch key by
+    /// opening the signer's own wrap, as the signer itself does.
+    pub fn submit(&mut self, signer: &str, e: LogEntry) -> Result<EntryStatus, RuleError> {
+        self.world.server_check(&e)?;
+        let node = self.node(signer);
+        if let Ok(Some(key)) = open_wrap(&e, &node.dev.kem_id(), &node.dev.kem_private) {
+            self.world
+                .keys
+                .insert(e.header.body_epoch, *key.expose_secret());
+        }
+        self.world.submit(e)
+    }
+
+    /// Syncs every node.
+    pub fn sync_all(&mut self) {
         let names: Vec<&'static str> = self.nodes.keys().copied().collect();
         for n in names {
             self.sync(n);
         }
+    }
+
+    /// Syncs `signer`, builds an entry as it, appends it through the honest
+    /// server, then syncs every node.
+    pub fn act(&mut self, signer: &str, body: bello_log::body::LogBody) -> EntryStatus {
+        self.sync(signer);
+        let e = self.build(signer, body).unwrap();
+        let status = self.submit(signer, e).unwrap();
+        self.sync_all();
         status
     }
 
-    /// Seals an envelope as `name` at its verified head, under the epoch in
-    /// effect there, with its next device seq.
+    /// Seals an envelope as `name` at its verified head, under the key its
+    /// keyring offers for sealing there, with its next device seq.
     pub fn seal(&mut self, name: &str, doc: u8, kind: Kind, plaintext: &[u8]) -> Envelope {
-        let keys = self.keys_of(name);
+        self.try_seal(name, doc, kind, plaintext)
+            .expect("a trusted epoch with a usable key")
+    }
+
+    /// As [`Net::seal`], or `None` if the device may not seal now (no epoch
+    /// with a trusted key, or no usable key).
+    pub fn try_seal(
+        &mut self,
+        name: &str,
+        doc: u8,
+        kind: Kind,
+        plaintext: &[u8],
+    ) -> Option<Envelope> {
         let space = self.world.space;
         let node = self.node_mut(name);
         let (seq, hash) = node.log.head().unwrap();
-        let (epoch, _) = node.log.history().epoch_at(seq).expect("a trusted epoch");
+        let (epoch, key) = node.keyring.sealing_key(&node.log)?;
         let device_seq = node.next_seq;
         node.next_seq += 1;
-        seal_as(
+        let mut keys = MemoryEpochKeys::new();
+        keys.insert(epoch, key);
+        Some(seal_as(
             &node.dev, &keys, space, seq, hash, epoch, device_seq, doc, kind, plaintext,
-        )
+        ))
     }
 
     /// The honest server's upload checks (wire format 11.4, type 5):
@@ -226,9 +299,12 @@ impl Net {
 
     /// Evaluates `name`'s envelopes against its log, and raises the alerts.
     pub fn evaluate(&mut self, name: &str) -> Evaluation {
-        let keys = self.keys_of(name);
         let node = self.node_mut(name);
-        let ev = evaluate(&node.log, &keys, &node.store);
+        let ev = evaluate(
+            &node.log,
+            &node.keyring.envelope_keys(&node.log),
+            &node.store,
+        );
         ev.raise_alerts(&mut node.log);
         ev
     }
