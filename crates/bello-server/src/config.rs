@@ -72,7 +72,7 @@ impl Config {
             mailbox_requests_per_ip_per_minute: Some(300),
             envelopes_per_space_per_minute: Some(1200),
             appends_per_space_per_minute: Some(120),
-            space_quota_bytes: 2 << 30,
+            space_quota_bytes: 1 << 30,
             max_media_bytes: 300 << 20,
             max_documents: 1000,
             key_limits: KeyLimits::default(),

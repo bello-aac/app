@@ -1,7 +1,7 @@
 ---
 title: Data model
 status: review
-updated: 2027-01-01
+updated: 2027-01-02
 summary: The CRDT choice, the documents in each space, every entity and field, drafts and publishing, conflicts, history, sharing, profiles and the OBF mapping that the Rust core implements.
 ---
 
@@ -218,7 +218,7 @@ Published states, change, snapshot and publish payloads, and the state hash all 
 | Data model structure | CBOR encoding |
 | --- | --- |
 | Entity with a field table (page, cell, event, preset group and so on) | Map with the **#** column as keys |
-| Root of a published state, and the named maps in it (`board`, `view`, `profile`, `partner`) | Map keyed by position: containers or fields in the order written in this document, numbered from 1 after leaving out `meta`. `meta` is not published: the publish payload carries the type and schema |
+| Root of a published state, and the named maps in it (`board`, `view`, `profile`, `partner`) | Map keyed by position: containers or fields in the order written in this document, numbered from 1 after leaving out `meta` and draft-only containers and fields. `meta` is not published: the publish payload carries the type and schema |
 | Small value structure (Rect, Area, ImageRef, Licence, Provenance, Change, WordRef, WordForm, Step, Preview, place, audio, style, suggestion) | Map keyed by each field's 1-based position in the order written in this document, as for presets and VoiceChoice. Rect and Area stay four-element arrays |
 | Enumerated string value (for example `state`, `kind`, `fit`) | Unsigned integer: the 1-based position of the value in its list in this document ("visible" = 1, "hidden" = 2, "reserved" = 3). A field that holds either an enumerated string or an Id (such as `colour_scheme`) encodes the string as an integer and the Id as a 16-byte byte string |
 | Collection keyed by Id (pages, cells, zones, events, templates, presets, pronunciations) | Array of `[Id as bstr .size 16, value]` pairs, sorted by the key bytes, no duplicate keys |
@@ -252,11 +252,13 @@ Root containers:
 | Container | Type | Contents |
 | --- | --- | --- |
 | `meta` | Map | `type` = 1, `schema` = `[major, minor]` |
-| `board` | Map | `home_page` (Id), `keyboard_page` (Id or null), `colour_scheme` ("none", "fitzgerald", "goossens" or a custom scheme Id), `auto_return` ("home" or "stay"), `page_order` (MList of page Ids, the authors' page list; not shown to the communicator), `schemes` (Map of Id to value `{name: LocalText, colours: {pos: Colour}}`: custom colour schemes mapping each part of speech to a colour) |
+| `board` | Map | `home_page` (Id), `keyboard_page` (Id or null), `colour_scheme` ("none", "fitzgerald", "goossens" or a custom scheme Id), `auto_return` ("home" or "stay"), `page_order` (MList of page Ids, the authors' page list; draft only), `schemes` (Map of Id to value `{name: LocalText, colours: {pos: Colour}}`: custom colour schemes mapping each part of speech to a colour) |
 | `pages` | Map of Id to Page | |
 | `zones` | Map of Id to Zone | |
-| `links` | Map of Id to LibraryLink | See [link](#link-library-spaces) |
-| `used_by` | Map of Id to value `{label}` | Library spaces only: optional labels for the "Used by" badge. No space ids. |
+| `links` | Map of Id to LibraryLink | Draft only. See [link](#link-library-spaces) |
+| `used_by` | Map of Id to value `{label}` | Draft only. Library spaces only: optional labels for the "Used by" badge. No space ids. |
+
+The authors' navigation aids (`board.page_order`, `links`, `used_by` and each page's `link`) are draft only. A publish carries only what the communicator's screen needs. In the published state's root and `board`, draft-only containers and fields take no position, so the published vocabulary state has three root fields and `schemes` is `board` field 5.
 
 **Page** (a board; a folder is a page reached by a link cell):
 
@@ -271,10 +273,10 @@ Root containers:
 | 7 | `zones` | Map of zone Id to value `[row, col]` | Where each zone sits on this page |
 | 8 | `cells` | Map of Id to Cell | |
 | 9 | `scan_groups` | Map of Id to value `{name, order}` | Author-defined scanning regions |
-| 10 | `link` | value: LibraryLink Id or null | Set on pages adopted from a library space |
-| 11 | `description` | LocalText (Map) | OBF `description_html`, stored as plain text |
-| 12 | `origin` | Provenance or null | |
-| 13 | `obf` | Map of string to string | Unknown OBF fields, preserved as JSON text |
+| 10 | `description` | LocalText (Map) | OBF `description_html`, stored as plain text |
+| 11 | `origin` | Provenance or null | |
+| 12 | `obf` | Map of string to string | Unknown OBF fields, preserved as JSON text |
+| - | `link` | value: LibraryLink Id or null | Draft only. Set on pages adopted from a library space |
 | - | `trashed` | value: bool | Draft only; trashed pages are not published |
 
 **Cell** (a button, or a deliberately empty or reserved position):
@@ -672,7 +674,7 @@ SummaryItem = {
 }
 ```
 
-Each type's published state is the entity tables above, encoded as [described](#encoding-published-states-and-hashes), without draft-only fields. Trashed items, unplaced cells, unsettled suggestions, adult-only events and author notes are left out. Hidden and reserved cells are included, because the communicator's device needs their positions. Compression (zstd, pinned crate, level 3; the output needn't be deterministic, because the envelope is signed as sent) happens before the envelope layer pads and encrypts; publish payloads are written by authors only, so compression side channels do not arise.
+Each type's published state is the entity tables above, encoded as [described](#encoding-published-states-and-hashes), without draft-only fields. Trashed items, unplaced cells, unsettled suggestions, adult-only events, author notes and the authors' navigation aids (page list, library links and "used by" labels) are left out. Hidden and reserved cells are included, because the communicator's device needs their positions. Compression (zstd, pinned crate, level 3; the output needn't be deterministic, because the envelope is signed as sent) happens before the envelope layer pads and encrypts; publish payloads are written by authors only, so compression side channels do not arise.
 
 The communicator's device needs nothing from the draft or the media library to render a publish.
 
@@ -781,10 +783,10 @@ When the person resolving is neither author, the UI shows names in place of "min
 
 ### Moves and the stable core
 
-A learned word never moves except by an explicit author action. An **established** cell is one that is visible or hidden in the latest accepted publish. Its **on-screen positions** are its absolute rectangles on every page where it appears, as the [render model](#render-model) computes them: a page cell on its page, a zone cell on every page that places the zone.
+A learned word never moves except by an explicit author action. Every button is treated the same, whether it came from a starter or default board, an import, a library or an author: authors can change, move, hide or trash any button, and no button moves, reorders or hides on its own, for example through a suggestion, an adoption or a merge. An **established** cell is one that is visible or hidden in the latest accepted publish, that is, a button the communicator's screen already shows; the **stable core** is the set of established cells. Both are defined only by what has been published, never by where a cell came from. Its **on-screen positions** are its absolute rectangles on every page where it appears, as the [render model](#render-model) computes them: a page cell on its page, a zone cell on every page that places the zone.
 
-1. **At the write.** The only core operations that change an established cell's on-screen positions are explicit layout actions with a confirmation from the UI, which offers hide or an empty cell first: `move_cell`, moving, resizing or removing a zone on a page, editing a shared zone's cell rectangles, and changing a page's grid size (which rescales every cell on it; the confirmation names the page). Imports, AI suggestions, template updates, library adoptions, conflict resolutions and merges never call them: AI suggestions go only into empty positions, and "use both" places only the newer, unestablished cell unless the author confirms a move.
-   Chunk D2 implements this rule as a comparison of on-screen positions before and after every action. A non-layout action may not change any established position. A layout action that changes some returns the **layout impact**: each `(cell, page)` position it would change, with the placement before and after (none if the cell leaves the page), and each page it would rescale, with the grid size before and after. The UI shows it and calls the action again with the same impact to confirm. Because the impact names the exact result, a confirmation never covers a different destination or size, nor a state that a merge changed in between; either asks again. Placing a zone on another page and resizing a zone change no established position, so they need no confirmation; growing a grid rescales its page as shrinking does. Trashing and hiding are not layout actions at the write; the publisher confirms trashing (rule 3 below).
+1. **At the write.** The only Rust core operations that change an established cell's on-screen positions are explicit layout actions with a confirmation from the UI, which offers hide or an empty cell first: `move_cell`, moving, resizing or removing a zone on a page, editing a shared zone's cell rectangles, and changing a page's grid size (which rescales every cell on it; the confirmation names the page). Imports, AI suggestions, template updates, library adoptions, conflict resolutions and merges never call them: AI suggestions go only into empty positions, and "use both" places only the newer, unestablished cell unless the author confirms a move.
+   Chunk D2 implements this rule as a comparison of on-screen positions before and after every action. A non-layout action may not change any established position. A layout action that changes some returns the **layout impact**: each `(cell, page)` position it would change, with the placement before and after (none if the cell leaves the page), and each page it would rescale, with the grid size before and after. The UI shows it and calls the action again with the same impact to confirm. Because the impact names the exact result, a confirmation never covers a different destination or size, nor a state that a merge changed in between; either asks again. Placing a zone on another page and resizing a zone change no established position, so they need no confirmation; growing a grid rescales its page as shrinking does. Trashing and hiding are not layout actions at the write, so trashing any button, established or not, asks nothing extra while editing; the publisher confirms trashing an established cell (rule 3 below), and the publish summary lists every removal.
 2. **In the merge.** Rectangles and zone placements are atomic, so a merge can't create a position nobody chose. A grid can't shrink past a placed cell; a merge that produces that state is a conflict.
 3. **At publish.** The core compares on-screen positions between the base publish and the new state. Every established cell whose position on any page changed, or that no longer appears on a page where it appeared (unplaced, or its zone removed from the page), needs its own confirmation from the publisher ("Sam knows where 'more' is; move it anyway?"), however the change arose. A zone edit lists every affected page, and a grid size change gets one confirmation naming the page. Trashing an established cell is confirmed the same way. Nothing moves or disappears on the communicator's screen without a person confirming it.
 
@@ -823,7 +825,7 @@ A **link** keeps pages in step between communicators, for example a family board
 - Each communicator space **adopts** a library publish by copying its page states into its own vocabulary draft, re-encrypting media with fresh keys.
 - **Stable local Ids.** Every adopted page, cell, zone and media item gets a local Id derived from the link and the library Id: `first 16 bytes of SHA-256("bello/link-id/v1" || 0x00 || link Id || library Id)`. The same library cell therefore keeps the same local Id across every adoption, so it stays established and its moves are caught by publish confirmation. Adoption is the one way an established cell's position can change without a layout action in the communicator's own draft, so for adopted pages the publish confirmation is the only check, and it always applies. When a library media item's blob is unchanged since the last adoption, the existing local media item is reused rather than re-encrypted again. `origin.source_id` also records the library Id.
 - **Closure.** Adoption follows the copy rules: link cells pointing to library pages outside the adopted set are either added to the set or become plain words, chosen when the link is created and offered again when an update adds such links.
-- **LibraryLink** (in the communicator's vocabulary document): `library` (value: space id, genesis hash and label), `pages` (value: library page Ids), `adopted` (value: the adopted publish's envelope hash, log position and counter).
+- **LibraryLink** (in the communicator's vocabulary draft; draft only, never published): `library` (value: space id, genesis hash and label), `pages` (value: library page Ids), `adopted` (value: the adopted publish's envelope hash, log position and counter).
 - **Updates are offered, never pushed.** When the library has a higher-ordered publish than the adopted one, authors of each communicator see "update available". Adopting writes the new page states into the draft as one `link.adopt` action, keeping the local visibility choices; the communicator's next publish asks for confirmation of any changed on-screen positions as usual.
 - **Local edits** to linked pages are limited to `state` and `explore` of cells, so each communicator can reveal words at their own pace. Anything else needs either an edit in the library or **unlinking**, which clears `link` and makes the pages ordinary copies.
 - **Communicator devices never join library spaces.** What they render is always in their own space's publishes.
@@ -918,7 +920,7 @@ Nothing in the model blocks OBF: every OBF board, button, image, sound, link, ac
 | 20 | No unresolved conflict touches a published item | P |
 | 21 | Live-added events are shown only if they pass the live-eligibility rules (including the author's `live` choice) and the display filters | R |
 | 22 | Renders in a voice publish come from devices of authors who could publish | P, and R on author devices |
-| 23 | Required fields that a draft may leave empty are non-empty in a publish: an inline WordRef's `label`, the profile's `languages`, a library link's `pages` ([list](data-model-wire-format.md#92-required-and-optional-fields)) | P |
+| 23 | Required fields that a draft may leave empty are non-empty in a publish: an inline WordRef's `label`, the profile's `languages` ([list](data-model-wire-format.md#92-required-and-optional-fields)) | P |
 
 ### UI open questions: what the model settles and what it leaves
 
@@ -1027,22 +1029,22 @@ encryption.md also now records that the data model chooses Loro, keeps the signe
 
 ## Decisions on open questions
 
-Defaults adopted after review round 1.
+Items 1 to 8 are defaults adopted after review round 1; item 9 is a later product decision.
 
 1. **Communicator-written data.** Local to each device in version 1 (done marks, favourites, quick-setting overrides).
-2. **Media garbage collection.** Keep every blob in version 1. Later, an admin-signed "release blobs" request; meanwhile the server warns as a space nears its quota.
+2. **Media garbage collection.** Keep every blob in version 1. Later, an admin-signed "release blobs" request; meanwhile the app warns authors when a space reaches 80% of its quota.
 3. **Per-document write restrictions.** Not in version 1: publishing already gates what the communicator sees, and voice renders are trusted only from publishers.
 4. **Live add on the same day.** Deterministic: eligible only if the event's date is after the date of the change's claimed time, in the profile time zone.
 5. **Compression.** zstd, pinned crate, level 3; the output need not be deterministic.
 6. **Local edits of linked pages.** Visibility only in version 1.
 7. **Retention.** 90 days by default for Recently deleted and recently hidden; configurable per space later.
 8. **Conflict detection cost.** The incremental, persisted heads index is built in chunk D7 from the start.
+9. **Claimed times in live add.** Rule 5 of live-add eligibility relies on the change's claimed time, which a dishonest editor could set back a day to make a same-day event eligible. The change history, which shows who made each change and its claimed time, is enough; there is no stricter check.
 
 ## Open questions
 
-1. **Claimed times in live add.** Rule 4 of live-add eligibility relies on the change's claimed time, which a malicious editor could set back a day to make a same-day event eligible. Admins can see who did it in history; whether that is enough needs product judgement.
-2. **Loro details for chunk D4.** Whether Loro trusts Lamport values from blobs, and how to read dependency ids of pending changes, decide which of the fallbacks above the core implements.
-3. **Publish size ceiling.** Whether a very large board set (beyond 20,000 cells) needs publishes split across envelopes; not expected for version 1.
+1. **Loro details for chunk D4.** Whether Loro trusts Lamport values from blobs, and how to read dependency ids of pending changes, decide which of the fallbacks above the core implements.
+2. **Publish size ceiling.** Whether a very large board set (beyond 20,000 cells) needs publishes split across envelopes; not expected for version 1.
 
 ## References
 
