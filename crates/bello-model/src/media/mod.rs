@@ -10,8 +10,8 @@
 //! | [`draft`] | [`MediaLibraryDraft`]: the action API on Loro |
 //! | [`check`] | The media invariants: rules 2, 8 and 11 and the item table's own rules |
 //! | [`approval`] | AI approval from history |
-//! | [`strip`] | Metadata stripping without re-encoding: JPEG, PNG, WebP, GIF, HEIF/HEIC/AVIF |
-//! | [`prepare`] | Stripping or re-encoding, renditions and thumbnails; [`PlatformDecoder`] for formats the core can't decode |
+//! | [`strip`] | Metadata stripping without re-encoding: JPEG, PNG, WebP, GIF, HEIF/HEIC/AVIF; MP4/M4A/3GP, MP3 and WAV audio; the SVG cleaner |
+//! | [`prepare`] | Stripping or re-encoding, renditions and thumbnails; stripping audio; [`PlatformDecoder`] for formats the core can't decode |
 //! | [`seal`] | [`MediaSealer`] with `bello-crypto`'s STREAM ([`StreamSealer`]) and [`BlobStore`] |
 //! | [`import`] | Prepare, seal, store and record a file in one call |
 //! | [`layout`] | How an ImageRef's crop, fit, padding and background place an image in a cell |
@@ -43,7 +43,9 @@ mod write;
 pub use approval::{Approval, ApprovalAuthority, ApprovalChange};
 pub use draft::{ImageIds, MediaDetails, MediaEdit, MediaLibraryDraft};
 pub use model::*;
-pub use prepare::{NoPlatformDecoder, PlatformDecoder, PreparedImage, prepare_image};
+pub use prepare::{
+    NoPlatformDecoder, PlatformDecoder, PreparedAudio, PreparedImage, prepare_audio, prepare_image,
+};
 pub use seal::{BlobStore, MediaSealer, MemoryBlobStore, StreamSealer};
 
 /// The media library draft's schema version, `[major, minor]`.

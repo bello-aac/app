@@ -11,11 +11,9 @@ use crate::ids::Id;
 use crate::vocab::draft::ActionError;
 
 use super::check::size_limit;
-use super::draft::{
-    AUDIO_SOURCE_REFUSED, ImageIds, MediaDetails, MediaLibraryDraft, audio_source_allowed,
-};
+use super::draft::{ImageIds, MediaDetails, MediaLibraryDraft};
 use super::model::MediaKind;
-use super::prepare::{PlatformDecoder, PrepareError, prepare_image};
+use super::prepare::{PlatformDecoder, PrepareError, prepare_audio, prepare_image};
 use super::seal::{BlobStore, MediaSealer, SealError, seal_file, seal_image};
 use super::strip::Removed;
 
@@ -24,7 +22,7 @@ use super::strip::Removed;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ImportError {
-    /// The image couldn't be prepared.
+    /// The file couldn't be prepared.
     Prepare(PrepareError),
     /// A file is over its size limit.
     TooLarge,
@@ -86,10 +84,22 @@ pub fn import_image(
     })
 }
 
-/// Adds an audio file to the media library: a recording from the app's own
-/// recorder or rendered speech; other sources are refused before anything is
-/// sealed ([`MediaLibraryDraft::add_audio`]). The platform supplies its MIME
-/// type and duration.
+/// What the app tells the author after an audio import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioImport {
+    /// True if the file went through the audio stripper (false only for a
+    /// recording or speech file in a format the stripper doesn't handle).
+    pub stripped: bool,
+    /// What stripping removed.
+    pub removed: BTreeSet<Removed>,
+}
+
+/// Adds an audio file to the media library: strips it
+/// ([`prepare_audio`]), seals and stores it, and records it as one
+/// `media.add` action. An imported file (any source but the app's own
+/// recorder and speech renderer) that can't be stripped is refused before
+/// anything is sealed. The platform supplies the duration, and the MIME type
+/// used when the core doesn't recognise the format.
 #[allow(clippy::too_many_arguments)]
 pub fn import_audio(
     draft: &mut MediaLibraryDraft,
@@ -100,17 +110,17 @@ pub fn import_audio(
     details: &MediaDetails,
     sealer: &dyn MediaSealer,
     store: &mut dyn BlobStore,
-) -> Result<(), ImportError> {
-    if !audio_source_allowed(details.source.kind) {
-        return Err(ImportError::Action(ActionError::InvalidArgument(
-            AUDIO_SOURCE_REFUSED,
-        )));
-    }
+) -> Result<AudioImport, ImportError> {
     if bytes.len() as u64 > size_limit(MediaKind::Audio) {
         return Err(ImportError::TooLarge);
     }
-    let file = seal_file(bytes, sealer, store).map_err(ImportError::Seal)?;
+    let prepared = prepare_audio(bytes, mime, details.source.kind).map_err(ImportError::Prepare)?;
+    let file = seal_file(&prepared.bytes, sealer, store).map_err(ImportError::Seal)?;
     draft
-        .add_audio(id, &file, mime, duration_ms, details)
-        .map_err(ImportError::Action)
+        .add_audio(id, &file, &prepared.mime, duration_ms, details)
+        .map_err(ImportError::Action)?;
+    Ok(AudioImport {
+        stripped: prepared.stripped,
+        removed: prepared.removed,
+    })
 }

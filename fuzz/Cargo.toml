@@ -70,3 +70,10 @@ path = "fuzz_targets/media_strip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "svg_clean"
+path = "fuzz_targets/svg_clean.rs"
+test = false
+doc = false
+bench = false
