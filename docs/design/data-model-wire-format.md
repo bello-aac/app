@@ -34,7 +34,7 @@ The data model's [encoding table](data-model.md#encoding-published-states-and-ha
 | Data model structure | Encoding |
 | --- | --- |
 | Entity with a **#** column (page, cell, zone, event) | Map keyed by the **#** column |
-| Root of a published state, and the named maps inside it (`board`, `view`, `profile`, `partner`) | Map keyed by position: containers or fields in the order the data model writes them, numbered from 1 after leaving out `meta`. `meta` is not part of the state: the type and schema are fields 2 and 3 of the publish payload |
+| Root of a published state, and the named maps inside it (`board`, `view`, `profile`, `partner`) | Map keyed by position: containers or fields in the order the data model writes them, numbered from 1 after leaving out `meta` and draft-only containers and fields. `meta` is not part of the state: the type and schema are fields 2 and 3 of the publish payload |
 | Entity without a **#** column (template, preset) and small value structure | Map keyed by each field's 1-based position in the order the data model writes it. Draft-only fields are not counted |
 | Rect, Area, grid and zone sizes, zone placements | Fixed-length arrays |
 | Action | Array starting with the action's tag |
@@ -54,8 +54,6 @@ Every array in a published state is therefore non-empty, and no published state 
 id            = bstr .size 16      ; an entity or media Id
 author-id     = bstr .size 16      ; wire format author-id
 device-key-id = bstr .size 16      ; wire format device-id
-space-id      = bstr .size 16
-hash32        = bstr .size 32
 u32           = 0..4294967295
 colour        = u32                ; 0xRRGGBBAA
 lang          = tstr               ; BCP 47 language tag, section 9.3
@@ -107,15 +105,13 @@ In the Loro draft, Ids are 26-character base32 text; in published states they ar
 
 ## 3. Vocabulary state
 
-Root containers in data model order: `meta` (not in the state), `board`, `pages`, `zones`, `links`, `used_by`.
+Root containers in data model order: `meta` (not in the state), `board`, `pages`, `zones`, `links` and `used_by`. `links` and `used_by` are draft-only, as are `board.page_order` and Page `link`: a publish carries only what the communicator's screen needs, and authors' navigation aids (the page list, library links and "used by" labels) stay in the draft.
 
 ```cddl
 VocabularyState = {
   1: Board,
   ? 2: id-map<Page>,
   ? 3: id-map<Zone>,
-  ? 4: id-map<LibraryLink>,
-  ? 5: id-map<UsedBy>,
 }
 
 Board = {
@@ -123,8 +119,7 @@ Board = {
   ? 2: id,                         ; keyboard_page
   3: scheme,                       ; colour_scheme
   4: auto-return,
-  ? 5: [+ id],                     ; page_order, the authors' page list
-  ? 6: id-map<ColourScheme>,       ; schemes
+  ? 5: id-map<ColourScheme>,       ; schemes
 }
 
 ColourScheme = {
@@ -142,10 +137,9 @@ Page = {
   ? 7: id-map<[row: u32, col: u32]>, ; zones placed on this page
   ? 8: id-map<Cell>,               ; cells
   ? 9: id-map<ScanGroup>,
-  ? 10: id,                        ; link: a LibraryLink Id
-  ? 11: LocalText,                 ; description
-  ? 12: Provenance,                ; origin
-  ? 13: pairs<tstr, tstr>,         ; obf: unknown OBF fields as JSON text
+  ? 10: LocalText,                 ; description
+  ? 11: Provenance,                ; origin
+  ? 12: pairs<tstr, tstr>,         ; obf: unknown OBF fields as JSON text
 }
 page-kind = &(grid: 1, scene: 2)
 
@@ -214,26 +208,6 @@ Zone = {
   ? 5: Provenance,                 ; origin
 }
 zone-kind = &(shared: 1, activity: 2)
-
-; LibraryLink and UsedBy are provisional until chunk D11 builds library links.
-LibraryLink = {
-  1: LibraryRef,                   ; library
-  2: [+ id],                       ; pages: library page Ids
-  3: AdoptedPublish,               ; adopted
-}
-LibraryRef = {
-  1: space-id,
-  2: hash32,                       ; genesis entry hash
-  3: tstr,                         ; label
-}
-AdoptedPublish = {
-  1: hash32,                       ; envelope hash of the adopted publish
-  2: uint,                         ; log position (seq)
-  3: uint,                         ; publish counter
-}
-UsedBy = {
-  1: tstr,                         ; label
-}
 ```
 
 ## 4. Calendar state
@@ -604,13 +578,12 @@ Ranges written in the CDDL (grid sizes, durations, weekdays, percentages, settin
 
 Fields without `?` are required even when they have a product default: the publisher writes the value in effect. A field the data model marks "or null", and every LocalText, collection and list field, is optional.
 
-Three required fields hold a list or LocalText that a draft may leave empty. An empty one would be omitted and the publish would fail to decode, so the publisher checks them first, under rule 23 (phase P), in the chunk that builds each structure:
+Two required fields hold a list or LocalText that a draft may leave empty. An empty one would be omitted and the publish would fail to decode, so the publisher checks them first, under rule 23 (phase P), in the chunk that builds each structure:
 
 | Field | Chunk |
 | --- | --- |
 | InlineWordRef field 3, `label` | D5 and D8 |
 | Profile field 3, `languages` | D9 |
-| LibraryLink field 2, `pages` | D11 |
 
 ### 9.3 Text syntax
 
@@ -650,7 +623,7 @@ Grandfathered tags (`i-klingon`, `sgn-BE-FR`) are not accepted. Whether subtags 
 
 ## 10. Choices made here
 
-Points where `data-model.md` was silent, ambiguous or in need of a fix. Items 1 to 4, 6, 8, 11, 13, 14 and 15 also change `data-model.md` in the same pull request.
+Points where `data-model.md` was silent, ambiguous or in need of a fix. Items 1 to 4, 6, 8, 10, 11, 13, 14 and 15 also change `data-model.md`.
 
 1. **Markers in the deep value encoding.** The data model encoded a Loro map as an array of `[key, value]` pairs and a list as a plain array, so a map and a list of two-element arrays could share an encoding and a state hash. Maps are now `[1, key, value, ...]` and lists `[2, item, ...]` (section 7). This also brings every container down to one nesting level and removes the exception for empty arrays in the state hash input.
 2. **Nesting depth.** The data model estimated "about 15 of 16 levels" on the path calendar, overrides, patch, words, WordRef, image, crop. Counted exactly, that path is 9 levels in the published state; the deepest published paths are 11 levels, and the deepest state hash input path, which under the old mapping would have been exactly 16 (templates, items, words, WordRef, image, crop), is 9 (section 8).
@@ -661,7 +634,7 @@ Points where `data-model.md` was silent, ambiguous or in need of a fix. Items 1 
 7. **Enumerations that extend another list.** `scheme-or-inherit` and `auto-return-or-inherit` keep the base list's numbers and number `inherit` after them, so a value has the same code at every level.
 8. **Colour scheme colours.** The data model wrote `colours` as a list of `[pos, Colour]`. It is a mapping from part of speech to colour, so the draft now holds a map value `{pos: Colour}` and the published state a text-keyed collection, sorted and without duplicates.
 9. **Field types the data model leaves open.** WordForm `label` is required and `speak` optional, as for a cell; a step's `title` is LocalText, as for an event; a scan group's `name` is text and `order` an unsigned integer; VoiceChoice `voice` and `version` are text; zone sizes are 1 to 24, as for grids; a change's `announce_days` is 0 to 60, as for the view's; reminders are a list in the order written.
-10. **Fields published because the data model doesn't mark them draft-only:** `board.page_order`, `links` and `used_by`. **Provisional, awaiting a decision by the project lead** on whether they should be draft-only instead. If `links` becomes draft-only, Page field 10 (`link`, a LibraryLink Id) would refer to nothing in the published state and needs revisiting too. LibraryLink's exact shape is also provisional until chunk D11.
+10. **Navigation metadata is draft-only.** `board.page_order`, the `links` and `used_by` containers and Page `link` are marked draft-only in the data model, so a publish carries only what the communicator's screen needs. Draft-only fields take no position or number, so Board `schemes` is field 5 and Page `description`, `origin` and `obf` are fields 10 to 12. LibraryLink's shape is a draft matter for chunk D11, and rule 23 doesn't cover it.
 11. **Language tags** follow RFC 5646's `langtag` and `privateuse` grammar in canonical case, with no repeated variant or singleton (section 9.4), so `en-GB` and `en-gb` can't both be keys of one LocalText and each tag has one spelling. Grandfathered tags are refused.
 12. **Ranges are decode errors** (section 9.1), so a publish outside them fails rule 19 at decoding rather than after it.
 13. **The state hash's root map** holds exactly the document type's schema roots, so a root Loro created on access can't change the hash and raise a false snapshot alert (section 7.1).
