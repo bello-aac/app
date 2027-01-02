@@ -523,6 +523,91 @@ fn own_changes_survive_a_rebuild() {
     assert!(r.has_orphaned_own_changes());
 }
 
+/// What local storage keeps lets a restarted device reach the same state
+/// without importing hostile envelopes again (data model chunk D12).
+#[test]
+fn learned_faults_restored_after_a_restart_skip_the_import() {
+    let mut a = Device::new(1);
+    a.put("fine", 1);
+    let first = a.seal();
+    a.doc.get_map("evil").insert("k", 1).unwrap();
+    a.doc.commit();
+    let bad = a.seal();
+    a.put("after", 2);
+    let dependent = a.seal();
+    let all = [first.clone(), bad.clone(), dependent.clone()].concat();
+
+    let mut r = replica(CheckMode::Direct);
+    r.add(all.clone());
+    // Direct mode imported the bad envelope, found the fault and rebuilt.
+    assert_eq!(r.rebuilds(), 1);
+    let learned: Vec<_> = r.learned_faults().map(|(h, q)| (h, q.clone())).collect();
+    assert_eq!(
+        learned,
+        vec![(
+            bad[0].envelope_hash,
+            Quarantine::Roots(StateError::UnknownRoot)
+        )]
+    );
+
+    // After a restart: the stored faults come back before the envelopes.
+    let mut restarted = replica(CheckMode::Direct);
+    restarted.restore_learned_faults(learned.clone());
+    restarted.add(all.clone());
+    assert_eq!(restarted.rebuilds(), 0, "the bad envelope is not imported");
+    assert_eq!(hash(&restarted), hash(&r));
+    for c in &all {
+        assert_eq!(status(&restarted, c), status(&r, c));
+    }
+    assert_eq!(
+        restarted
+            .learned_faults()
+            .map(|(h, q)| (h, q.clone()))
+            .collect::<Vec<_>>(),
+        learned
+    );
+
+    // Restored after the envelopes were added (held, not imported yet),
+    // the fault applies too.
+    let mut late = replica(CheckMode::Direct);
+    late.add(bad.clone());
+    assert!(matches!(status(&late, &bad[0]), Status::Held { .. }));
+    late.restore_learned_faults(learned);
+    late.add([first.clone(), dependent.clone()].concat());
+    assert_eq!(late.rebuilds(), 0);
+    assert_eq!(status(&late, &bad[0]), status(&r, &bad[0]));
+}
+
+#[test]
+fn own_changes_restored_after_a_restart_come_back() {
+    for mode in MODES {
+        let changes = history();
+        let mut r = replica(mode);
+        r.add(changes.clone());
+        let mine = r.working().peer_id();
+        r.working().get_map("events").insert("mine", 9).unwrap();
+        r.working().commit();
+        // What local storage kept of the unsealed commit.
+        let own = r
+            .working()
+            .export(ExportMode::updates_in_range(vec![IdSpan::new(mine, 0, 1)]))
+            .unwrap();
+
+        // A restart: the own commit comes back before the envelopes, waits
+        // for what it built on, and applies once they are added.
+        let mut restarted = replica(mode);
+        restarted.restore_own_changes([own.clone()]);
+        assert!(restarted.has_orphaned_own_changes(), "{mode:?}");
+        assert_eq!(restarted.orphans(), std::slice::from_ref(&own));
+        restarted.add(changes.clone());
+        assert_eq!(hash(&restarted), hash(&r), "{mode:?}");
+        restarted.rebuild();
+        assert!(!restarted.has_orphaned_own_changes(), "{mode:?}");
+        assert_eq!(hash(&restarted), hash(&r), "{mode:?}");
+        assert!(restarted.orphans().is_empty());
+    }
+}
+
 #[test]
 fn lamport_values_in_a_blob_are_recomputed() {
     // A change whose blob claims a huge Lamport value, made with Loro's
