@@ -483,3 +483,52 @@ fn webp_keeps_animation_and_colour_only_where_valid() {
     with_anim[4..8].copy_from_slice(&size.to_le_bytes());
     assert_eq!(strip(&with_anim).unwrap().bytes, stripped);
 }
+
+// ----- Review round 2: ICC hardening -----
+
+#[test]
+fn png_icc_trailing_input_and_padding_are_rewritten() {
+    let clean = png(8, 8);
+    let mut padded = icc_profile();
+    padded.extend_from_slice(SECRET);
+    let mut data = b"ICC profile\0\0".to_vec();
+    data.extend(zlib(&padded));
+    // Bytes after the zlib stream.
+    data.extend_from_slice(SECRET);
+    let mut f = clean[..33].to_vec();
+    f.extend(png_chunk(b"iCCP", &data));
+    f.extend_from_slice(&clean[33..]);
+    let out = strip(&f).unwrap().bytes;
+    assert!(!contains(&out, SECRET));
+    let at = out.windows(4).position(|w| w == b"iCCP").unwrap();
+    let len = u32::from_be_bytes(out[at - 4..at].try_into().unwrap()) as usize;
+    let profile = unzlib(&out[at + 4 + 13..at + 4 + len]);
+    assert_eq!(profile.len(), icc_profile().len());
+    assert!(is_clean(&out));
+}
+
+#[test]
+fn webp_icc_is_cut_to_its_declared_size() {
+    let clean = webp(8, 8);
+    let ext = strip(&webp_with_metadata(&clean, 8, 8, None))
+        .unwrap()
+        .bytes;
+    // Rebuild with a profile padded past its declared size.
+    let mut padded = icc_profile();
+    padded.extend_from_slice(SECRET);
+    let at = ext.windows(4).position(|w| w == b"ICCP").unwrap();
+    let len = u32::from_le_bytes(ext[at + 4..at + 8].try_into().unwrap()) as usize;
+    let mut f = ext[..at].to_vec();
+    f.extend_from_slice(b"ICCP");
+    f.extend_from_slice(&(padded.len() as u32).to_le_bytes());
+    f.extend_from_slice(&padded);
+    if padded.len() % 2 == 1 {
+        f.push(0);
+    }
+    f.extend_from_slice(&ext[at + 8 + len + (len & 1)..]);
+    let size = (f.len() - 8) as u32;
+    f[4..8].copy_from_slice(&size.to_le_bytes());
+    let out = strip(&f).unwrap().bytes;
+    assert!(!contains(&out, SECRET));
+    assert_eq!(out, ext);
+}

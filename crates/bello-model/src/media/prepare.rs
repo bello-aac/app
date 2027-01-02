@@ -58,7 +58,15 @@ pub const MAX_DIMENSION: u32 = 16_384;
 /// The most pixels the core decodes: 50 megapixels, enough for a 48
 /// megapixel phone photo. Decoded as 8-bit RGBA that is 200 MB, and a
 /// rendition and a thumbnail add little, so a phone with 3 GB of memory
-/// copes; anything larger is refused rather than risk the app being killed.
+/// copes; anything larger is refused with [`PrepareError::TooManyPixels`]
+/// rather than risk the app being killed.
+///
+/// The app doesn't leave the family stuck there: on `TooManyPixels` it asks
+/// the platform for a downscaled decode (Apple's ImageIO and Android's
+/// ImageDecoder both decode straight to a smaller size, without holding the
+/// full image), encodes that to PNG or JPEG, and imports the result, which
+/// the core then treats as any other file. The author is told the photo was
+/// stored as a smaller, re-encoded copy, as for the re-encode fallback.
 pub const MAX_PIXELS: u64 = 50_000_000;
 
 /// The most memory a decoder may allocate.

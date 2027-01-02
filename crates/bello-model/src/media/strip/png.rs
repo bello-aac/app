@@ -50,15 +50,21 @@ fn iccp(data: &[u8]) -> Result<Option<Vec<u8>>, StripError> {
         return Err(StripError::Malformed);
     }
     let mut profile = Vec::new();
-    ZlibDecoder::new(compressed)
+    let mut decoder = ZlibDecoder::new(compressed);
+    (&mut decoder)
         .take(MAX_ICC + 1)
         .read_to_end(&mut profile)
         .map_err(|_| StripError::Malformed)?;
     if profile.len() as u64 > MAX_ICC {
         return Err(StripError::Malformed);
     }
+    // Bytes after the zlib stream are rewritten away.
+    let consumed_all = decoder.total_in() == compressed.len() as u64;
     let scrubbed = icc::scrub(&mut profile)?;
-    if !scrubbed && name == ICC_NAME {
+    let declared = icc::declared_len(&profile)?;
+    let cut = declared != profile.len();
+    profile.truncate(declared);
+    if !scrubbed && !cut && consumed_all && name == ICC_NAME {
         return Ok(None);
     }
     let mut out = ICC_NAME.to_vec();

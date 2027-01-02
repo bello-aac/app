@@ -35,6 +35,14 @@
 //! from other items, `infe` versions before 2, references or groups with
 //! extra data, item data shared between an image and metadata, and more than
 //! [`MAX_EXTENTS`] extents.
+//!
+//! **Residual risk.** Allowed boxes are kept whole, so bytes a crafted file
+//! puts after a box's defined fields (inside `ispe`, `pixi`, `auxC` and the
+//! like), and SEI messages in an `hvcC` parameter-set array, survive. Camera
+//! and phone files don't carry metadata there; closing these covert channels
+//! would mean parsing every property exactly, which stripping doesn't
+//! attempt. The same holds for ICC tags other than those [`super::icc`]
+//! empties.
 
 use std::collections::{BTreeSet, HashMap};
 

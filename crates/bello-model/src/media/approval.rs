@@ -22,10 +22,12 @@
 //!
 //! **The marking can't be removed either.** An editor could otherwise make
 //! an unapproved AI image look like an ordinary one by deleting its `ai`
-//! field or rewriting its `source`. Both are written once, when the item is
-//! added, and never again, so an item whose `source` was written more than
-//! once or by another device, or whose `ai` was written at all when it has
-//! none now, is [`Approval::Unverifiable`] and blocks a publish. An editor
+//! field, rewriting its `source`, or replacing the whole item with a fresh
+//! container. The container is inserted once and `source` written once, when
+//! the item is added, and never again, so an item whose container was
+//! inserted more than once, whose `source` was written more than once or by
+//! another device, or whose `ai` was written at all when it has none now, is
+//! [`Approval::Unverifiable`] and blocks a publish. An editor
 //! who imports AI pixels with source "file" in the first place is a stated
 //! limitation: the core can't tell where pixels came from.
 //!
@@ -181,9 +183,10 @@ fn target(c: &ContainerID, key: &str) -> Target {
     (c.clone(), key.to_string())
 }
 
-/// True if the item's AI marking is as it was added: `source` was written
-/// once, by the device that added the item, after creating it, and `ai`
-/// was never written if it is absent now. An editor who removed `ai` or
+/// True if the item's AI marking is as it was added: its container was
+/// inserted into `items` once and never replaced, `source` was written once,
+/// by the device that added the item, after creating it, and `ai` was never
+/// written if it is absent now. An editor who removed `ai` or
 /// changed `source` to make an AI image look like an ordinary one is caught
 /// here. (An editor who imports AI pixels with source "file" in the first
 /// place is not: the core can't tell where pixels came from.)
@@ -193,8 +196,11 @@ fn marking_intact(
     c: &ContainerID,
     ai_now: bool,
 ) -> bool {
-    let Some(creation) = writes.get(created).and_then(|w| winner(w)) else {
-        return false;
+    // The item's container was inserted once and never replaced: replacing
+    // it would give a fresh container whose `source` and `ai` look untouched.
+    let creation = match writes.get(created).map(Vec::as_slice) {
+        Some([w]) if matches!(w.value, Some(LoroValue::Container(_))) => w,
+        _ => return false,
     };
     let source_ok = match writes.get(&target(c, "source")).map(Vec::as_slice) {
         Some([w]) => {

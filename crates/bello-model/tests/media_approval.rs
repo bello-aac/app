@@ -257,6 +257,48 @@ fn removing_the_marking_is_caught() {
 }
 
 #[test]
+fn replacing_the_item_container_is_caught() {
+    // The editor replaces the AI item with a fresh container holding every
+    // field but `ai`, with source "file": a new creation, a single source
+    // write by the same device, and no `ai` write in the new container.
+    let (mut p, mut e, image) = setup();
+    let old = item_map(&e, image.original);
+    let mut fields = Vec::new();
+    old.for_each(|k, v| {
+        if let ValueOrContainer::Value(v) = v
+            && k != "ai"
+            && k != "source"
+        {
+            fields.push((k.to_string(), v));
+        }
+    });
+    let fresh = e
+        .doc()
+        .get_map("items")
+        .insert_container(&image.original.to_base32(), LoroMap::new())
+        .unwrap();
+    fresh.insert_container("alt", LoroMap::new()).unwrap();
+    for (k, v) in fields {
+        fresh.insert(&k, v).unwrap();
+    }
+    let source = LoroValue::Map(LoroMapValue::from(vec![(
+        "kind".to_string(),
+        LoroValue::from("file"),
+    )]));
+    fresh.insert("source", source).unwrap();
+    e.doc().commit();
+    e.refresh().unwrap();
+    sync(&mut p, &mut e);
+    assert_eq!(p.model().items[&image.original].ai, None);
+    assert_eq!(status(&p, image.original), Approval::Unverifiable);
+    let v = p.publish_check(&BTreeSet::from([image.original]), &Log);
+    assert_eq!(
+        v.iter().map(|x| x.invariant).collect::<Vec<_>>(),
+        vec!["ai-approved"]
+    );
+}
+
+#[test]
 fn approving_again_after_a_content_change_uses_the_new_approval() {
     let (mut p, mut e, image) = setup();
     p.approve_ai(&[image.original]).unwrap();

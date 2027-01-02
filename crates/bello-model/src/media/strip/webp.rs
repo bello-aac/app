@@ -150,7 +150,11 @@ pub(super) fn strip(
             b"ANIM" if extended && c.data.len() == ANIM_LEN => body.extend_from_slice(c.raw),
             b"ICCP" if extended => {
                 let mut profile = c.data.to_vec();
-                if icc::scrub(&mut profile)? {
+                let scrubbed = icc::scrub(&mut profile)?;
+                let declared = icc::declared_len(&profile)?;
+                let cut = declared != profile.len();
+                profile.truncate(declared);
+                if scrubbed || cut {
                     removed.insert(Removed::Vendor);
                     push_chunk(&mut body, b"ICCP", &profile)?;
                 } else {
