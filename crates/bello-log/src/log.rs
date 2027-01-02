@@ -182,6 +182,14 @@ pub enum Alert {
         /// The entry's seq.
         seq: u64,
     },
+    /// This device joined through a key history chain that passed over
+    /// these epochs. It can't check the entries that started them, so it
+    /// acts on nothing until a user confirms its view with another member's
+    /// verdict digest (encryption.md, receiving epoch keys, rule 7).
+    JoinNeedsConfirmation {
+        /// The epochs the chain passed over.
+        passed_over: Vec<u64>,
+    },
     /// A membership change every admin device shows.
     Notice {
         /// The entry's seq.
@@ -857,6 +865,30 @@ impl MembershipLog {
             wrap_recipients: outcome.wraps.map(|w| w.into_iter().collect()),
             wrap_keys: outcome.wrap_keys,
         })
+    }
+
+    /// The verdict digest at the head (`bello/verdicts/v1`): a hash over
+    /// the head and whether each entry was valid, a no-op by a non-member
+    /// signer, or a no-op invalid by a member. Two devices with the same log
+    /// and the same verdicts have the same digest; the reasons don't count.
+    /// `None` before genesis.
+    pub fn verdict_digest(&self) -> Option<Hash32> {
+        let (seq, hash) = self.head()?;
+        let verdicts: Vec<u8> = self
+            .entries
+            .iter()
+            .map(|e| match e.status {
+                EntryStatus::Valid => 1,
+                EntryStatus::NonMemberSigner => 2,
+                EntryStatus::InvalidByMember(_) => 3,
+            })
+            .collect();
+        Some(bello_crypto::hash::verdict_digest(
+            &CryptoSpaceId(self.space_id),
+            seq,
+            &hash,
+            &verdicts,
+        ))
     }
 
     /// The flag each member device should have on the server's list.

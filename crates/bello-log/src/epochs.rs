@@ -12,6 +12,11 @@
 //! - [`Keyring::envelope_keys`] is the real [`EpochKeys`] for opening and
 //!   sealing envelopes: it offers a key only once the log has verified, in
 //!   sequence, everything the key depends on (rule 5, provisional keys).
+//! - A joining device trusts the chain it walks. If the chain passed over
+//!   any epoch, the device can't check the entries that started them, so it
+//!   alerts and acts on nothing until [`Keyring::confirm_join`] matches
+//!   another member's verdict digest (rule 7; a stated limitation in the
+//!   threat model).
 //! - [`build_entry`] builds the next entry for a body: a fresh epoch key
 //!   when the entry starts an epoch (never stored; the signer reads it back
 //!   from its own wrap once the entry is accepted), the key history link,
@@ -31,7 +36,7 @@ use bello_envelope::EpochKeys;
 
 use crate::body::{EntryType, KeyHistoryLink, LogBody};
 use crate::entry::{BuildError, EntryDraft, build_wraps, decode_wraps, open_body, wrap_info};
-use crate::log::{Arrival, EntryStatus, MembershipLog, Rejection};
+use crate::log::{Alert, Arrival, EntryStatus, MembershipLog, Rejection};
 use crate::membership::Membership;
 use crate::validate::Invalid;
 use crate::wire::{DeviceId, Hash32, KeyId, LogEntry, SpaceId};
@@ -153,6 +158,40 @@ pub enum JoinError {
         /// The epoch whose link couldn't be followed.
         epoch: u64,
     },
+    /// [`Keyring::retry_join`] was called although the join hasn't failed.
+    NotFailed,
+}
+
+/// Where a device stands in joining (encryption.md, receiving epoch keys,
+/// rules 5 and 7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinState {
+    /// The log hasn't verified the entry holding the first wrap yet (or no
+    /// wrap has been seen).
+    Pending,
+    /// The entry holding the first wrap was verified and is a no-op: the
+    /// device is not a member. See [`Keyring::retry_join`].
+    Failed,
+    /// The device is a member by its own log, but its key history chain
+    /// passed over these epochs, whose entries it can't check. It acts on
+    /// nothing until [`Keyring::confirm_join`] succeeds.
+    NeedsConfirmation {
+        /// The epochs the chain passed over.
+        passed_over: Vec<u64>,
+    },
+    /// The device is a member and acts as one.
+    Joined,
+}
+
+/// Why [`Keyring::confirm_join`] didn't confirm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmError {
+    /// The entry holding the first wrap isn't verified and valid yet.
+    NotJoined,
+    /// The other member's verdict digest differs: the two devices classify
+    /// the log differently (or stand at different heads). The device stays
+    /// unconfirmed; the app tells the user to ask an admin.
+    Mismatch,
 }
 
 /// Where a joining device's keys come from.
@@ -186,6 +225,7 @@ pub struct Keyring {
     faults: BTreeMap<Hash32, WrapFault>,
     skipped: BTreeSet<u64>,
     first_wrap: Option<(u64, Hash32)>,
+    confirmed: bool,
 }
 
 impl core::fmt::Debug for Keyring {
@@ -199,6 +239,7 @@ impl core::fmt::Debug for Keyring {
             .field("faults", &self.faults.len())
             .field("skipped", &self.skipped)
             .field("first_wrap", &self.first_wrap.map(|(s, _)| s))
+            .field("confirmed", &self.confirmed)
             .finish_non_exhaustive()
     }
 }
@@ -214,6 +255,7 @@ impl Keyring {
             faults: BTreeMap::new(),
             skipped: BTreeSet::new(),
             first_wrap: None,
+            confirmed: false,
         }
     }
 
@@ -271,7 +313,9 @@ impl Keyring {
         }
     }
 
-    /// Opens this device's wrap in `entry`, then appends it to `log`.
+    /// Opens this device's wrap in `entry`, then appends it to `log`. Once
+    /// the log verifies the entry holding the first wrap, a join whose chain
+    /// passed over epochs raises [`Alert::JoinNeedsConfirmation`] (once).
     pub fn append(
         &mut self,
         log: &mut MembershipLog,
@@ -280,7 +324,11 @@ impl Keyring {
         kem: &KemPrivateKey,
     ) -> Result<EntryStatus, Rejection> {
         self.receive(&entry, kem);
-        log.append(entry, arrival, self)
+        let status = log.append(entry, arrival, self)?;
+        if let JoinState::NeedsConfirmation { passed_over } = self.join_state(log) {
+            log.raise_once(Alert::JoinNeedsConfirmation { passed_over });
+        }
+        Ok(status)
     }
 
     /// For a joining device: finds the first entry in `served` (the served
@@ -293,9 +341,47 @@ impl Keyring {
         served: &[LogEntry],
         kem: &KemPrivateKey,
     ) -> Result<JoinStart, JoinError> {
+        self.join_from(served, kem, 0)
+    }
+
+    /// After a failed join ([`JoinState::Failed`]): forgets every key, fault
+    /// and passed-over epoch, and joins again from the next entry after the
+    /// failed one with a wrap addressed to this device (an admin can add the
+    /// same device keys again, since a no-op claimed none of them). The
+    /// device must verify the log afresh, from genesis, with a new
+    /// [`MembershipLog`]: what it classified under the old chain can't be
+    /// trusted. With no later wrap yet, nothing changes and the result is
+    /// [`JoinError::NoWrap`]; the device waits, or pairs again with new keys.
+    pub fn retry_join(
+        &mut self,
+        served: &[LogEntry],
+        kem: &KemPrivateKey,
+        log: &MembershipLog,
+    ) -> Result<JoinStart, JoinError> {
+        let failed = match (self.join_state(log), self.first_wrap) {
+            (JoinState::Failed, Some((seq, _))) => seq,
+            _ => return Err(JoinError::NotFailed),
+        };
+        // Nothing is forgotten until there is a wrap to join from.
+        if !served
+            .iter()
+            .any(|e| e.header.seq > failed && has_wrap(e, &self.recipient))
+        {
+            return Err(JoinError::NoWrap);
+        }
+        *self = Keyring::new(self.space_id, self.recipient);
+        self.join_from(served, kem, failed + 1)
+    }
+
+    fn join_from(
+        &mut self,
+        served: &[LogEntry],
+        kem: &KemPrivateKey,
+        from_seq: u64,
+    ) -> Result<JoinStart, JoinError> {
         let entry = served
             .iter()
-            .find(|e| has_wrap(e, &self.recipient))
+            .find(|e| e.header.seq >= from_seq && has_wrap(e, &self.recipient))
             .ok_or(JoinError::NoWrap)?;
         let h = &entry.header;
         match self.receive(entry, kem) {
@@ -355,25 +441,59 @@ impl Keyring {
 
     /// Whether this device's join failed: the log verified the entry holding
     /// its first wrap and found it a no-op, so the device is not a member.
-    /// It should discard the keyring and tell the user.
+    /// It tells the user, and joins again from its next wrap
+    /// ([`Keyring::retry_join`]) or pairs again.
     pub fn join_failed(&self, log: &MembershipLog) -> bool {
-        match self.first_wrap {
-            Some((seq, hash)) => log
-                .entries()
-                .get(seq as usize)
-                .is_some_and(|e| e.hash != hash || e.status != EntryStatus::Valid),
-            None => false,
+        self.join_state(log) == JoinState::Failed
+    }
+
+    /// The epochs the key history chain passed over when this device joined:
+    /// started, by its chain, by no-op entries it can't check.
+    pub fn passed_over(&self) -> &BTreeSet<u64> {
+        &self.skipped
+    }
+
+    /// Where this device stands in joining, by `log`.
+    pub fn join_state(&self, log: &MembershipLog) -> JoinState {
+        let Some((seq, hash)) = self.first_wrap else {
+            return JoinState::Pending;
+        };
+        match log.entries().get(seq as usize) {
+            None => JoinState::Pending,
+            Some(e) if e.hash != hash || e.status != EntryStatus::Valid => JoinState::Failed,
+            Some(_) if !self.skipped.is_empty() && !self.confirmed => {
+                JoinState::NeedsConfirmation {
+                    passed_over: self.skipped.iter().copied().collect(),
+                }
+            }
+            Some(_) => JoinState::Joined,
         }
     }
 
-    /// Whether the entry holding this device's first wrap is verified and
-    /// valid.
-    fn joined(&self, log: &MembershipLog) -> bool {
-        self.first_wrap.is_some_and(|(seq, hash)| {
-            log.entries()
-                .get(seq as usize)
-                .is_some_and(|e| e.hash == hash && e.status == EntryStatus::Valid)
-        })
+    /// Confirms a join whose chain passed over epochs, with the verdict
+    /// digest of a second member's device at the same head
+    /// ([`MembershipLog::verdict_digest`], carried by the "check this device
+    /// is up to date" scan). Equal digests mean both devices classified
+    /// every entry alike, so this device's membership is the other's.
+    pub fn confirm_join(
+        &mut self,
+        log: &MembershipLog,
+        other_digest: &Hash32,
+    ) -> Result<(), ConfirmError> {
+        if matches!(self.join_state(log), JoinState::Pending | JoinState::Failed) {
+            return Err(ConfirmError::NotJoined);
+        }
+        if log.verdict_digest().as_ref() != Some(other_digest) {
+            return Err(ConfirmError::Mismatch);
+        }
+        self.confirmed = true;
+        Ok(())
+    }
+
+    /// Whether the device may act at all (rule 5): the anchored head is
+    /// reached and the join is complete and, if need be, confirmed.
+    fn ready(&self, log: &MembershipLog) -> bool {
+        log.anchored_head_reached() && self.join_state(log) == JoinState::Joined
     }
 
     /// The keys usable for envelopes, opening and sealing (encryption.md,
@@ -397,8 +517,12 @@ impl Keyring {
     }
 
     /// The key history link a new epoch must carry at the log's head: the
-    /// last valid epoch and its key.
+    /// last valid epoch and its key. `None` unless the device may act
+    /// (rule 5).
     pub fn link(&self, log: &MembershipLog) -> Option<KeyHistoryLink> {
+        if !self.ready(log) {
+            return None;
+        }
         let last = log.membership().last_valid_epoch?;
         let held = self.keys.get(&(last.epoch, last.key_id))?;
         Some(KeyHistoryLink {
@@ -432,8 +556,9 @@ impl LogKeys for Keyring {
 /// epoch is offered only if the log has reached its anchored head, has
 /// verified in sequence and found valid the entry holding this device's
 /// first wrap, the entry the key came from, and the entry that started the
-/// epoch (with the key's commitment). Keys from later entries are
-/// provisional: they decrypt log bodies and nothing else.
+/// epoch (with the key's commitment), and, if the chain passed over epochs,
+/// the join is confirmed. Other keys are provisional: they decrypt log
+/// bodies and nothing else.
 pub struct EnvelopeKeys<'a> {
     keyring: &'a Keyring,
     log: &'a MembershipLog,
@@ -442,7 +567,7 @@ pub struct EnvelopeKeys<'a> {
 impl EpochKeys for EnvelopeKeys<'_> {
     fn epoch_key(&self, epoch: u64) -> Option<EpochKey> {
         let log = self.log;
-        if !log.anchored_head_reached() || !self.keyring.joined(log) {
+        if !self.keyring.ready(log) {
             return None;
         }
         let commitment = log.history().epochs.iter().find_map(|(_, e)| match e {
@@ -513,6 +638,10 @@ pub enum BuildFailure {
     /// This device holds no usable key for the current epoch or for the key
     /// history link.
     NoKey,
+    /// This device may not act yet (rule 5): the anchored head isn't
+    /// reached, its own addition isn't verified and valid, or a join whose
+    /// chain passed over epochs isn't confirmed.
+    NotReady,
     /// Encoding, size or a primitive failed.
     Build(BuildError),
 }
@@ -527,8 +656,11 @@ impl From<Invalid> for BuildFailure {
 /// with `signing_key` (its log signing key, or the recovery key), at the
 /// log's head.
 ///
-/// - The key history link, if the body can start an epoch and carries none,
-///   is filled in with the last valid epoch's key.
+/// - Nothing is built until the device may act (rule 5), except the
+///   genesis entry of a new space.
+/// - The key history link, if the body can start an epoch, is always set
+///   to the last valid epoch's key at the head, replacing any link the body
+///   carried, so a rebuild can't keep a stale one.
 /// - The body is re-validated at the head ([`MembershipLog::prepare`]); an
 ///   error means drop the entry.
 /// - An entry starting an epoch gets a fresh key from the operating
@@ -545,9 +677,10 @@ pub fn build_entry(
     signing_key: &SigningKey,
     mut body: LogBody,
 ) -> Result<LogEntry, BuildFailure> {
-    if let Some(slot) = link_slot(&mut body, log.membership())
-        && slot.is_none()
-    {
+    if !log.is_empty() && !keyring.ready(log) {
+        return Err(BuildFailure::NotReady);
+    }
+    if let Some(slot) = link_slot(&mut body, log.membership()) {
         *slot = Some(keyring.link(log).ok_or(BuildFailure::NoKey)?);
     }
     let p = log.prepare(signer, &body)?;

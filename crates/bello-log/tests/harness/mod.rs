@@ -26,7 +26,7 @@ use bello_envelope::EpochKeys;
 use bello_envelope::memory::MemoryEpochKeys;
 use bello_envelope::{Envelope, Kind, LogPosition, SealParams, seal};
 use bello_log::accept::{EnvelopeSet, Evaluation, evaluate};
-use bello_log::epochs::{BuildFailure, open_wrap};
+use bello_log::epochs::{BuildFailure, JoinState, open_wrap};
 use bello_log::rules::RuleError;
 use bello_log::wire::{DeviceId, Flag, LogEntry};
 use bello_log::{Alert, Arrival, EntryStatus, Keyring, MembershipLog, Rejection, build_entry};
@@ -74,8 +74,27 @@ impl Net {
 
     /// Adds a node for `dev` (already added to the log, or the creator): it
     /// walks the key history chain from its first wrap, then verifies the
-    /// log from genesis.
+    /// log from genesis. If its chain passed over epochs, its user confirms
+    /// the join with the admin's device (the "check this device is up to
+    /// date" scan), as the app would ask.
     pub fn join(&mut self, name: &'static str, dev: Dev) {
+        self.join_unconfirmed(name, dev);
+        if matches!(
+            self.node(name).keyring.join_state(&self.node(name).log),
+            JoinState::NeedsConfirmation { .. }
+        ) {
+            self.sync("admin");
+            let digest = self.node("admin").log.verdict_digest().unwrap();
+            let node = self.node_mut(name);
+            node.keyring
+                .confirm_join(&node.log, &digest)
+                .expect("the admin's device classifies the log alike");
+        }
+    }
+
+    /// As [`Net::join`], leaving a join whose chain passed over epochs
+    /// unconfirmed.
+    pub fn join_unconfirmed(&mut self, name: &'static str, dev: Dev) {
         let mut log = MembershipLog::new(self.world.space);
         log.set_own_device(dev.id());
         let mut keyring = Keyring::new(self.world.space, dev.kem_id());

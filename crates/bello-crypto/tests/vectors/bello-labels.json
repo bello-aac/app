@@ -319,6 +319,10 @@
    {
     "name": "bello/state/v1",
     "hash": "ce0d873f9529598a03b3fbaf034fad0a4d8423bce2144ad8f6e22be813f7e5f9"
+   },
+   {
+    "name": "bello/verdicts/v1",
+    "hash": "a33df90a2e2cdc611e0d916b40eb670ce4c8f69bbcf61a177d750e80a6eec57b"
    }
   ]
  }

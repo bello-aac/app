@@ -19,10 +19,12 @@ use bello_log::epochs::{
     BuildFailure, JoinError, LogKeys, Received, WrapFault, needs_rotation, open_wrap,
     rotate_if_needed,
 };
+use bello_log::epochs::{ConfirmError, JoinState};
 use bello_log::rules::RuleError;
 use bello_log::wire::{AccessOp, KeyId, LogEntry};
 use bello_log::{
     Alert, Anchor, Arrival, EntryStatus, Forgery, Invalid, Keyring, MembershipLog, Rejection,
+    build_entry,
 };
 use common::*;
 use harness::*;
@@ -256,13 +258,43 @@ fn a_joining_device_passes_over_an_epoch_a_no_op_started() {
     assert_eq!(repair_entry.header.body_epoch, 2);
 
     // A device joining now never gets epoch 1's key: the chain links epoch 2
-    // to epoch 0. It still classifies the no-op entry as a no-op.
+    // to epoch 0. It classifies the no-op entry as a no-op, but can't check
+    // it, so it alerts and acts on nothing until its user confirms.
     let newcomer = Dev::author();
-    net.act("admin", add_author(random(), Role::Viewer, &newcomer));
-    net.join("newcomer", newcomer);
+    net.act("admin", add_author(random(), Role::Editor, &newcomer));
+    net.join_unconfirmed("newcomer", newcomer);
     let n = net.node("newcomer");
     assert_eq!(n.keyring.epochs(), [0, 2].into());
     assert!(n.keyring.skipped(1));
+    assert_eq!(n.keyring.passed_over(), &[1].into());
+    assert_eq!(
+        n.keyring.join_state(&n.log),
+        JoinState::NeedsConfirmation {
+            passed_over: vec![1]
+        }
+    );
+    assert!(n.keyring.envelope_keys(&n.log).epoch_key(2).is_none());
+    assert!(n.keyring.sealing_key(&n.log).is_none());
+    assert_eq!(
+        net.build("newcomer", LogBody::new(EntryType::Rotate)).err(),
+        Some(BuildFailure::NotReady)
+    );
+    let alerts = net.alerts("newcomer");
+    assert_eq!(
+        alerts
+            .iter()
+            .filter(|a| matches!(a, Alert::JoinNeedsConfirmation { .. }))
+            .count(),
+        1
+    );
+    // Its user compares the verdict digest with the admin's device: they
+    // match, and the device acts as a member.
+    let digest = net.node("admin").log.verdict_digest().unwrap();
+    let n = net.node_mut("newcomer");
+    n.keyring.confirm_join(&n.log, &digest).unwrap();
+    assert_eq!(n.keyring.join_state(&n.log), JoinState::Joined);
+    assert!(n.keyring.sealing_key(&n.log).is_some());
+    let n = net.node("newcomer");
     assert_eq!(
         n.log.entries()[seq as usize].status,
         EntryStatus::InvalidByMember(Invalid::Unreadable)
@@ -605,6 +637,12 @@ fn a_rebuilt_entry_gets_a_fresh_key_and_a_current_link() {
     let first = net.build("admin", remove.clone()).unwrap();
     net.act("admin", LogBody::new(EntryType::Rotate));
     assert_eq!(net.submit("admin", first.clone()), Err(RuleError::Conflict));
+    // The body still carries the link the first build needed (epoch 0);
+    // the rebuild replaces it instead of keeping a stale one.
+    remove.key_link = Some(bello_log::body::KeyHistoryLink {
+        epoch: 0,
+        key: bello_crypto::Zeroizing::new(net.world.keys[&0]),
+    });
     let rebuilt = net.build("admin", remove).unwrap();
     assert_eq!(rebuilt.header.seq, first.header.seq + 1);
     assert_eq!(rebuilt.header.body_epoch, 2);
@@ -669,6 +707,18 @@ fn keys_after_the_anchored_head_are_provisional() {
     assert!(keyring.epochs().contains(&0));
     assert!(keyring.envelope_keys(&log).epoch_key(0).is_none());
     assert!(keyring.sealing_key(&log).is_none());
+    assert!(keyring.link(&log).is_none());
+    assert_eq!(
+        build_entry(
+            &log,
+            &keyring,
+            invitee.id(),
+            invitee.signer(),
+            LogBody::new(EntryType::Rotate)
+        )
+        .err(),
+        Some(BuildFailure::NotReady)
+    );
     // Once its own addition is verified, the key is usable.
     for (e, t) in &net.world.served[anchor_head.0 as usize + 1..] {
         let arrival = Arrival {
@@ -743,6 +793,182 @@ fn a_device_added_by_an_invalid_entry_is_not_a_member_and_gets_no_keys() {
     }
     assert!(keyring.join_failed(&log));
     assert!(keyring.envelope_keys(&log).epoch_key(0).is_none());
+    assert_eq!(
+        keyring.retry_join(&served, &stranger.kem_private, &log),
+        Err(JoinError::NoWrap)
+    );
+
+    // The admin repairs (removing the viewer's device and the stranger's
+    // stray key) and then adds the same device keys properly: a no-op
+    // claimed none of them. The stranger joins again from that wrap and
+    // verifies the log afresh.
+    let plan = net.node("admin").log.pending_repairs().remove(0);
+    assert_eq!(plan.strays, vec![stranger.id()]);
+    let mut removed = vec![plan.remove, stranger.id()];
+    removed.sort();
+    let mut repair = LogBody::new(EntryType::Remove);
+    repair.cuts = Some(cuts(&removed));
+    repair.removed = Some(removed);
+    assert_eq!(net.act("admin", repair), EntryStatus::Valid);
+    assert_eq!(
+        net.act("admin", add_author(random(), Role::Editor, &stranger)),
+        EntryStatus::Valid
+    );
+    let served: Vec<LogEntry> = net.world.served.iter().map(|(e, _)| e.clone()).collect();
+    let start = keyring
+        .retry_join(&served, &stranger.kem_private, &log)
+        .unwrap();
+    assert_eq!(start.seq, net.world.served.len() as u64 - 1);
+    let mut fresh = MembershipLog::new(net.world.space);
+    for (e, t) in &net.world.served {
+        let arrival = Arrival {
+            received_at: *t,
+            local_time: None,
+        };
+        keyring
+            .append(&mut fresh, e.clone(), arrival, &stranger.kem_private)
+            .unwrap();
+    }
+    assert_eq!(keyring.join_state(&fresh), JoinState::Joined);
+    assert!(keyring.sealing_key(&fresh).is_some());
+    assert_eq!(fresh.membership(), net.node("admin").log.membership());
+}
+
+/// A stated limitation (encryption.md, receiving epoch keys, rules 4 and 7;
+/// threat model): a joining device trusts the key history chain from its
+/// first wrap. An admin signs a rotate whose link skips a valid removal and
+/// adds a device under it. Every other device finds the rotate and the
+/// addition invalid; the new device finds the removal unreadable, itself a
+/// member and the removed device still one. It alerts and acts on nothing,
+/// and the verdict digest of an honest member doesn't match, so it never
+/// confirms, never seals a key the removed device holds, and opens nothing.
+#[test]
+fn a_chain_that_skips_a_valid_epoch_misleads_a_joiner_until_it_confirms() {
+    use bello_log::body::KeyHistoryLink;
+    let mut net = family();
+    // Epoch 1: a valid removal of the viewer.
+    let viewer = net.node("viewer").id();
+    let mut rm = LogBody::new(EntryType::Remove);
+    rm.removed = Some(vec![viewer]);
+    rm.cuts = Some(cuts(&[viewer]));
+    assert_eq!(net.act("admin", rm), EntryStatus::Valid);
+    let rm_seq = net.world.served.len() as u64 - 1;
+    // Epoch 2: a rotate whose link passes over epoch 1 (it names epoch 0),
+    // wrapped to everyone including the removed viewer.
+    let k0 = net.world.keys[&0];
+    let mut rot = LogBody::new(EntryType::Rotate);
+    rot.key_link = Some(KeyHistoryLink {
+        epoch: 0,
+        key: bello_crypto::Zeroizing::new(k0),
+    });
+    let key2 = EpochKey::generate().unwrap();
+    let mut recipients = every_device(&net);
+    let v = &net.node("viewer").dev;
+    recipients.push((v.kem_id(), v.kem.clone()));
+    recipients.sort_by_key(|(id, _)| *id);
+    let e = signed_with_wraps(
+        &net,
+        &net.node("admin").dev,
+        rot,
+        &key2,
+        &recipients,
+        |_| {},
+    );
+    let rot_seq = e.header.seq;
+    assert_eq!(
+        serve(&mut net, e, &key2),
+        EntryStatus::InvalidByMember(Invalid::Wraps)
+    );
+    // The same admin adds a victim under epoch 2.
+    let victim = Dev::author();
+    let mut d = net
+        .world
+        .draft(false, add_author(random(), Role::Editor, &victim));
+    assert_eq!(d.body_epoch, 2);
+    d.ops = vec![AccessOp::Add(bello_log::wire::AddOp {
+        content: victim.content.verifying_key().to_bytes(),
+        log: victim.log.as_ref().map(|k| k.verifying_key().to_bytes()),
+        flag: bello_log::wire::Flag::Member,
+    })];
+    d.wraps = Some(
+        build_wraps(
+            &net.world.space,
+            d.seq,
+            &d.prev_hash,
+            2,
+            &key2,
+            &[(victim.kem_id(), &victim.kem)],
+        )
+        .unwrap(),
+    );
+    let e = d.seal(&key2, net.node("admin").dev.signer()).unwrap();
+    let add_seq = e.header.seq;
+    assert_eq!(
+        serve(&mut net, e, &key2),
+        EntryStatus::InvalidByMember(Invalid::BodyEpochUntrusted)
+    );
+
+    // The victim's view diverges: that is the limitation.
+    let served: Vec<LogEntry> = net.world.served.iter().map(|(e, _)| e.clone()).collect();
+    let mut keyring = Keyring::new(net.world.space, victim.kem_id());
+    keyring.join(&served, &victim.kem_private).unwrap();
+    assert_eq!(keyring.passed_over(), &[1].into());
+    let mut log = MembershipLog::new(net.world.space);
+    log.set_own_device(victim.id());
+    for (e, t) in &net.world.served {
+        let arrival = Arrival {
+            received_at: *t,
+            local_time: None,
+        };
+        keyring
+            .append(&mut log, e.clone(), arrival, &victim.kem_private)
+            .unwrap();
+    }
+    let honest = &net.node("admin").log;
+    assert_eq!(
+        log.entries()[rm_seq as usize].status,
+        EntryStatus::InvalidByMember(Invalid::Unreadable)
+    );
+    assert_eq!(log.entries()[rot_seq as usize].status, EntryStatus::Valid);
+    assert_eq!(log.entries()[add_seq as usize].status, EntryStatus::Valid);
+    assert_eq!(honest.entries()[rm_seq as usize].status, EntryStatus::Valid);
+    assert!(log.membership().devices.contains_key(&viewer));
+    assert!(!honest.membership().devices.contains_key(&viewer));
+
+    // What keeps it from acting on that view.
+    assert!(!keyring.join_failed(&log));
+    assert_eq!(
+        keyring.join_state(&log),
+        JoinState::NeedsConfirmation {
+            passed_over: vec![1]
+        }
+    );
+    assert!(log.take_alerts().contains(&Alert::JoinNeedsConfirmation {
+        passed_over: vec![1]
+    }));
+    assert!(keyring.sealing_key(&log).is_none());
+    assert!(keyring.envelope_keys(&log).epoch_key(2).is_none());
+    assert!(keyring.envelope_keys(&log).epoch_key(0).is_none());
+    assert_eq!(
+        build_entry(
+            &log,
+            &keyring,
+            victim.id(),
+            victim.signer(),
+            LogBody::new(EntryType::Rotate)
+        )
+        .err(),
+        Some(BuildFailure::NotReady)
+    );
+    // Comparing with an honest member's device exposes it: the digests
+    // differ, and the device stays unconfirmed.
+    let digest = honest.verdict_digest().unwrap();
+    assert_ne!(log.verdict_digest().unwrap(), digest);
+    assert_eq!(
+        keyring.confirm_join(&log, &digest),
+        Err(ConfirmError::Mismatch)
+    );
+    assert!(keyring.sealing_key(&log).is_none());
 }
 
 #[test]
