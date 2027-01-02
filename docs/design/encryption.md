@@ -761,6 +761,7 @@ Chunks 1 to 3 can start once this design is accepted. Chunks 4 onwards also depe
 2. **Communicator-written data.** Whether the communicator's own devices need a writable kind (for example usage history or favourites). Version 1 makes device-only members read-only; a new kind can be added with its own permission.
 3. **Kit word list.** Confirm the licence of the 2048-word list used for the seed words in chunk 10.
 4. **Push relay.** When to build a push relay that removes push-token linking between spaces.
+5. **Quota usage for clients.** The data model's 80% quota warning needs the server to report a space's bytes used and its quota, for example in a new space request or in the Auth response. Section 11.5 of the wire format gives clients no view of quotas today. The figures are the server's claims, so they stay outside the forgery test.
 
 ## References
 

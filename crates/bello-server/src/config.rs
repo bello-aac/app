@@ -29,8 +29,8 @@ pub struct Config {
     pub envelopes_per_space_per_minute: Option<u32>,
     /// Log appends per space per minute.
     pub appends_per_space_per_minute: Option<u32>,
-    /// Bytes stored per space (log, envelopes and media). Log appends are
-    /// never refused for quota, so a lost device can always be removed.
+    /// Bytes stored per space (log, envelopes and media). Log entries count
+    /// only against this quota plus `log_margin_bytes`.
     pub space_quota_bytes: u64,
     /// Largest media blob.
     pub max_media_bytes: u64,
@@ -50,9 +50,12 @@ pub struct Config {
     pub max_connections: usize,
     /// Open connections per IP address (IPv6 grouped by /64).
     pub max_connections_per_ip: usize,
-    /// Bytes of log entries a space may store beyond its quota. Past
-    /// quota plus this margin, only entries that remove a key, or the new
-    /// epoch a self-removal requires, are accepted.
+    /// Bytes of log entries a space may store beyond its quota. Past quota
+    /// plus this margin, only bounded kinds are accepted (wire format 11.5):
+    /// the recovery key's entry if no recovery proposal arrived in the last
+    /// 72 hours, and entries with no top-level add or propose that remove a
+    /// key, cancel or execute a proposal, or are the new epoch a self-removal
+    /// requires.
     pub log_margin_bytes: u64,
     /// Open mailboxes in total.
     pub max_mailboxes: u64,

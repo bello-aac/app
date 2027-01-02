@@ -287,11 +287,11 @@ The authors' navigation aids (`board.page_order`, `links`, `used_by` and each pa
 | 2 | `area` | value: Area or null | Scene pages: the hotspot |
 | 3 | `state` | value: "visible", "hidden" or "reserved" | Hidden keeps its position and isn't shown to the communicator. Reserved is a kept-empty position for personal words, shown as blank |
 | 4 | `explore` | value: bool | A hidden cell that is shown while explore mode is on |
-| 5 | `label` | LocalText (Map) | The accessible name of the button (decision 0014) |
+| 5 | `label` | LocalText (Map) | The accessible name of the button, whatever image it shows |
 | 6 | `speak` | LocalText (Map) | What is spoken, if different from the label (OBF `vocalization`) |
 | 7 | `forms` | Map of Lang to value `[WordForm]` | Word forms per language |
 | 8 | `pos` | value: string or null | Part of speech, for colour schemes and grammar |
-| 9 | `image` | ImageRef or null | Any image (decision 0014) |
+| 9 | `image` | ImageRef or null | Any image, not only symbols |
 | 10 | `audio` | value `{media: Id, mode: "instead" or "after"}` or null | A recording played instead of, or after, speech |
 | 11 | `actions` | value: `[Action]` | Ordered. Empty means the default: add the word to the message bar |
 | 12 | `style` | value `{bg, border, text}`, each a Colour or null, or null | Explicit colours override the colour scheme |
@@ -783,7 +783,7 @@ When the person resolving is neither author, the UI shows names in place of "min
 
 ### Moves and the stable core
 
-A learned word never moves except by an explicit author action. Every button is treated the same, whether it came from a starter or default board, an import, a library or an author: authors can change, move, hide or trash any button, and no button moves, reorders or hides on its own, for example through a suggestion, an adoption or a merge. An **established** cell is one that is visible or hidden in the latest accepted publish, that is, a button the communicator's screen already shows; the **stable core** is the set of established cells. Both are defined only by what has been published, never by where a cell came from. Its **on-screen positions** are its absolute rectangles on every page where it appears, as the [render model](#render-model) computes them: a page cell on its page, a zone cell on every page that places the zone.
+A learned word never moves except by an explicit author action. Every button is treated the same, whatever its `origin` (starter, import, copy or library) or none. Authors can change, move, hide or trash any button, and no button moves, reorders or hides on the communicator's screen on its own: imports, suggestions, template updates, adoptions and merges never change an established button's position without a person confirming it (rules 1 to 3 below). The **stable core** is the set of established cells, defined only by what has been published, never by where a cell came from. An **established** cell is one that is visible or hidden in the latest accepted publish, that is, a button whose position the latest publish already fixes on the communicator's screen, hidden ones included. Its **on-screen positions** are its absolute rectangles on every page where it appears, as the [render model](#render-model) computes them: a page cell on its page, a zone cell on every page that places the zone.
 
 1. **At the write.** The only Rust core operations that change an established cell's on-screen positions are explicit layout actions with a confirmation from the UI, which offers hide or an empty cell first: `move_cell`, moving, resizing or removing a zone on a page, editing a shared zone's cell rectangles, and changing a page's grid size (which rescales every cell on it; the confirmation names the page). Imports, AI suggestions, template updates, library adoptions, conflict resolutions and merges never call them: AI suggestions go only into empty positions, and "use both" places only the newer, unestablished cell unless the author confirms a move.
    Chunk D2 implements this rule as a comparison of on-screen positions before and after every action. A non-layout action may not change any established position. A layout action that changes some returns the **layout impact**: each `(cell, page)` position it would change, with the placement before and after (none if the cell leaves the page), and each page it would rescale, with the grid size before and after. The UI shows it and calls the action again with the same impact to confirm. Because the impact names the exact result, a confirmation never covers a different destination or size, nor a state that a merge changed in between; either asks again. Placing a zone on another page and resizing a zone change no established position, so they need no confirmation; growing a grid rescales its page as shrinking does. Trashing and hiding are not layout actions at the write, so trashing any button, established or not, asks nothing extra while editing; the publisher confirms trashing an established cell (rule 3 below), and the publish summary lists every removal.
@@ -987,7 +987,7 @@ Each chunk is one pull request, in the `bello-model` crate unless stated. Chunks
 11. **D11: Copy and library links.** Copy with closure and link repair, personal media choices, re-encryption through the encryption layer, provenance with editable labels, whole-space copy; library spaces, derived Ids, adoption, update available, local visibility overrides, optional "used by" labels, unlink. Depends on D6 and on encryption chunks 6, 8 and 9 for real spaces. Encryption chunk 10 (a new space from a local copy) depends on D11's whole-space copy.
 12. **D12: Profiles and handover.** Per-space local stores (with encryption chunk 11), the profile list, handover-ready prefetch, and handover rendering parity tests.
 
-Later, outside these chunks: OBF import and export (decision 0009), tested by round trips on the official examples.
+Later, outside these chunks: OBF import and export, tested by round trips on the official examples. Nothing in the model blocks it meanwhile.
 
 ```mermaid
 flowchart TD
@@ -1032,7 +1032,7 @@ encryption.md also now records that the data model chooses Loro, keeps the signe
 Items 1 to 8 are defaults adopted after review round 1; item 9 is a later product decision.
 
 1. **Communicator-written data.** Local to each device in version 1 (done marks, favourites, quick-setting overrides).
-2. **Media garbage collection.** Keep every blob in version 1. Later, an admin-signed "release blobs" request; meanwhile the app warns authors when a space reaches 80% of its quota.
+2. **Media garbage collection.** Keep every blob in version 1. Later, an admin-signed "release blobs" request; meanwhile the app warns authors when a space reaches 80% of its quota, once the server reports usage ([encryption remaining open question 5](encryption.md#remaining-open-questions)).
 3. **Per-document write restrictions.** Not in version 1: publishing already gates what the communicator sees, and voice renders are trusted only from publishers.
 4. **Live add on the same day.** Deterministic: eligible only if the event's date is after the date of the change's claimed time, in the profile time zone.
 5. **Compression.** zstd, pinned crate, level 3; the output need not be deterministic.
