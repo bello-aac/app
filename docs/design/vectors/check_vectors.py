@@ -9,8 +9,11 @@ recomputes every output and every error code from the inputs, using only the
 Python standard library and code written here from the specifications:
 encryption-wire-format.md, RFC 8949 (CBOR), RFC 8032 (Ed25519), RFC 8439
 (ChaCha20 and Poly1305), draft-irtf-cfrg-xchacha (HChaCha20 and
-XChaCha20-Poly1305) and RFC 5869 (HKDF). It shares no code with the Rust
-crates, so a mistake in either shows up as a mismatch.
+XChaCha20-Poly1305), RFC 5869 (HKDF), RFC 7748 (X25519), FIPS 203
+(ML-KEM-768), draft-connolly-cfrg-xwing-kem-11 (X-Wing) and RFC 9180 (HPKE
+base mode, with X-Wing's shared secret used as in draft-ietf-hpke-pq). It
+shares no code with the Rust crates, so a mistake in either shows up as a
+mismatch.
 
 Not yet checked independently: the mapping from a log body to the access
 operations its header must carry, and the classification of entries that
@@ -383,6 +386,381 @@ def xchacha20poly1305_open(key, nonce24, aad, sealed):
     if not hmac.compare_digest(aead_tag(otk, aad, ct), tag):
         return None
     return chacha20_xor(subkey, 1, nonce12, ct)
+
+
+# --- X25519 (RFC 7748) --------------------------------------------------------
+
+X25519_P = 2**255 - 19
+X25519_A24 = 121665
+
+
+def x25519(k, u):
+    """RFC 7748 section 5: scalar multiplication on Curve25519's u-line."""
+    k = bytearray(k)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k = int.from_bytes(bytes(k), "little")
+    u = bytearray(u)
+    u[31] &= 127
+    x1 = int.from_bytes(bytes(u), "little") % X25519_P
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in reversed(range(255)):
+        bit = (k >> t) & 1
+        swap ^= bit
+        if swap:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = bit
+        a, b = (x2 + z2) % X25519_P, (x2 - z2) % X25519_P
+        aa, bb = a * a % X25519_P, b * b % X25519_P
+        e = (aa - bb) % X25519_P
+        c, d = (x3 + z3) % X25519_P, (x3 - z3) % X25519_P
+        da, cb = d * a % X25519_P, c * b % X25519_P
+        x3 = (da + cb) ** 2 % X25519_P
+        z3 = x1 * (da - cb) ** 2 % X25519_P
+        x2 = aa * bb % X25519_P
+        z2 = e * (aa + X25519_A24 * e) % X25519_P
+    if swap:
+        x2, x3, z2, z3 = x3, x2, z3, z2
+    return (x2 * pow(z2, X25519_P - 2, X25519_P) % X25519_P).to_bytes(32, "little")
+
+
+X25519_BASE = (9).to_bytes(32, "little")
+
+
+# --- ML-KEM-768 (FIPS 203) ----------------------------------------------------
+
+Q = 3329
+N = 256
+K = 3
+ETA1 = 2
+ETA2 = 2
+DU = 10
+DV = 4
+
+
+def bitrev7(i):
+    return int("{:07b}".format(i)[::-1], 2)
+
+
+ZETAS = [pow(17, bitrev7(i), Q) for i in range(128)]
+GAMMAS = [pow(17, 2 * bitrev7(i) + 1, Q) for i in range(128)]
+
+
+def ntt(f):
+    """FIPS 203 algorithm 9."""
+    f = list(f)
+    i = 1
+    length = 128
+    while length >= 2:
+        for start in range(0, N, 2 * length):
+            zeta = ZETAS[i]
+            i += 1
+            for j in range(start, start + length):
+                t = zeta * f[j + length] % Q
+                f[j + length] = (f[j] - t) % Q
+                f[j] = (f[j] + t) % Q
+        length //= 2
+    return f
+
+
+def ntt_inv(f):
+    """FIPS 203 algorithm 10."""
+    f = list(f)
+    i = 127
+    length = 2
+    while length <= 128:
+        for start in range(0, N, 2 * length):
+            zeta = ZETAS[i]
+            i -= 1
+            for j in range(start, start + length):
+                t = f[j]
+                f[j] = (t + f[j + length]) % Q
+                f[j + length] = zeta * (f[j + length] - t) % Q
+        length *= 2
+    return [x * 3303 % Q for x in f]
+
+
+def multiply_ntts(f, g):
+    """FIPS 203 algorithms 11 and 12."""
+    h = [0] * N
+    for i in range(128):
+        a0, a1, b0, b1 = f[2 * i], f[2 * i + 1], g[2 * i], g[2 * i + 1]
+        h[2 * i] = (a0 * b0 + a1 * b1 * GAMMAS[i]) % Q
+        h[2 * i + 1] = (a0 * b1 + a1 * b0) % Q
+    return h
+
+
+def poly_add(f, g):
+    return [(a + b) % Q for a, b in zip(f, g)]
+
+
+def poly_sub(f, g):
+    return [(a - b) % Q for a, b in zip(f, g)]
+
+
+def byte_encode(f, d):
+    """FIPS 203 algorithm 5."""
+    bits = 0
+    nbits = 0
+    out = bytearray()
+    for a in f:
+        bits |= a << nbits
+        nbits += d
+        while nbits >= 8:
+            out.append(bits & 0xFF)
+            bits >>= 8
+            nbits -= 8
+    return bytes(out)
+
+
+def byte_decode(b, d):
+    """FIPS 203 algorithm 6."""
+    m = Q if d == 12 else 1 << d
+    value = int.from_bytes(b, "little")
+    return [((value >> (d * i)) & ((1 << d) - 1)) % m for i in range(N)]
+
+
+def compress(f, d):
+    return [((x << d) + Q // 2) // Q % (1 << d) for x in f]
+
+
+def decompress(f, d):
+    return [(x * Q + (1 << (d - 1))) >> d for x in f]
+
+
+def sample_ntt(seed):
+    """FIPS 203 algorithm 7, with SHAKE128 squeezed far enough for any seed."""
+    stream = hashlib.shake_128(seed).digest(3 * 1024)
+    a = []
+    pos = 0
+    while len(a) < N:
+        if pos + 3 > len(stream):
+            stream = hashlib.shake_128(seed).digest(2 * len(stream))
+        c0, c1, c2 = stream[pos], stream[pos + 1], stream[pos + 2]
+        pos += 3
+        d1 = c0 + 256 * (c1 % 16)
+        d2 = c1 // 16 + 16 * c2
+        if d1 < Q:
+            a.append(d1)
+        if d2 < Q and len(a) < N:
+            a.append(d2)
+    return a
+
+
+def sample_cbd(b, eta):
+    """FIPS 203 algorithm 8."""
+    bits = int.from_bytes(b, "little")
+    f = []
+    for i in range(N):
+        x = sum((bits >> (2 * i * eta + j)) & 1 for j in range(eta))
+        y = sum((bits >> (2 * i * eta + eta + j)) & 1 for j in range(eta))
+        f.append((x - y) % Q)
+    return f
+
+
+def prf(eta, s, n):
+    return hashlib.shake_256(s + bytes([n])).digest(64 * eta)
+
+
+def matrix_a(rho):
+    return [[sample_ntt(rho + bytes([j, i])) for j in range(K)] for i in range(K)]
+
+
+def kpke_keygen(d):
+    """FIPS 203 algorithm 13."""
+    g = hashlib.sha3_512(d + bytes([K])).digest()
+    rho, sigma = g[:32], g[32:]
+    a = matrix_a(rho)
+    n = 0
+    s = []
+    for _ in range(K):
+        s.append(ntt(sample_cbd(prf(ETA1, sigma, n), ETA1)))
+        n += 1
+    e = []
+    for _ in range(K):
+        e.append(ntt(sample_cbd(prf(ETA1, sigma, n), ETA1)))
+        n += 1
+    t = []
+    for i in range(K):
+        acc = e[i]
+        for j in range(K):
+            acc = poly_add(acc, multiply_ntts(a[i][j], s[j]))
+        t.append(acc)
+    ek = b"".join(byte_encode(x, 12) for x in t) + rho
+    dk = b"".join(byte_encode(x, 12) for x in s)
+    return ek, dk
+
+
+def kpke_encrypt(ek, m, r):
+    """FIPS 203 algorithm 14."""
+    t = [byte_decode(ek[384 * i:384 * (i + 1)], 12) for i in range(K)]
+    rho = ek[384 * K:]
+    a = matrix_a(rho)
+    n = 0
+    y = []
+    for _ in range(K):
+        y.append(ntt(sample_cbd(prf(ETA1, r, n), ETA1)))
+        n += 1
+    e1 = []
+    for _ in range(K):
+        e1.append(sample_cbd(prf(ETA2, r, n), ETA2))
+        n += 1
+    e2 = sample_cbd(prf(ETA2, r, n), ETA2)
+    u = []
+    for i in range(K):
+        acc = [0] * N
+        for j in range(K):
+            acc = poly_add(acc, multiply_ntts(a[j][i], y[j]))
+        u.append(poly_add(ntt_inv(acc), e1[i]))
+    mu = decompress(byte_decode(m, 1), 1)
+    acc = [0] * N
+    for j in range(K):
+        acc = poly_add(acc, multiply_ntts(t[j], y[j]))
+    v = poly_add(poly_add(ntt_inv(acc), e2), mu)
+    c1 = b"".join(byte_encode(compress(x, DU), DU) for x in u)
+    c2 = byte_encode(compress(v, DV), DV)
+    return c1 + c2
+
+
+def kpke_decrypt(dk, c):
+    """FIPS 203 algorithm 15."""
+    c1, c2 = c[:32 * DU * K], c[32 * DU * K:]
+    u = [decompress(byte_decode(c1[32 * DU * i:32 * DU * (i + 1)], DU), DU) for i in range(K)]
+    v = decompress(byte_decode(c2, DV), DV)
+    s = [byte_decode(dk[384 * i:384 * (i + 1)], 12) for i in range(K)]
+    acc = [0] * N
+    for i in range(K):
+        acc = poly_add(acc, multiply_ntts(s[i], ntt(u[i])))
+    w = poly_sub(v, ntt_inv(acc))
+    return byte_encode(compress(w, 1), 1)
+
+
+def mlkem_keygen(d, z):
+    """FIPS 203 algorithm 16."""
+    ek, dk_pke = kpke_keygen(d)
+    return ek, dk_pke + ek + hashlib.sha3_256(ek).digest() + z
+
+
+def mlkem_encaps(ek, m):
+    """FIPS 203 algorithm 17."""
+    g = hashlib.sha3_512(m + hashlib.sha3_256(ek).digest()).digest()
+    shared, r = g[:32], g[32:]
+    return shared, kpke_encrypt(ek, m, r)
+
+
+def mlkem_decaps(dk, c):
+    """FIPS 203 algorithm 18."""
+    dk_pke = dk[:384 * K]
+    ek = dk[384 * K:768 * K + 32]
+    h = dk[768 * K + 32:768 * K + 64]
+    z = dk[768 * K + 64:]
+    m = kpke_decrypt(dk_pke, c)
+    g = hashlib.sha3_512(m + h).digest()
+    shared, r = g[:32], g[32:]
+    rejected = hashlib.shake_256(z + c).digest(32)
+    return shared if kpke_encrypt(ek, m, r) == c else rejected
+
+
+# --- X-Wing (draft-connolly-cfrg-xwing-kem-11) --------------------------------
+
+XWING_LABEL = b"\\.//^\\"
+
+
+def xwing_expand(sk):
+    expanded = hashlib.shake_256(sk).digest(96)
+    pk_m, sk_m = mlkem_keygen(expanded[:32], expanded[32:64])
+    sk_x = expanded[64:]
+    return sk_m, sk_x, pk_m, x25519(sk_x, X25519_BASE)
+
+
+def xwing_public_key(sk):
+    _, _, pk_m, pk_x = xwing_expand(sk)
+    return pk_m + pk_x
+
+
+def xwing_combiner(ss_m, ss_x, ct_x, pk_x):
+    return hashlib.sha3_256(ss_m + ss_x + ct_x + pk_x + XWING_LABEL).digest()
+
+
+def xwing_encaps_derand(pk, eseed):
+    pk_m, pk_x = pk[:1184], pk[1184:]
+    ek_x = eseed[32:]
+    ct_x = x25519(ek_x, X25519_BASE)
+    ss_x = x25519(ek_x, pk_x)
+    ss_m, ct_m = mlkem_encaps(pk_m, eseed[:32])
+    return xwing_combiner(ss_m, ss_x, ct_x, pk_x), ct_m + ct_x
+
+
+def xwing_decaps(sk, ct):
+    sk_m, sk_x, _, pk_x = xwing_expand(sk)
+    ct_m, ct_x = ct[:1088], ct[1088:]
+    ss_m = mlkem_decaps(sk_m, ct_m)
+    ss_x = x25519(sk_x, ct_x)
+    return xwing_combiner(ss_m, ss_x, ct_x, pk_x)
+
+
+# --- HPKE base mode (RFC 9180) with X-Wing, HKDF-SHA256, ChaCha20-Poly1305 ----
+
+HPKE_SUITE_ID = b"HPKE" + (0x647A).to_bytes(2, "big") + (1).to_bytes(2, "big") + (3).to_bytes(2, "big")
+
+
+def hkdf_extract(salt, ikm):
+    return hmac.new(salt or bytes(32), ikm, hashlib.sha256).digest()
+
+
+def hkdf_expand(prk, info, length):
+    okm, block, counter = b"", b"", 1
+    while len(okm) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        okm += block
+        counter += 1
+    return okm[:length]
+
+
+def labeled_extract(salt, label, ikm):
+    return hkdf_extract(salt, b"HPKE-v1" + HPKE_SUITE_ID + label + ikm)
+
+
+def labeled_expand(prk, label, info, length):
+    return hkdf_expand(prk, length.to_bytes(2, "big") + b"HPKE-v1" + HPKE_SUITE_ID + label + info, length)
+
+
+def hpke_base_key_schedule(shared_secret, info):
+    """RFC 9180 section 5.1, mode_base: no PSK."""
+    context = b"\x00" + labeled_extract(b"", b"psk_id_hash", b"") + labeled_extract(b"", b"info_hash", info)
+    secret = labeled_extract(shared_secret, b"secret", b"")
+    return labeled_expand(secret, b"key", context, 32), labeled_expand(secret, b"base_nonce", context, 12)
+
+
+def chacha20poly1305_seal(key, nonce12, aad, pt):
+    otk = chacha20_block(key, 0, nonce12)[:32]
+    ct = chacha20_xor(key, 1, nonce12, pt)
+    return ct + aead_tag(otk, aad, ct)
+
+
+def chacha20poly1305_open(key, nonce12, aad, sealed):
+    if len(sealed) < 16:
+        return None
+    ct, tag = sealed[:-16], sealed[-16:]
+    otk = chacha20_block(key, 0, nonce12)[:32]
+    if not hmac.compare_digest(aead_tag(otk, aad, ct), tag):
+        return None
+    return chacha20_xor(key, 1, nonce12, ct)
+
+
+def hpke_seal_base_derand(pk, info, aad, pt, eseed):
+    """Single-shot SealBase with derandomized X-Wing encapsulation: the
+    shared secret goes into the key schedule unchanged (draft-ietf-hpke-pq),
+    and the first message uses the base nonce (sequence number 0)."""
+    shared_secret, enc = xwing_encaps_derand(pk, eseed)
+    key, nonce = hpke_base_key_schedule(shared_secret, info)
+    return enc, chacha20poly1305_seal(key, nonce, aad, pt)
+
+
+def hpke_open_base(sk, enc, info, aad, ct):
+    key, nonce = hpke_base_key_schedule(xwing_decaps(sk, enc), info)
+    return chacha20poly1305_open(key, nonce, aad, ct)
 
 
 # --- Ed25519 (RFC 8032, with Bello's key rules and strict verification) ------
@@ -1007,6 +1385,133 @@ def check_log_entries():
     return len(data["cases"])
 
 
+# --- Wraps (section 5.3) ------------------------------------------------------
+
+
+def wrap_info(space, seq, prev_hash, epoch, commitment, recipient):
+    return b"bello/wrap/v1\x00" + space + u64(seq) + prev_hash + u64(epoch) + commitment + recipient
+
+
+def wrap_seed(epoch_key, space, seq, prev_hash, epoch, recipient):
+    info = b"bello/wrap-seed/v1\x00" + u64(seq) + prev_hash + u64(epoch) + recipient
+    return hkdf(epoch_key, space, info, 64)
+
+
+def xwing_key_id(public):
+    return key_id(2, public)
+
+
+def derive_wrap(epoch_key, space, seq, prev_hash, epoch, public):
+    """The wrap of epoch_key to public at this position: (info, seed, enc, ct)."""
+    recipient = xwing_key_id(public)
+    info = wrap_info(space, seq, prev_hash, epoch, epoch_key_id(epoch_key, space, epoch), recipient)
+    seed = wrap_seed(epoch_key, space, seq, prev_hash, epoch, recipient)
+    enc, ct = hpke_seal_base_derand(public, info, b"", epoch_key, seed)
+    return info, seed, enc, ct
+
+
+def open_wrap(private, info, commitment, space, epoch, enc, ct):
+    """What the recipient finds: (key, None) or (None, error code)."""
+    key = hpke_open_base(private, enc, info, b"", ct)
+    if key is None:
+        return None, "wrap-open"
+    if epoch_key_id(key, space, epoch) != commitment:
+        return None, "wrap-commitment"
+    return key, None
+
+
+def encode_wraps(wraps):
+    wraps = sorted(wraps)
+    return cbor_encode(("array", [
+        ("map", [(1, ("bytes", r)), (2, ("bytes", e)), (3, ("bytes", c))]) for r, e, c in wraps
+    ]))
+
+
+def position(inputs):
+    return unhex(inputs["space_id_hex"]), inputs["seq"], unhex(inputs["prev_hash_hex"]), inputs["epoch"]
+
+
+def check_wraps():
+    data = load("wraps.json")
+    for case in data["cases"]:
+        name, inputs, kind = case["name"], case["inputs"], case["type"]
+        want = None if case["valid"] else case["error"]
+        if kind == "wrap":
+            out = case["outputs"]
+            space, seq, prev_hash, epoch = position(inputs)
+            epoch_key = unhex(inputs["epoch_key_hex"])
+            public = xwing_public_key(unhex(inputs["recipient_seed_hex"]))
+            check(public.hex() == out["recipient_public_key_hex"], name + ": public key")
+            check(xwing_key_id(public).hex() == out["recipient_key_id_hex"], name + ": key id")
+            check(epoch_key_id(epoch_key, space, epoch).hex() == out["epoch_key_id_hex"], name + ": epoch_key_id")
+            info, seed, enc, ct = derive_wrap(epoch_key, space, seq, prev_hash, epoch, public)
+            check(info.hex() == out["info_hex"], name + ": info")
+            check(seed.hex() == out["seed_hex"], name + ": seed")
+            check(enc.hex() == out["enc_hex"], name + ": enc")
+            check(ct.hex() == out["ct_hex"], name + ": ciphertext")
+            private = unhex(inputs["recipient_seed_hex"])
+            key, error = open_wrap(private, info, epoch_key_id(epoch_key, space, epoch), space, epoch, enc, ct)
+            check(error is None and key == epoch_key, name + ": opens")
+        elif kind == "section":
+            out = case["outputs"]
+            space, seq, prev_hash, epoch = position(inputs)
+            epoch_key = unhex(inputs["epoch_key_hex"])
+            wraps = []
+            for seed_hex in inputs["recipient_seeds_hex"]:
+                public = xwing_public_key(unhex(seed_hex))
+                _, _, enc, ct = derive_wrap(epoch_key, space, seq, prev_hash, epoch, public)
+                wraps.append((xwing_key_id(public), enc, ct))
+            section = encode_wraps(wraps)
+            check(section.hex() == out["wraps_hex"], name + ": section")
+            check(labelled("bello/wraps/v1", section).hex() == out["wraps_hash_hex"], name + ": hash")
+            check_wraps_shape(section)
+        elif kind == "open":
+            space, seq, prev_hash, epoch = position(inputs)
+            private = unhex(inputs["recipient_seed_hex"])
+            commitment = unhex(inputs["epoch_key_id_hex"])
+            recipient = xwing_key_id(xwing_public_key(private))
+            info = wrap_info(space, seq, prev_hash, epoch, commitment, recipient)
+            key, got = open_wrap(private, info, commitment, space, epoch,
+                                 unhex(inputs["enc_hex"]), unhex(inputs["ct_hex"]))
+            check(got == want, "%s: got %s, want %s" % (name, got, want))
+            if got is None:
+                check(key.hex() == case["outputs"]["epoch_key_hex"], name + ": key")
+        elif kind == "check":
+            space, seq, prev_hash, epoch = position(inputs)
+            epoch_key = unhex(inputs["epoch_key_hex"])
+            public = xwing_public_key(unhex(inputs["recipient_seed_hex"]))
+            _, _, enc, ct = derive_wrap(epoch_key, space, seq, prev_hash, epoch, public)
+            same = enc == unhex(inputs["enc_hex"]) and ct == unhex(inputs["ct_hex"])
+            got = None if same else "wrap-mismatch"
+            check(got == want, "%s: got %s, want %s" % (name, got, want))
+        elif kind == "key-history":
+            h, _, _, body, wraps = decode_log_entry(unhex(inputs["entry_hex"]))
+            check(h["new_epoch"], name + ": starts an epoch")
+            private = unhex(inputs["recipient_seed_hex"])
+            recipient = xwing_key_id(xwing_public_key(private))
+            mine = [w for w in cbor_decode(wraps)[1] if w[1][0][1][1] == recipient]
+            check(len(mine) == 1, name + ": one wrap for the recipient")
+            enc, ct = mine[0][1][1][1][1], mine[0][1][2][1][1]
+            space, epoch = h["space_id"], h["body_epoch"]
+            info = wrap_info(space, h["seq"], h["prev_hash"], epoch, h["epoch_key_id"], recipient)
+            epoch_key, error = open_wrap(private, info, h["epoch_key_id"], space, epoch, enc, ct)
+            check(error is None, name + ": the wrap opens")
+            opened = xchacha20poly1305_open(log_body_key(epoch_key, space, epoch), h["nonce"], log_body_aad(h), body)
+            check(opened is not None, name + ": the body opens")
+            fields = dict(cbor_decode(unpad(opened))[1])
+            link_epoch, link_key = [v[1] for v in fields[11][1]]
+            linked = epoch_key_id(link_key, space, link_epoch)
+            got = None if linked == unhex(inputs["link_epoch_key_id_hex"]) else "key-history"
+            check(got == want, "%s: got %s, want %s" % (name, got, want))
+            if got is None:
+                out = case["outputs"]
+                check(epoch_key.hex() == out["epoch_key_hex"], name + ": epoch key")
+                check(link_epoch == out["link_epoch"] and link_key.hex() == out["link_key_hex"], name + ": link")
+        else:
+            raise AssertionError("unknown case type " + kind)
+    return len(data["cases"])
+
+
 # --- The checks ---------------------------------------------------------------
 
 
@@ -1149,6 +1654,23 @@ def check_envelopes():
     return len(data["cases"])
 
 
+# Known answers for the self-test, from the upstream vector files in
+# crates/bello-crypto/tests/vectors (draft-connolly-cfrg-xwing-kem-11
+# appendix C, first vector; draft-ietf-hpke-pq, X-Wing with HKDF-SHA256 and
+# ChaCha20-Poly1305). Long outputs are given by their SHA-256.
+XWING_ESEED = "3cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2"
+XWING_PK_SHA256 = "2e816deebcd76c5c80d0cd2d174478871658e8e2ff42bc9d4a6e486372e856bb"
+XWING_CT_SHA256 = "17cd532d657e44c897ca6583e548a5424fc70bf54f99515a4d2bcf99e3469f33"
+XWING_SS = "d2df0522128f09dd8e2c92b1e905c793d8f57a54c3da25861f10bf4ca613e384"
+HPKE_SKR = "b6bfa0299b955e85224df2e468f29eeab377ff3b96d4462b39447a22d32b91be"
+HPKE_IKME = "c82228383c9fb887f7d8b332c28262024eda5b6b0ecd2325fe662daffc0594fad4990e7c8d13812137d06ba7017453de675ab0388d418853617f3ca58cc5daf3"
+HPKE_INFO = "34663634363532303666366532303631323034373732363536333639363136653230353537323665"
+HPKE_AAD = "436f756e742d30"
+HPKE_PT = "34323635363137353734373932303639373332303734373237353734363832633230373437323735373436383230363236353631373537343739"
+HPKE_ENC_SHA256 = "1797094252fe99a0326cf71b3a61448803efc34eef46ebec36d8ceeeb386c614"
+HPKE_CT = "a4ab74475a498ed725f685421f67c09a4783fe76f67bd251e1e73db8eb1452dfad4df3c6453f7edecc7bb055dde561e2efd54d73a3d4f1f2f02eac90ba1e9b84ded66d43aee6393524db"
+
+
 def self_test():
     """Known answers for the primitives written here, before trusting them."""
     # RFC 8032 section 7.1 TEST 1.
@@ -1195,6 +1717,32 @@ def self_test():
         == "3dd46277892d40b2be3ce3aa5d5d5d5be2348171cf97292043e0b37250491192",
         "section 16.3 content key",
     )
+    # RFC 7748 section 5.2, first X25519 test.
+    check(
+        x25519(unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+               unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")).hex()
+        == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+        "X25519",
+    )
+    # draft-connolly-cfrg-xwing-kem-11 appendix C, first vector; the public
+    # key and ciphertext are compared by SHA-256 to keep this file short.
+    xwing_seed = unhex("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26")
+    xwing_pk = xwing_public_key(xwing_seed)
+    check(sha256(xwing_pk).hex() == XWING_PK_SHA256, "X-Wing public key")
+    xwing_ss, xwing_ct = xwing_encaps_derand(xwing_pk, unhex(XWING_ESEED))
+    check(sha256(xwing_ct).hex() == XWING_CT_SHA256, "X-Wing ciphertext")
+    check(xwing_ss.hex() == XWING_SS, "X-Wing shared secret")
+    check(xwing_decaps(xwing_seed, xwing_ct) == xwing_ss, "X-Wing decapsulation")
+    check(xwing_decaps(xwing_seed, xwing_ct[:-1] + b"\x00") != xwing_ss, "X-Wing rejects")
+    # draft-ietf-hpke-pq, X-Wing with HKDF-SHA256 and ChaCha20-Poly1305, base
+    # mode, first encryption (suite 1 exactly).
+    hpke_pk = xwing_public_key(unhex(HPKE_SKR))
+    hpke_enc, hpke_ct = hpke_seal_base_derand(hpke_pk, unhex(HPKE_INFO), unhex(HPKE_AAD), unhex(HPKE_PT),
+                                              unhex(HPKE_IKME))
+    check(sha256(hpke_enc).hex() == HPKE_ENC_SHA256, "HPKE enc")
+    check(hpke_ct.hex() == HPKE_CT, "HPKE ciphertext")
+    check(hpke_open_base(unhex(HPKE_SKR), hpke_enc, unhex(HPKE_INFO), unhex(HPKE_AAD), hpke_ct) == unhex(HPKE_PT),
+          "HPKE open")
     # Wire format section 16.1.
     for n, want in [(0, 256), (255, 256), (256, 272), (300, 304), (1000, 1024), (4095, 4096),
                     (65536, 67584), (1000000, 1015808)]:
@@ -1209,6 +1757,7 @@ def main():
         ("ed25519-keys.json", check_ed25519_keys),
         ("envelope.json", check_envelopes),
         ("log-entry.json", check_log_entries),
+        ("wraps.json", check_wraps),
     ]:
         count = fn()
         print("%s: %d cases match" % (name, count))

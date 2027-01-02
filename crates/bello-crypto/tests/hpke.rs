@@ -142,15 +142,24 @@ fn wraps_and_pairing_do_not_mix() {
     assert!(hpke::pairing_open(&sk, &enc, &pairing_info(), &psk, &wrapped).is_err());
 }
 
+/// Wraps are derandomized from the epoch key (`bello/wrap-seed/v1`): the
+/// same key, position and recipient give the same wrap, and every wrap of a
+/// key in a space gets its own encapsulation because the position or the
+/// recipient differs.
 #[test]
-fn each_wrap_uses_a_fresh_encapsulation() {
+fn wraps_are_deterministic_and_each_gets_its_own_encapsulation() {
     let (_, pk) = hpke::generate_key_pair().unwrap();
     let key = EpochKey::generate().unwrap();
-    let info = wrap_info(1);
-    let (enc1, w1) = hpke::wrap_epoch_key(&pk, &info, &key).unwrap();
-    let (enc2, w2) = hpke::wrap_epoch_key(&pk, &info, &key).unwrap();
-    assert_ne!(enc1, enc2);
-    assert_ne!(w1, w2);
+    let (enc1, w1) = hpke::wrap_epoch_key(&pk, &wrap_info(1), &key).unwrap();
+    let (enc2, w2) = hpke::wrap_epoch_key(&pk, &wrap_info(1), &key).unwrap();
+    assert_eq!(enc1, enc2);
+    assert_eq!(w1, w2);
+    let (enc3, w3) = hpke::wrap_epoch_key(&pk, &wrap_info(2), &key).unwrap();
+    assert_ne!(enc1, enc3);
+    assert_ne!(w1, w3);
+    let other = EpochKey::generate().unwrap();
+    let (enc4, _) = hpke::wrap_epoch_key(&pk, &wrap_info(1), &other).unwrap();
+    assert_ne!(enc1, enc4);
 }
 
 #[test]

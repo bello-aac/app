@@ -388,7 +388,7 @@ mod tests {
             ]
             .map(String::from),
         );
-        assert_eq!(all.len(), 5 + 11 + 5 + 15 + 3);
+        assert_eq!(all.len(), 5 + 12 + 5 + 15 + 3);
 
         let mut seen = std::collections::HashSet::new();
         for label in &all {
