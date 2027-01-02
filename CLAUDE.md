@@ -4,7 +4,7 @@ Public repo for Bello AAC, a free, open-source AAC app. Shared Rust core with Un
 
 ## Rules that don't change
 
-- Core vocabulary buttons never move, reorder or hide on their own. Adaptive content goes in fixed zones.
+- Buttons never move, reorder or hide on their own, wherever they came from. Adaptive content goes in fixed zones.
 - Speaking must work offline, with no account and no server.
 - People write boards and calendars. AI only drafts, and its output is marked until a person selects it.
 - Changes reach a communicator's devices only when an author publishes them. Keep version history and undo.

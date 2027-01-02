@@ -9,7 +9,7 @@ Bello AAC is a free, open-source AAC (augmentative and alternative communication
 - **Easy authoring.** Add and organize vocabulary quickly, from a phone, tablet or computer.
 - **Every device in step.** A communicator's boards, voice and calendar are the same on every device they use. Changes are published on purpose and reach every device within seconds.
 - **A connected calendar.** Schedules, change alerts and the words for the current activity work together.
-- **Stable by design.** Core words never move on their own, so motor memory is never broken.
+- **Stable by design.** Buttons never move on their own, so motor memory is never broken.
 - **Works offline.** Speaking never needs a network, an account or a server.
 - **Private.** Content is end-to-end encrypted. The people who run the sync service cannot read it.
 - **Native on every platform.** iPhone, iPad, Mac, Android, Chromebook, Windows, Linux and wall-mounted displays.
@@ -23,6 +23,8 @@ Bello AAC is a free, open-source AAC (augmentative and alternative communication
 | Android, Chromebook and wall panel apps | Kotlin with Jetpack Compose |
 | Windows and Linux apps | Kotlin with Compose Multiplatform Desktop |
 | Sync server | Rust |
+
+Apps use each platform's native style wherever possible, on communicator and authoring screens alike. They use a consistent Bello design only where native styling would noticeably change a core interaction: the board grid and button positions, how a tap speaks, and the message bar.
 
 The core comes first: the data model, publishing, sync and end-to-end encryption, built test-first. Designs for these are written in [docs/design](docs/design/) before the code.
 
