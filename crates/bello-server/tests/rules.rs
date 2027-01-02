@@ -1062,3 +1062,46 @@ fn resolved_proposals_are_pruned() {
         ProposalStatus::Pending
     );
 }
+
+/// Pruning never drops the latest recovery proposal: its receive time
+/// limits kit recoveries on a space over quota.
+#[test]
+fn pruning_keeps_the_latest_recovery_proposal() {
+    use bello_server::rules::KEPT_RESOLVED_PROPOSALS;
+    let admin = Dev::admin();
+    let mut h = H::new(&admin);
+    let (a2, rec) = (Dev::admin(), Dev::recovery());
+    h.ops(&admin, vec![a2.add(), rec.add()]).unwrap();
+    let pending = Dev::member();
+    h.ops(
+        &rec,
+        vec![
+            pending.add(),
+            AccessOp::Propose(vec![InnerOp::SetFlag(pending.id(), Flag::Admin)]),
+        ],
+    )
+    .unwrap();
+    let r = h.head_ref();
+    let e = h
+        .log
+        .draft(
+            &admin,
+            vec![AccessOp::Cancel(r), AccessOp::Remove(pending.id())],
+        )
+        .new_epoch()
+        .sign(&admin);
+    h.apply(&e).unwrap();
+    for _ in 0..KEPT_RESOLVED_PROPOSALS + 5 {
+        h.ops(&admin, vec![AccessOp::Propose(vec![InnerOp::DeleteSpace])])
+            .unwrap();
+        let p = h.head_ref();
+        h.ops(&a2, vec![AccessOp::Cancel(p)]).unwrap();
+    }
+    assert!(
+        h.state
+            .proposals
+            .iter()
+            .any(|p| p.reference == r && p.proposer_flag == Flag::Recovery)
+    );
+    assert_eq!(h.state.proposals.len(), KEPT_RESOLVED_PROPOSALS + 1);
+}

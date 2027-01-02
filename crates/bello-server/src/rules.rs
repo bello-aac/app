@@ -571,18 +571,28 @@ fn lapse_proposals(state: &mut SpaceState, executing: Option<usize>) {
 /// resolved ones, so the state stays bounded. Proposals are held in log
 /// order, so the latest are at the end.
 fn prune_proposals(state: &mut SpaceState) {
+    // The latest recovery proposal is always kept: the server uses its
+    // receive time to limit kit recoveries on a space over quota.
+    let latest_recovery = state
+        .proposals
+        .iter()
+        .rposition(|p| p.proposer_flag == Flag::Recovery);
+    let droppable =
+        |i: usize, p: &Proposal| p.status != ProposalStatus::Pending && Some(i) != latest_recovery;
     let resolved = state
         .proposals
         .iter()
-        .filter(|p| p.status != ProposalStatus::Pending)
+        .enumerate()
+        .filter(|(i, p)| droppable(*i, p))
         .count();
     let mut drop = resolved.saturating_sub(KEPT_RESOLVED_PROPOSALS);
+    let mut i = 0;
     state.proposals.retain(|p| {
-        if drop > 0 && p.status != ProposalStatus::Pending {
+        let keep = !(drop > 0 && droppable(i, p));
+        if !keep {
             drop -= 1;
-            false
-        } else {
-            true
         }
+        i += 1;
+        keep
     });
 }
