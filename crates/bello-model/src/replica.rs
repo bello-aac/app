@@ -85,6 +85,20 @@
 //! and drops them once they are in the document. Before importing into the
 //! working copy, the replica copies the own changes out, so a Loro panic
 //! there loses none of them.
+//!
+//! # Local storage
+//!
+//! The local store (`bello-store`) keeps what a replica can't recompute
+//! from the envelopes: the faults found on import
+//! ([`Replica::learned_faults`], given back with
+//! [`Replica::restore_learned_faults`] so a restart needn't import hostile
+//! envelopes again), the spans of each sealed own envelope (given back with
+//! [`Replica::record_sealed`]), and the device's own changes: unsealed
+//! commits, sealed envelopes' plaintexts and orphans
+//! ([`Replica::orphans`]), given back with
+//! [`Replica::restore_own_changes`]. Replica calls never return while an
+//! import or rebuild is half done, so whatever is stored between calls is
+//! a checked state.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -424,6 +438,9 @@ pub struct Replica<W: WorkingCopy = LoroDoc> {
     /// This device's own changes that waited for a dependency at the last
     /// rebuild, as update bytes.
     orphans: Vec<Vec<u8>>,
+    /// Faults learned on import in an earlier run, given back from local
+    /// storage for envelopes not added yet.
+    restored: BTreeMap<EnvelopeHash, Quarantine>,
     /// Statuses as they were when the current call started, for the
     /// report; `None` for an envelope the call added.
     before: BTreeMap<EnvelopeHash, Option<Status>>,
@@ -481,6 +498,7 @@ impl<W: WorkingCopy> Replica<W> {
             unreadable: BTreeMap::new(),
             own_sealed: BTreeMap::new(),
             orphans: Vec::new(),
+            restored: BTreeMap::new(),
             before: BTreeMap::new(),
             own_end: BTreeMap::new(),
             rebuilds: 0,
@@ -542,6 +560,84 @@ impl<W: WorkingCopy> Replica<W> {
                 .ok()
                 .flatten()
                 .is_some()
+    }
+
+    /// The faults found while importing envelopes (checks 2, 5 and 6):
+    /// properties of each envelope and its causal past, so local storage
+    /// keeps them and a restart needn't import hostile envelopes again
+    /// (data model chunk D12).
+    pub fn learned_faults(&self) -> impl Iterator<Item = (EnvelopeHash, &Quarantine)> + '_ {
+        self.entries
+            .iter()
+            .filter_map(|(k, e)| e.learned.as_ref().map(|q| (k.2, q)))
+    }
+
+    /// Gives back faults [`learned_faults`](Self::learned_faults) returned
+    /// in an earlier run, read from this device's local storage, before the
+    /// envelopes are added. An envelope with a restored fault is quarantined
+    /// for it once it could be imported, without being imported. Only give
+    /// back faults from the device's own encrypted store: they are trusted.
+    pub fn restore_learned_faults(
+        &mut self,
+        faults: impl IntoIterator<Item = (EnvelopeHash, Quarantine)>,
+    ) {
+        for (hash, fault) in faults {
+            match self.hashes.get(&hash) {
+                Some(k) => {
+                    let e = self.entries.get_mut(k).expect("exists");
+                    if !e.in_doc && e.parsed.is_some() {
+                        e.learned = Some(fault);
+                    }
+                }
+                None => {
+                    self.restored.insert(hash, fault);
+                }
+            }
+        }
+    }
+
+    /// This device's own changes that wait for a dependency no accepted
+    /// envelope provides, as update bytes, for local storage to keep.
+    pub fn orphans(&self) -> &[Vec<u8>] {
+        &self.orphans
+    }
+
+    /// Gives back this device's own changes after a restart, as update
+    /// bytes, read from local storage: its unsealed commits, the plaintext
+    /// updates of its sealed envelopes awaiting acceptance, and its stored
+    /// orphans. They are imported into the working copy; those still
+    /// waiting for a dependency wait inside Loro, are kept as orphans and
+    /// come back on every rebuild, as in the run that wrote them. Call it
+    /// before adding envelopes, after [`record_sealed`](Self::record_sealed)
+    /// for each stored outbox entry.
+    pub fn restore_own_changes(&mut self, own: impl IntoIterator<Item = Vec<u8>>) {
+        let mut all = std::mem::take(&mut self.orphans);
+        all.extend(own);
+        self.import_own(all);
+    }
+
+    /// Imports own changes into the working copy, keeping as orphans those
+    /// that still wait for a dependency.
+    fn import_own(&mut self, own: Vec<Vec<u8>>) {
+        let doc = self.working.doc().clone();
+        let mut orphans = Vec::new();
+        for bytes in own {
+            let _ = guarded(|| doc.import(&bytes));
+            // Still waiting for a dependency: kept for the next rebuild.
+            let done = guarded(|| LoroDoc::decode_import_blob_meta(&bytes, false))
+                .map(|meta| {
+                    let vv = doc.oplog_vv();
+                    meta.partial_end_vv
+                        .iter()
+                        .all(|(p, end)| vv.get(p).copied().unwrap_or(0) >= *end)
+                })
+                .unwrap_or(true);
+            if !done {
+                orphans.push(bytes);
+            }
+        }
+        self.orphans = orphans;
+        self.working.imported();
     }
 
     /// Adds accepted envelopes and imports what can be imported.
@@ -691,9 +787,9 @@ impl<W: WorkingCopy> Replica<W> {
         self.entries.insert(
             key,
             Entry {
+                learned: parsed.as_ref().and(self.restored.remove(&c.envelope_hash)),
                 parsed,
                 fault,
-                learned: None,
                 overlap: None,
                 in_doc: false,
                 status,
@@ -1198,25 +1294,7 @@ impl<W: WorkingCopy> Replica<W> {
         // Fresh statuses decide which own envelopes are refused.
         self.classify();
         let own = self.own_changes(&old).or(saved).unwrap_or_default();
-        let doc = self.working.doc().clone();
-        let mut orphans = Vec::new();
-        for bytes in own {
-            let _ = guarded(|| doc.import(&bytes));
-            // Still waiting for a dependency: kept for the next rebuild.
-            let done = guarded(|| LoroDoc::decode_import_blob_meta(&bytes, false))
-                .map(|meta| {
-                    let vv = doc.oplog_vv();
-                    meta.partial_end_vv
-                        .iter()
-                        .all(|(p, end)| vv.get(p).copied().unwrap_or(0) >= *end)
-                })
-                .unwrap_or(true);
-            if !done {
-                orphans.push(bytes);
-            }
-        }
-        self.orphans = orphans;
-        self.working.imported();
+        self.import_own(own);
         true
     }
 
