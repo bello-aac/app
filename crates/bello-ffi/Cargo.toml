@@ -16,5 +16,9 @@ name = "bello_ffi"
 
 [dependencies]
 bello-core = { path = "../bello-core" }
+bello-crypto = { path = "../bello-crypto" }
 thiserror = "2"
 uniffi = "0.33"
+
+[dev-dependencies]
+bello-core = { path = "../bello-core", features = ["insecure-test-key-wrappers"] }

@@ -78,8 +78,9 @@ impl KemPrivateKey {
         Self(*seed)
     }
 
-    /// The key's 32-byte seed, for protected storage only. Never pass it
-    /// across the UniFFI boundary.
+    /// The key's 32-byte seed, for protected storage only. It crosses the
+    /// UniFFI boundary only as part of a `KeyWrapper` plaintext in
+    /// `bello-core`, for the length of that call, and never otherwise.
     pub fn to_secret_bytes(&self) -> Zeroizing<[u8; PRIVATE_KEY_LEN]> {
         Zeroizing::new(self.0)
     }

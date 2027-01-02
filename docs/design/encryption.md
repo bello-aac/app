@@ -49,7 +49,7 @@ Suite 1 is the only suite. Its number appears in every envelope, log entry and k
 | Key derivation | HKDF-SHA256 (RFC 5869) | Every derived key is listed in the [label registry](#hkdf-label-registry). |
 | Hashing | SHA-256 | One hash function across the design. Every hash that is signed, committed to or used as an identifier carries a domain label or sits inside a labelled context. |
 | Password-authenticated key exchange | CPace or SPAKE2 (RFC 9382) | Only for pairing by typed code. Choice recorded in [remaining open questions](#remaining-open-questions). |
-| Secret handling | `zeroize`; secrets stay inside Rust objects | Keys never cross the UniFFI boundary as bytes, because the JVM and Swift heaps can't be reliably wiped. The apps hold handles, not keys. |
+| Secret handling | `zeroize`; secrets stay inside Rust objects | Keys never cross the UniFFI boundary as bytes, because the JVM and Swift heaps can't be reliably wiped. The apps hold handles, not keys. The one exception is the plaintext of a `KeyWrapper` call, which the platform must see to wrap or unwrap it, and only for the length of that call. |
 
 **X-Wing pinning.** X-Wing is still an Internet-Draft in the Independent Submission stream, not an RFC. Suite 1 pins [draft-connolly-cfrg-xwing-kem-11](https://datatracker.ietf.org/doc/html/draft-connolly-cfrg-xwing-kem-11) (September 2026) and HPKE KEM identifier `0x647a`. The IANA HPKE registry entry for `0x647a` cites draft -06. The first implementation chunk must confirm that the chosen crate implements draft -11 exactly by running the draft's test vectors, and record the result in the crate's tests. If a later draft or RFC changes the algorithm, it becomes a new suite. X-Wing private keys are 32-byte seeds, public keys are 1216 bytes and encapsulations are 1120 bytes.
 
@@ -109,7 +109,7 @@ All derivations use HKDF-SHA256. `info` is always `label || 0x00 || fields`, so 
 | `bello/sas/v1` | Invitation transcript hash | Empty | None | 8 | Safety code: the output as u64, mod 10^6, shown as six digits |
 | `bello/recovery/sign/v1` | Recovery seed (32) | Space id | None | 32 | Ed25519 private key seed of the space's recovery key |
 | `bello/recovery/kem/v1` | Recovery seed (32) | Space id | None | 32 | X-Wing private key seed (draft -11 key derivation) of the space's recovery key |
-| `bello/local/v1` | Local storage key | Empty | Table id (u16), record id (16) | 32 | Per-record key, only if chunk 11 chooses per-record AEAD |
+| `bello/local/v1` | Local storage key | Empty | Table id (u16), record id (16) | 32 | Per-record key, only if chunk 11 chooses per-record AEAD. Table id `0xFFFF` is reserved for the insecure test key wrappers and never used by local storage |
 
 HPKE `info`, `psk_id` and exporter labels are in the same namespace:
 
@@ -139,12 +139,16 @@ Keeping the log signing key separate lets the app require local user verificatio
 
 ### Platform protection of keys at rest
 
-Private keys never leave the device. At rest they are encrypted under a **platform wrapping key** that the operating system holds and will not export. The apps implement this through a small UniFFI callback interface (`KeyWrapper`: wrap and unwrap a blob, with a protection class), so the Rust core never touches platform APIs directly. The Secure Enclave and StrongBox can't hold Curve25519 or ML-KEM keys, which is why protocol keys live in Rust and only the wrapping key lives in hardware.
+Private keys never leave the device. At rest they are encrypted under a **platform wrapping key** that the operating system holds and will not export. The apps implement this through a small UniFFI callback interface (`KeyWrapper`: wrap and unwrap a blob under a named wrapping key, with a protection class; the core uses one key name per class, `bello.device.v1` and `bello.admin.v1`), so the Rust core never touches platform APIs directly. The Secure Enclave and StrongBox can't hold Curve25519 or ML-KEM keys, which is why protocol keys live in Rust and only the wrapping key lives in hardware.
 
 Two protection classes:
 
 - **Device class** wraps content signing keys, KEM keys and the local storage key. It is available after the first unlock since boot and needs no biometric, so a communicator's device can always speak.
 - **Admin class** wraps log signing keys. Each use requires local user verification.
+
+Every wrapping key gets a key id when it is created (16 random bytes stored beside it, or SHA-256 of a Secure Enclave key's public key), and every blob starts with the id of the key that made it. On unwrap, a missing key or a different id is reported as **key invalidated**; only a blob whose id matches but which fails authentication is a plain failure. Without the id, a blob restored onto another device, where a wrapping key with the same name already exists, would fail like a tampered blob, and the app couldn't tell that it must replace its keys. What the app does then depends on the class: an invalidated device-class key means the device's keys for the space are lost, so it pairs again; an invalidated admin-class key loses only the log signing key, so the device sets up a new log signing key for the space and keeps its device keys.
+
+Before the first unlock since boot, device-class keys can't be used yet (iOS returns `errSecInteractionNotAllowed` for after-first-unlock items; Android credential-encrypted storage isn't available). The wrapper reports this as **locked**, a temporary state, never as invalidated or not available, so a device that starts in the background doesn't throw away its keys.
 
 | Platform | Wrapping key | Device class | Admin class | Backup exclusion |
 | --- | --- | --- | --- | --- |
@@ -154,13 +158,15 @@ Two protection classes:
 | Windows | TPM-backed, non-exportable CNG key (Microsoft Platform Crypto Provider) when a TPM is available; otherwise DPAPI in user scope | Usable while the user is signed in | Windows Hello user verification where available; otherwise an app passcode | Key blobs stored in local (non-roaming) app data |
 | Linux | Secret Service (libsecret) when available; otherwise a key file readable only by the app's user | Usable while the user session runs | App passcode | Key blobs outside synced folders |
 
+Open question for the Android platform chunk: `KeyGenParameterSpec` defaults to `setInvalidatedByBiometricEnrollment(true)` for keys that need biometric-strong authentication on every use, so enrolling a new fingerprint would silently invalidate the admin-class key and remove the device's admin capability (iOS `.userPresence` survives enrolment changes). The options are to set `setInvalidatedByBiometricEnrollment(false)`, or to accept the invalidation and re-enrol the admin key by setting up a new log signing key. Not decided here.
+
 The device class needs only Keystore AES keys (API level 23), so older Android wall panels and school Chromebooks can still be device-only members or non-admin authors. The admin class needs API level 30. A weaker alternative for older devices, per-use biometric-only authentication through a `CryptoObject` with no passcode fallback, is possible but not planned. The Android app's minimum SDK is a product decision, not set by this design.
 
 Honest limits:
 
 - On Windows without a TPM (DPAPI) and on Linux, any process running as the same user can unwrap the keys. Linux protection is software-only; at-rest protection on a stolen Linux device relies on full-disk encryption. A headless wall panel often has no Secret Service and uses the key file.
 - A device that has been unlocked since boot keeps device-class keys available to the operating system while locked. "A stolen, locked device reveals nothing" holds only before the first unlock after boot, or against attackers who cannot exploit the OS.
-- If key blobs are restored from a backup anyway, the platform wrapping key is missing and unwrapping fails. The app then treats itself as a new device and pairs again. It never reuses a restored per-device sequence counter.
+- If key blobs are restored from a backup anyway, the platform wrapping key is missing or has a different key id, and unwrapping reports the key as invalidated. The app then treats itself as a new device and pairs again. It never reuses a restored per-device sequence counter.
 
 ### Author records
 

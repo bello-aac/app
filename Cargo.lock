@@ -146,6 +146,10 @@ dependencies = [
 [[package]]
 name = "bello-core"
 version = "0.0.0"
+dependencies = [
+ "bello-crypto",
+ "getrandom",
+]
 
 [[package]]
 name = "bello-crypto"
@@ -173,6 +177,7 @@ name = "bello-ffi"
 version = "0.0.0"
 dependencies = [
  "bello-core",
+ "bello-crypto",
  "thiserror",
  "uniffi",
 ]

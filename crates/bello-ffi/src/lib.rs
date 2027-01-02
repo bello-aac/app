@@ -4,11 +4,15 @@
 
 //! UniFFI bindings for the Bello AAC core.
 //!
-//! For now this crate exists to prove the binding path: a function, a
-//! record, an object with state and an error type, each called from Swift
-//! and Kotlin in CI. The real API follows the data model design.
+//! It started as a proof of the binding path: a function, a record, an
+//! object with state and an error type, each called from Swift and Kotlin in
+//! CI. [`keys`] adds the first real API: the `KeyWrapper` callback interface
+//! that apps implement with platform key storage, and the `DeviceKeyStore`
+//! that uses it. The rest of the API follows the data model design.
 
 use std::sync::Mutex;
+
+pub mod keys;
 
 uniffi::setup_scaffolding!();
 

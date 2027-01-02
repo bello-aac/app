@@ -10,4 +10,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Software key wrappers for tests and tooling only. They give no protection at
+# rest and never ask for user verification. Never enable this in an app build.
+insecure-test-key-wrappers = ["dep:getrandom"]
+
 [dependencies]
+bello-crypto = { path = "../bello-crypto" }
+# The same version bello-crypto pins. Only the insecure test key wrappers use it.
+getrandom = { version = "=0.4.4", default-features = false, optional = true }
+
+[dev-dependencies]
+getrandom = { version = "=0.4.4", default-features = false }

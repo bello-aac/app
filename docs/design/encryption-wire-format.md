@@ -222,7 +222,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/sas/v1` | Invitation transcript hash | Empty | none | 8 | Safety code: `u64(output) mod 1 000 000`, six decimal digits with leading zeros |
 | `bello/recovery/sign/v1` | Recovery seed (32) | Space id | none | 32 | Ed25519 seed of the space's recovery key |
 | `bello/recovery/kem/v1` | Recovery seed (32) | Space id | none | 32 | X-Wing seed of the space's recovery key |
-| `bello/local/v1` | Local storage key | Empty | u16(table id) \|\| record id (16) | 32 | Per-record local key (device-local, not on the wire; only if chunk 11 chooses per-record AEAD) |
+| `bello/local/v1` | Local storage key | Empty | u16(table id) \|\| record id (16) | 32 | Per-record local key (device-local, not on the wire; only if chunk 11 chooses per-record AEAD). Table id `0xFFFF` is reserved for the insecure test key wrappers (4.6) and never used by local storage |
 
 ### 4.3 HPKE labels
 
@@ -265,6 +265,21 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | Pairing channel message | ChaCha20-Poly1305 | Rendezvous id (16 bytes) |
 | Invitation message n | XChaCha20-Poly1305 | `"bello/invite/msg/v1" \|\| 0x00 \|\| mailbox id \|\| u8(n)` (37 bytes) |
 | Media segment | ChaCha20-Poly1305 | Empty |
+
+### 4.6 Device-local labels
+
+These never leave the device and never reach the server. They are listed so no other use picks the same label.
+
+| Label | Use | Exact bytes |
+| --- | --- | --- |
+| `bello/keyblob/v1` | Plaintext the core hands to the platform `KeyWrapper` for one device key | `label \|\| 0x00 \|\| u8(purpose) \|\| space id (16) \|\| secret (32)` (66 bytes). Purpose 1 is the content signing key (device class), 2 the KEM key (device class), 3 the log signing key (admin class). The core checks the whole header after unwrapping. |
+| `bello/test-key-wrapper/v1` | Associated data of the insecure software wrappers used only in tests and tooling (`bello_core::keys::insecure`) | `label \|\| 0x00 \|\| u8(class) \|\| key id (16) \|\| record id (16) \|\| key name`, with class 1 for device and 2 for admin. These wrappers derive their sealing keys with `bello/local/v1` and table id `0xFFFF`, which local storage must never use. |
+
+**Stored key record.** A device keeps its wrapped keys for one space in a record (`WrappedSpaceKeys`), also device-local:
+
+`u8(version = 1) || space id (16) || u8(flags) || blob(content signing) || blob(KEM) || [blob(log signing)]`
+
+`blob(x)` is `u32(len(x)) || x`, big-endian, with `1 <= len(x) <= 4096`. Flag bit `0x01` means the log signing blob is present; other bits must be zero, and no bytes may follow the last blob. Each blob is what the platform `KeyWrapper` returned for a `bello/keyblob/v1` plaintext, and starts with the wrapping key id. Version 1 implies the wrapping key names `bello.device.v1` (content signing and KEM blobs) and `bello.admin.v1` (log signing blob); using a new key name needs a new record version. The record is not authenticated as a whole: the space id in it is confirmed only when a blob unwraps, because each blob binds its space id.
 
 ## 5. Membership log
 
