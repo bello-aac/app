@@ -28,14 +28,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use crate::ids::{DeviceKeyId, DocumentId, SpaceId};
-
-/// The hash label for peer derivation (encryption wire format section 4.4).
-/// `bello_crypto::hash::crdt_peer` computes the same value; a test checks
-/// that they agree.
-pub const CRDT_PEER_LABEL: &str = "bello/crdt-peer/v1";
 
 /// How many of the highest `u64` values are treated as reserved.
 ///
@@ -86,24 +79,21 @@ pub fn is_reserved(peer: u64) -> bool {
     peer > u64::MAX - RESERVED_PEERS
 }
 
-/// The peer id for `session`, whether or not it is reserved.
+/// The peer id for `session`, whether or not it is reserved:
+/// `bello/crdt-peer/v1` (encryption wire format section 4.4) through
+/// bello-crypto's typed hash.
 pub fn derive_peer(
     space: &SpaceId,
     document: &DocumentId,
     device: &DeviceKeyId,
     session: u64,
 ) -> u64 {
-    let mut hasher = Sha256::new();
-    hasher.update(CRDT_PEER_LABEL.as_bytes());
-    hasher.update([0x00]);
-    hasher.update(space.as_bytes());
-    hasher.update(document.as_bytes());
-    hasher.update(device.as_bytes());
-    hasher.update(session.to_be_bytes());
-    let digest = hasher.finalize();
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&digest[..8]);
-    u64::from_be_bytes(first)
+    bello_crypto::hash::crdt_peer(
+        &bello_crypto::SpaceId(space.0),
+        &bello_crypto::DocumentId(document.0),
+        &bello_crypto::KeyId(device.0),
+        session,
+    )
 }
 
 /// The first session at or after `from` whose peer id isn't reserved, with
@@ -321,38 +311,28 @@ mod tests {
         (SpaceId([1; 16]), DocumentId([2; 16]), DeviceKeyId([3; 16]))
     }
 
+    /// Written out from the formula with plain SHA-256, so the ids reach
+    /// bello-crypto in the right order and the session as a big-endian u64.
+    /// bello-crypto's own vectors check `crdt_peer` against the independent
+    /// Python implementation.
     #[test]
     fn derivation_is_the_labelled_hash() {
         let (space, doc, device) = ids();
-        let mut input = Vec::new();
-        input.extend_from_slice(b"bello/crdt-peer/v1\0");
-        input.extend_from_slice(&[1; 16]);
-        input.extend_from_slice(&[2; 16]);
-        input.extend_from_slice(&[3; 16]);
-        input.extend_from_slice(&5u64.to_be_bytes());
-        let digest = Sha256::digest(&input);
-        let expected = u64::from_be_bytes(digest[..8].try_into().unwrap());
-        assert_eq!(derive_peer(&space, &doc, &device, 5), expected);
+        for session in [0, 1, 5, u64::MAX] {
+            let mut input = Vec::new();
+            input.extend_from_slice(b"bello/crdt-peer/v1\0");
+            input.extend_from_slice(&[1; 16]);
+            input.extend_from_slice(&[2; 16]);
+            input.extend_from_slice(&[3; 16]);
+            input.extend_from_slice(&session.to_be_bytes());
+            let digest = bello_crypto::hash::sha256(&input);
+            let expected = u64::from_be_bytes(digest[..8].try_into().unwrap());
+            assert_eq!(derive_peer(&space, &doc, &device, session), expected);
+        }
         assert_ne!(
             derive_peer(&space, &doc, &device, 5),
             derive_peer(&space, &doc, &device, 6)
         );
-    }
-
-    #[test]
-    fn matches_bello_crypto() {
-        let (space, doc, device) = ids();
-        for session in [0, 1, 7, u64::MAX] {
-            assert_eq!(
-                derive_peer(&space, &doc, &device, session),
-                bello_crypto::hash::crdt_peer(
-                    &bello_crypto::SpaceId(space.0),
-                    &bello_crypto::DocumentId(doc.0),
-                    &bello_crypto::KeyId(device.0),
-                    session,
-                )
-            );
-        }
     }
 
     #[test]

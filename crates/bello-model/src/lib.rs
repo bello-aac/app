@@ -10,7 +10,7 @@
 //!
 //! | Module | What it provides |
 //! | --- | --- |
-//! | [`cbor`] | The wire format's deterministic CBOR profile: a value type, the one encoder and a strict decoder |
+//! | [`cbor`] | The `bello-cbor` crate, re-exported: the wire format's deterministic CBOR profile, whose [`cbor::Value`] the codec reads and writes |
 //! | [`codec`] | The data model's mapping onto the profile: field maps, enumerated values, keyed collections, lists, omission of nulls and empty collections |
 //! | [`ids`] | [`Id`], [`AuthorId`], [`DeviceKeyId`], [`SpaceId`], [`DocumentId`] |
 //! | [`values`] | [`Lang`], [`LocalText`], [`Colour`], [`CivilDate`], [`CivilTime`], [`Rect`], [`Area`], [`ImageRef`], [`Licence`], [`Provenance`] |
@@ -21,7 +21,11 @@
 //! | [`record`] | Action records, the commit message of every change |
 //! | [`vocab`] | The vocabulary draft: entities, the action API, invariants 2 to 10, layout confirmations |
 
-pub mod cbor;
+/// The wire format's deterministic CBOR profile. Re-exported because
+/// [`Encode`] and [`Decode`] work on its [`Value`](cbor::Value), and so that
+/// [`enumerated!`] can name it.
+pub use bello_cbor as cbor;
+
 pub mod codec;
 pub mod crdt;
 pub mod deep;

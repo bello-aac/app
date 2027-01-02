@@ -13,17 +13,16 @@ workspace = true
 # Versions are pinned exactly: the encoding and the state hash must not change
 # silently, so upgrades are deliberate and re-run the vector tests.
 [dependencies]
-# The same version bello-crypto pins. Used only for the state hash until
-# bello-crypto exposes its typed hash labels.
-sha2 = { version = "=0.11.3", default-features = false }
+# The deterministic CBOR profile: the one codec and the one source of profile
+# error codes (docs/design/vectors/cbor.json).
+bello-cbor = { path = "../bello-cbor" }
+# The typed labelled hashes: peer derivation and the state hash.
+bello-crypto = { path = "../bello-crypto" }
 # CRDT for drafts (MIT). Pinned exactly: merge behaviour and the encoding must
 # not change silently (data model, "How the core uses Loro").
 loro = "=1.21.4"
 
 [dev-dependencies]
-# Cross-checks peer derivation and the state hash label against bello-crypto's
-# typed hash helpers.
-bello-crypto = { path = "../bello-crypto" }
 hex = "=0.4.3"
 proptest = "=1.12.0"
 serde_json = "=1.0.158"

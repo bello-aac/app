@@ -28,7 +28,7 @@ fn profile_value() -> impl Strategy<Value = Value> {
     leaf.prop_recursive(6, 64, 4, |inner| {
         prop_oneof![
             vec(inner.clone(), 0..4).prop_map(Value::Array),
-            btree_map(any::<u64>(), inner, 0..4).prop_map(Value::Map),
+            btree_map(any::<u64>(), inner, 0..4).prop_map(Value::from),
         ]
     })
 }
@@ -268,5 +268,8 @@ fn empty_maps_and_collections_are_omitted() {
     let Value::Map(map) = cbor::decode(&bytes).unwrap() else {
         panic!()
     };
-    assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![1, 3, 5, 6]);
+    assert_eq!(
+        map.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+        vec![1, 3, 5, 6]
+    );
 }

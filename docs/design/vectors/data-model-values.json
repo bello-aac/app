@@ -2,7 +2,7 @@
  "spec": "data-model-wire-format",
  "file_format": 1,
  "name": "values",
- "description": "Encodings of the data model value types and rejected encodings. Valid cases give the value as JSON and its deterministic encoding; decoding the encoding must give the value back. In JSON values, Ids are 32 lowercase hex digits, Rect and Area are [4 integers], LocalText is an object from language tag to text, enumerated values are their names, and a null field is absent; an Id case's value is value_hex. Invalid cases give an encoding and the error a strict decoder reports for that type, in the order of section 9 of the data model wire format where a case has several faults. Error codes: truncated, trailing-bytes, non-minimal, indefinite-length, forbidden-type, map-key-type, unsorted-keys, duplicate-key, too-deep, invalid-utf8, wrong-type, null, unknown-key, missing-key, wrong-length, wrong-size, empty-list, empty-structure, bad-enum, out-of-range, unsorted-collection, duplicate-collection-key, bad-text.",
+ "description": "Encodings of the data model value types and rejected encodings. Valid cases give the value as JSON and its deterministic encoding; decoding the encoding must give the value back. In JSON values, Ids are 32 lowercase hex digits, Rect and Area are [4 integers], LocalText is an object from language tag to text, enumerated values are their names, and a null field is absent; an Id case's value is value_hex. Invalid cases give an encoding and the error a strict decoder reports for that type, in the order of section 9 of the data model wire format where a case has several faults. Error codes for the CBOR profile are those of cbor.json: truncated, trailing-bytes, non-shortest, indefinite-length, reserved, negative-integer, tag, float, simple-value, non-integer-key, duplicate-key, unsorted-keys, too-deep, invalid-utf8. Error codes for the structure: wrong-type, null, unknown-key, missing-key, wrong-length, wrong-size, empty-list, empty-structure, bad-enum, out-of-range, unsorted-collection, duplicate-collection-key, bad-text.",
  "cases": [
   {
    "name": "pattern id",
@@ -374,7 +374,7 @@
    "inputs": {
     "encoding_hex": "841800000101"
    },
-   "error": "non-minimal"
+   "error": "non-shortest"
   },
   {
    "name": "non-minimal length",
@@ -383,7 +383,7 @@
    "inputs": {
     "encoding_hex": "980400000101"
    },
-   "error": "non-minimal"
+   "error": "non-shortest"
   },
   {
    "name": "indefinite-length array",
@@ -401,7 +401,7 @@
    "inputs": {
     "encoding_hex": "840000f93c0001"
    },
-   "error": "forbidden-type"
+   "error": "float"
   },
   {
    "name": "negative component",
@@ -410,7 +410,7 @@
    "inputs": {
     "encoding_hex": "8420000101"
    },
-   "error": "forbidden-type"
+   "error": "negative-integer"
   },
   {
    "name": "tagged item",
@@ -419,7 +419,25 @@
    "inputs": {
     "encoding_hex": "c18400000101"
    },
-   "error": "forbidden-type"
+   "error": "tag"
+  },
+  {
+   "name": "undefined element",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "84f7000101"
+   },
+   "error": "simple-value"
+  },
+  {
+   "name": "reserved additional information",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "841c000101"
+   },
+   "error": "reserved"
   },
   {
    "name": "truncated",
@@ -473,7 +491,7 @@
    "inputs": {
     "encoding_hex": "a50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f4617801"
    },
-   "error": "map-key-type"
+   "error": "non-integer-key"
   },
   {
    "name": "invalid UTF-8",
@@ -950,7 +968,7 @@
    "inputs": {
     "encoding_hex": "a1001800"
    },
-   "error": "non-minimal"
+   "error": "non-shortest"
   }
  ]
 }

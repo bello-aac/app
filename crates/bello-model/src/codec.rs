@@ -24,14 +24,16 @@
 //! mistake. [`to_bytes`] refuses an omitted value outright.
 //!
 //! Decoders are strict and check in a fixed order (data model wire format,
-//! section 9): the whole input against the profile first; then, in a map,
-//! unknown keys, then each defined key in ascending order (missing, then the
-//! value's own checks, depth first), then rules across fields. `null` is
-//! rejected everywhere ([`DecodeError::Null`]), and so is an empty array.
+//! section 9): the whole input against the profile first, with `bello-cbor`
+//! (its errors arrive as [`DecodeError::Cbor`]); then, in a map, unknown
+//! keys, then each defined key in ascending order (missing, then the value's
+//! own checks, depth first), then rules across fields. `null` is rejected
+//! everywhere ([`DecodeError::Null`]), and so is an empty array.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cbor::{self, Value};
+use bello_cbor::{Limits, Value};
+
 use crate::error::{DecodeError, EncodeError};
 
 /// A type with a published-state encoding.
@@ -66,12 +68,26 @@ pub fn to_bytes<T: Encode + ?Sized>(value: &T) -> Result<Vec<u8>, EncodeError> {
     if value.is_omitted() {
         return Err(EncodeError::Omitted);
     }
-    cbor::encode(&value.to_value())
+    Ok(bello_cbor::encode(&value.to_value())?)
 }
 
 /// Decodes a value from bytes, strictly: profile first, then structure.
+///
+/// The profile's decoder builds a tree of the whole input first, which can
+/// take about 40 times the input's size. For input from another device, such
+/// as a published state, use [`from_bytes_with_limits`].
 pub fn from_bytes<T: Decode>(bytes: &[u8]) -> Result<T, DecodeError> {
-    T::from_value(&cbor::decode(bytes)?)
+    from_bytes_with_limits(bytes, Limits::default())
+}
+
+/// As [`from_bytes`], within `limits`: more data items than
+/// `limits.max_items` fail with `too-many-items` before the tree is
+/// allocated. `limits.max_depth` counts from the outermost item of `bytes`,
+/// which is right for a published state: it is an encoding of its own (a
+/// publish payload carries it compressed in a byte string), not an item
+/// read in place inside an open container.
+pub fn from_bytes_with_limits<T: Decode>(bytes: &[u8], limits: Limits) -> Result<T, DecodeError> {
+    T::from_value(&bello_cbor::decode_with_limits(bytes, limits)?)
 }
 
 /// The error for an item of the wrong type: [`DecodeError::Null`] for `null`,
@@ -348,29 +364,42 @@ impl MapWriter {
         }
     }
 
-    /// The finished map.
+    /// The finished map, its entries in ascending key order.
     pub fn finish(self) -> Value {
-        Value::Map(self.0)
+        Value::from(self.0)
     }
 }
 
 /// Reads the map of an entity or small value structure.
+///
+/// Unknown keys are checked up front, in [`new`](Self::new), before any
+/// field: section 9's order reports `unknown-key` before `missing-key` or any
+/// error in a field's value. (`bello_cbor::Fields` reports an unknown key
+/// only when the read reaches it, so it isn't used here.)
 #[derive(Debug)]
 pub struct MapReader<'a> {
-    map: &'a BTreeMap<u64, Value>,
+    /// The map's entries. Maps are small, so lookups scan them.
+    entries: &'a [(u64, Value)],
 }
 
 impl<'a> MapReader<'a> {
     /// Starts reading a map whose keys must all be in `known`.
     pub fn new(value: &'a Value, known: &[u64]) -> Result<Self, DecodeError> {
-        let map = match value {
-            Value::Map(map) => map,
+        let entries = match value {
+            Value::Map(entries) => entries.as_slice(),
             other => return Err(type_error(other)),
         };
-        if map.keys().any(|k| !known.contains(k)) {
+        if entries.iter().any(|(k, _)| !known.contains(k)) {
             return Err(DecodeError::UnknownKey);
         }
-        Ok(Self { map })
+        Ok(Self { entries })
+    }
+
+    /// The value at `key`, if present.
+    fn get(&self, key: u64) -> Option<&'a Value> {
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (*k == key).then_some(v))
     }
 
     /// Starts reading the map of a structure that is omitted when every
@@ -379,7 +408,7 @@ impl<'a> MapReader<'a> {
     /// [`DecodeError::EmptyStructure`].
     pub fn new_omittable(value: &'a Value, known: &[u64]) -> Result<Self, DecodeError> {
         let reader = Self::new(value, known)?;
-        if reader.map.is_empty() {
+        if reader.entries.is_empty() {
             return Err(DecodeError::EmptyStructure);
         }
         Ok(reader)
@@ -387,13 +416,12 @@ impl<'a> MapReader<'a> {
 
     /// True if the map has `key`.
     pub fn has(&self, key: u64) -> bool {
-        self.map.contains_key(&key)
+        self.get(key).is_some()
     }
 
     /// A required field.
     pub fn field<T: Decode>(&self, key: u64) -> Result<T, DecodeError> {
-        self.map
-            .get(&key)
+        self.get(key)
             .ok_or(DecodeError::MissingKey)
             .and_then(T::from_value)
     }
@@ -404,21 +432,18 @@ impl<'a> MapReader<'a> {
         key: u64,
         f: impl FnOnce(&Value) -> Result<T, DecodeError>,
     ) -> Result<T, DecodeError> {
-        self.map
-            .get(&key)
-            .ok_or(DecodeError::MissingKey)
-            .and_then(f)
+        self.get(key).ok_or(DecodeError::MissingKey).and_then(f)
     }
 
     /// The raw item at `key`, if present, for a decoder that needs to look
     /// inside it before deciding how to decode it.
     pub fn optional_value(&self, key: u64) -> Option<&'a Value> {
-        self.map.get(&key)
+        self.get(key)
     }
 
     /// A field that may be null (absent).
     pub fn optional<T: Decode>(&self, key: u64) -> Result<Option<T>, DecodeError> {
-        self.map.get(&key).map(T::from_value).transpose()
+        self.get(key).map(T::from_value).transpose()
     }
 
     /// A collection, list or LocalText field: empty when absent.
@@ -547,7 +572,7 @@ mod tests {
     }
 
     fn map(entries: Vec<(u64, Value)>) -> Value {
-        Value::Map(entries.into_iter().collect())
+        Value::from(entries.into_iter().collect::<BTreeMap<_, _>>())
     }
 
     fn uints(ns: &[u64]) -> Value {

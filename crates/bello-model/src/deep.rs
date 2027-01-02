@@ -36,9 +36,8 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use sha2::{Digest, Sha256};
+use bello_cbor::{Limits, MAX_DEPTH, Value};
 
-use crate::cbor::{self, MAX_DEPTH, Value};
 use crate::enumerated;
 use crate::error::{DecodeError, StateError};
 
@@ -150,11 +149,6 @@ pub const MAP_MARKER: u64 = 1;
 /// The encoding's marker for a Loro list or movable list.
 pub const LIST_MARKER: u64 = 2;
 
-/// The hash label of the state hash (wire format section 4.4).
-// TODO: use bello-crypto's typed hash-label module for `bello/state/v1` once
-// it lands (branch crypto-envelopes), and drop the direct sha2 dependency.
-pub const STATE_HASH_LABEL: &str = "bello/state/v1";
-
 /// A value in a Loro document's deep value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeepValue {
@@ -198,9 +192,9 @@ pub fn to_cbor(value: &DeepValue) -> Result<Value, StateError> {
             DeepValue::Null => Value::Null,
             DeepValue::Bool(b) => Value::Bool(*b),
             DeepValue::I64(n) => {
-                Value::Uint(u64::try_from(*n).map_err(|_| StateError::NegativeInteger)?)
+                Value::Uint(u64::try_from(*n).map_err(|_| StateError::NegativeI64)?)
             }
-            DeepValue::Double(_) => return Err(StateError::Float),
+            DeepValue::Double(_) => return Err(StateError::Double),
             DeepValue::String(s) => Value::Text(s.clone()),
             DeepValue::Binary(b) => Value::Bytes(b.clone()),
             DeepValue::UnsupportedContainer => return Err(StateError::UnsupportedContainer),
@@ -237,12 +231,20 @@ pub fn to_cbor(value: &DeepValue) -> Result<Value, StateError> {
 /// label.
 pub fn encode(value: &DeepValue) -> Result<Vec<u8>, StateError> {
     let item = to_cbor(value)?;
-    cbor::encode(&item).map_err(|_| StateError::TooDeep)
+    // `to_cbor` has checked the depth and builds no CBOR maps, so the
+    // profile's encoder can't refuse the item.
+    bello_cbor::encode(&item).map_err(|_| StateError::TooDeep)
 }
 
-/// Decodes the encoding of a deep value strictly.
+/// Decodes the encoding of a deep value strictly. For input from another
+/// device, use [`decode_with_limits`].
 pub fn decode(bytes: &[u8]) -> Result<DeepValue, DecodeError> {
-    from_cbor(&cbor::decode(bytes)?)
+    decode_with_limits(bytes, Limits::default())
+}
+
+/// As [`decode`], within `limits` (see [`crate::codec::from_bytes_with_limits`]).
+pub fn decode_with_limits(bytes: &[u8], limits: Limits) -> Result<DeepValue, DecodeError> {
+    from_cbor(&bello_cbor::decode_with_limits(bytes, limits)?)
 }
 
 /// Maps a CBOR item back to a deep value, rejecting anything [`to_cbor`]
@@ -314,13 +316,10 @@ pub fn state_hash(value: &DeepValue) -> Result<StateHash, StateError> {
     Ok(state_hash_of_encoding(&encode(value)?))
 }
 
-/// The state hash over an already encoded deep value.
+/// The state hash over an already encoded deep value: `bello/state/v1`
+/// through bello-crypto's typed hash.
 pub fn state_hash_of_encoding(encoding: &[u8]) -> StateHash {
-    let mut hasher = Sha256::new();
-    hasher.update(STATE_HASH_LABEL.as_bytes());
-    hasher.update([0x00]);
-    hasher.update(encoding);
-    StateHash(hasher.finalize().into())
+    StateHash(bello_crypto::hash::state_hash(encoding))
 }
 
 #[cfg(test)]
@@ -388,9 +387,11 @@ mod tests {
     fn invalid_documents() {
         assert_eq!(
             state_hash(&DeepValue::I64(-1)),
-            Err(StateError::NegativeInteger)
+            Err(StateError::NegativeI64)
         );
-        assert_eq!(state_hash(&DeepValue::Double(0.5)), Err(StateError::Float));
+        assert_eq!(state_hash(&DeepValue::Double(0.5)), Err(StateError::Double));
+        assert_eq!(StateError::NegativeI64.code(), "negative-i64");
+        assert_eq!(StateError::Double.code(), "double");
         assert_eq!(
             state_hash(&DeepValue::List(vec![DeepValue::UnsupportedContainer])),
             Err(StateError::UnsupportedContainer)

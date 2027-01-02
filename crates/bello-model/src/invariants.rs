@@ -25,7 +25,8 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use crate::cbor::MAX_DEPTH;
+use bello_cbor::MAX_DEPTH;
+
 use crate::deep::{DeepValue, DocumentRoots};
 use crate::ids::Id;
 use crate::values::{
