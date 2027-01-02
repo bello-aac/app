@@ -111,10 +111,20 @@ fn an_author_re_applies_work_caught_in_a_quarantine() {
     let offered = reapply::quarantined_from(&r, &[DeviceKeyId([2; 16])]);
     assert_eq!(offered, vec![e2.envelope_hash]);
     assert_eq!(
-        reapply::prepare(&r, &[e0.envelope_hash]).unwrap_err(),
+        reapply::prepare(&r, &[DeviceKeyId([2; 16])], &[e0.envelope_hash]).unwrap_err(),
         ReapplyError::NotQuarantined(e0.envelope_hash)
     );
-    let work = reapply::prepare(&r, &offered).unwrap();
+    // Another author can't re-apply device 2's work, nor device 2 the
+    // equivocating device's.
+    assert_eq!(
+        reapply::prepare(&r, &[DeviceKeyId([1; 16])], &offered).unwrap_err(),
+        ReapplyError::NotTheAuthors(e2.envelope_hash)
+    );
+    assert_eq!(
+        reapply::prepare(&r, &[DeviceKeyId([2; 16])], &[e1.envelope_hash]).unwrap_err(),
+        ReapplyError::NotTheAuthors(e1.envelope_hash)
+    );
+    let work = reapply::prepare(&r, &[DeviceKeyId([2; 16])], &offered).unwrap();
     assert!(work.touched.iter().any(|p| p[0] == "pages" && p.len() > 3));
 
     let before = r.working().version();
@@ -210,7 +220,7 @@ fn media_re_apply_adds_new_items_and_copies_editable_fields() {
         r.status(&e2.envelope_hash),
         Some(Status::DependentQuarantined { .. })
     ));
-    let work = reapply::prepare(&r, &[e2.envelope_hash]).unwrap();
+    let work = reapply::prepare(&r, &[DeviceKeyId([2; 16])], &[e2.envelope_hash]).unwrap();
     r.working_mut().reapply(&work).unwrap();
     let lib = r.working().model();
     assert_eq!(lib.items[&first.original].alt, text("a red ball"));
@@ -218,4 +228,51 @@ fn media_re_apply_adds_new_items_and_copies_editable_fields() {
     assert!(lib.items.contains_key(&mine.thumb) || lib.items[&mine.original].thumb.is_none());
     // The equivocating envelope's photo isn't brought back.
     assert!(!lib.items.contains_key(&theirs.original));
+}
+
+#[test]
+fn work_waiting_on_a_held_envelope_is_refused() {
+    // Device 2's edit builds on device 1's second envelope, which never
+    // arrives, and device 2 also equivocates on a later envelope that
+    // builds on the edit, so the edit's envelope is still quarantined
+    // only through its dependency: held, not re-appliable.
+    let f = generate(2, 20, 3);
+    let mut x = VocabularyDraft::new(peer(1));
+    x.create(f.home, f.zones.clone(), f.pages.clone()).unwrap();
+    let e0 = sealed(&x, &VersionVector::new(), 1, 1);
+    let v0 = x.version();
+    let rename = |d: &mut VocabularyDraft, name: &str| {
+        let page = f.pages[0].0;
+        let content = PageContent {
+            name: text(name),
+            ..d.model().pages[&page].content.clone()
+        };
+        d.edit_page(page, content).unwrap();
+    };
+    rename(&mut x, "Later");
+    let _never = sealed(&x, &v0, 1, 2);
+    let mut y = VocabularyDraft::new(peer(2));
+    y.import(&x.export_updates(&VersionVector::new())).unwrap();
+    let before = y.version();
+    rename(&mut y, "Mine");
+    let mine = sealed(&y, &before, 2, 1);
+    let mut r = Replica::new(
+        SPACE,
+        DOC,
+        DocumentType::Vocabulary,
+        VocabularyDraft::new(peer(3)),
+        [peer(3)],
+        CheckMode::Direct,
+    );
+    r.add([e0, mine.clone()]);
+    assert!(matches!(
+        r.status(&mine.envelope_hash),
+        Some(Status::Held { .. })
+    ));
+    // Held work isn't offered: it may still apply.
+    assert!(reapply::quarantined_from(&r, &[DeviceKeyId([2; 16])]).is_empty());
+    assert_eq!(
+        reapply::prepare(&r, &[DeviceKeyId([2; 16])], &[mine.envelope_hash]).unwrap_err(),
+        ReapplyError::NotQuarantined(mine.envelope_hash)
+    );
 }

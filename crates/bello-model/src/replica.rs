@@ -29,10 +29,13 @@
 //!    document id, [`crate::space::Directory::route`]).
 //! 2. **Peers.** Every listed session's peer is derived from the sender's
 //!    device id and is not reserved, and the updates write under exactly
-//!    those peers. The updates' spans and external dependencies come from
+//!    those peers. The updates' spans and listed dependencies come from
 //!    `decode_import_blob_meta`; after importing, the operation log's
 //!    version vector must have grown only on those peers (and the device's
-//!    own), and cover every span.
+//!    own), and cover every span. A dependency the metadata doesn't list
+//!    (on one of the blob's own peers at or beyond that peer's span end, or
+//!    inside a hole in its span) quarantines the envelope
+//!    ([`Quarantine::UndeclaredDependency`]).
 //! 3. **Lamport values.** Loro 1.21.4 recomputes every imported change's
 //!    Lamport value from its dependencies and ignores the value in the blob
 //!    (confirmed in `tests/loro_confirmations.rs`), so no check is needed.
@@ -41,40 +44,52 @@
 //!    case the later one in `(sender, device seq, envelope hash)` order is a
 //!    duplicate. Honest devices seal each span once (see
 //!    [`crate::outbox`]), so any other overlap is equivocation.
-//! 5. **Hostile input.** A Loro error or panic while decoding or importing
-//!    quarantines the envelope ([`crate::crdt::guarded`]).
+//! 5. **Hostile input.** A Loro error while decoding or importing
+//!    quarantines the envelope. Panics are caught ([`crate::crdt::guarded`])
+//!    as a safety net: a panic is a Loro bug, and a document Loro panicked
+//!    on is never used again.
 //! 6. **Roots.** Every root container the imported operations touch is a
 //!    schema root of kind map ([`crate::crdt::check_roots_in`]), so a
 //!    mergeable child container's synthetic root is refused too.
 //!
-//! Every check depends only on the envelope, its causal past and the other
-//! envelopes' spans, so every device with the same accepted set reaches the
-//! same statuses, whatever order envelopes arrived in. A failure found
-//! while importing (checks 2, 5 and 6) is remembered, and counts while the
-//! envelope could be imported: a device that never held the envelope's
-//! dependencies couldn't have found it, and holds the envelope instead.
+//! Envelopes are imported one at a time in dependency order (a topological
+//! sort over the spans envelopes provide), so every check applies to
+//! exactly one envelope. Every check depends only on the envelope, its
+//! causal past and the other envelopes' spans, so every device with the
+//! same accepted set reaches the same statuses, whatever order envelopes
+//! arrived in. A failure found while importing (checks 2, 5 and 6) is
+//! remembered, and counts while the envelope could be imported: a device
+//! that never held the envelope's dependencies couldn't have found it, and
+//! holds the envelope instead.
 //!
 //! # Scratch copy or direct import
 //!
-//! With [`CheckMode::Scratch`] a batch of importable envelopes is imported
-//! into a copy of the working copy (`LoroDoc::fork`) and checked there; the
+//! With [`CheckMode::Scratch`] the importable envelopes are imported into a
+//! copy of the working copy (`LoroDoc::fork`) and checked there; the
 //! working copy only ever receives checked changes. With
 //! [`CheckMode::Direct`], the default, they are imported into the working
 //! copy, checked there, and the document is rebuilt if a check fails. The
-//! copy is made once per batch, not per envelope; `benches/changes.rs`
+//! copy is made once per round, not per envelope; `benches/changes.rs`
 //! measures both (see [`CheckMode`]).
 //!
-//! # Rebuilds
+//! # Rebuilds and the device's own changes
 //!
 //! A removal (a newly learned cut, a new quarantine, an equivocation)
 //! rebuilds the document: an empty `LoroDoc`, then every accepted envelope
 //! that passes the checks, then the device's own changes that no accepted
-//! envelope covers yet (unsealed, or sealed and not yet echoed back).
+//! envelope covers yet. Own changes come back only while they are unsealed
+//! or sealed and awaiting acceptance: the spans of an own envelope that is
+//! quarantined or dependent-quarantined ([`Replica::record_sealed`]) are
+//! left out. Own changes whose dependency is gone wait inside Loro; the
+//! replica keeps them as update bytes, re-imports them on every rebuild,
+//! and drops them once they are in the document. Before importing into the
+//! working copy, the replica copies the own changes out, so a Loro panic
+//! there loses none of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bello_crypto::{EnvelopeHash, Zeroizing};
-use loro::{EncodedBlobMode, ExportMode, ID, IdSpan, ImportBlobOutcome, LoroDoc, VersionVector};
+use loro::{EncodedBlobMode, ExportMode, ID, IdSpan, LoroDoc, VersionVector};
 
 use crate::change::ChangePayload;
 use crate::crdt::{self, Guarded, guarded};
@@ -85,6 +100,12 @@ use crate::peer::{PeerId, derive_peer, is_reserved};
 
 /// The document a [`Replica`] keeps up to date: a plain Loro document, or a
 /// draft that reads one.
+///
+/// In [`CheckMode::Direct`] the replica imports unchecked envelopes into
+/// [`doc`](Self::doc) and may then rebuild, so nothing may subscribe to the
+/// document's events (they would see changes that are later taken out):
+/// read the document again in [`imported`](Self::imported) and
+/// [`replace`](Self::replace) instead.
 pub trait WorkingCopy {
     /// The Loro document.
     fn doc(&self) -> &LoroDoc;
@@ -152,7 +173,7 @@ pub struct Unreadable {
 pub enum Hostile {
     /// Loro returned an error; its message, for diagnostics only.
     Loro(String),
-    /// Loro panicked.
+    /// Loro panicked (a Loro bug).
     Panicked,
     /// The updates are a snapshot, not updates.
     NotUpdates,
@@ -182,6 +203,10 @@ pub enum Quarantine {
     /// Check 2: the updates write under peers other than the listed
     /// sessions', or don't use every listed session.
     Peers,
+    /// Check 2: a change depends on one of the envelope's own peers at or
+    /// beyond that peer's span end, or inside a hole in its span, which the
+    /// metadata doesn't list.
+    UndeclaredDependency,
     /// Check 4: the envelope's spans overlap these envelopes' with
     /// different updates. Admins are alerted, as for device seqs.
     Equivocation(BTreeSet<EnvelopeHash>),
@@ -223,11 +248,13 @@ pub enum Status {
 /// build, a development laptop, three runs): a scratch copy costs 1.8 to
 /// 3 ms, so one relabel envelope takes 3.5 to 6 ms checked in a copy
 /// against under 0.1 ms checked in the working copy; a rebuild from all 317
-/// envelopes takes 60 to 130 ms, the same as importing them unchecked. The copy grows with
-/// the document and is paid for every honest envelope, while a rebuild is
-/// paid only when a member device sends content that fails a check, which
-/// then stays quarantined. So the default is [`CheckMode::Direct`], the
-/// design's fallback.
+/// envelopes takes 50 to 130 ms, no more than importing them unchecked, and
+/// the cost grows about linearly with the number of envelopes (4,000 small
+/// envelopes: about 60 ms all at once, 30 ms to rebuild). The
+/// copy grows with the document and is paid for every honest envelope,
+/// while a rebuild is paid only when a member device sends content that
+/// fails a check, which then stays quarantined. So the default is
+/// [`CheckMode::Direct`], the design's fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CheckMode {
     /// Import into a copy of the working copy, check, then import into the
@@ -270,6 +297,19 @@ struct Parsed {
     deps: Vec<ID>,
 }
 
+impl Parsed {
+    /// The changes this envelope needs before it can be imported: its
+    /// listed dependencies, and the change before each span.
+    fn requirements(&self) -> impl Iterator<Item = ID> + '_ {
+        self.deps.iter().copied().chain(
+            self.spans
+                .iter()
+                .filter(|s| s.counter.start > 0)
+                .map(|s| ID::new(s.peer, s.counter.start - 1)),
+        )
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     parsed: Option<Parsed>,
@@ -280,12 +320,84 @@ struct Entry {
     /// only while the envelope could be imported: a device that doesn't
     /// hold its dependencies couldn't have found it, and holds it instead.
     learned: Option<Quarantine>,
-    /// Changes its updates need that the metadata didn't list, learned when
-    /// an import left part of it waiting (a gap in its own spans).
-    extra_deps: Vec<ID>,
+    /// Check 4's verdict: equivocation or duplicate.
+    overlap: Option<Status>,
     /// Whether its changes are in the working copy.
     in_doc: bool,
     status: Status,
+}
+
+impl Entry {
+    /// The status that doesn't depend on importing: a fault, equivocation
+    /// or duplicate. `None` for a candidate to import.
+    fn base(&self) -> Option<Status> {
+        match &self.fault {
+            Some(f) => Some(Status::Quarantined(f.clone())),
+            None => self.overlap.clone(),
+        }
+    }
+}
+
+/// One peer's spans: disjoint segments keyed by start, each with its end
+/// and the envelopes whose spans make it up. Honest envelopes never
+/// overlap, so each segment is one envelope's span; overlapping spans merge
+/// into one segment.
+#[derive(Clone, Default)]
+struct PeerSpans {
+    segments: BTreeMap<i32, Segment>,
+}
+
+/// A segment's end, and each envelope's key, start and end in it.
+type Segment = (i32, Vec<(Key, i32, i32)>);
+
+impl PeerSpans {
+    /// The spans that overlap `start..end`.
+    fn overlapping(&self, start: i32, end: i32) -> Vec<(Key, i32, i32)> {
+        let mut out = Vec::new();
+        for (_, (seg_end, spans)) in self.segments.range(..end).rev() {
+            if *seg_end <= start {
+                break;
+            }
+            out.extend(
+                spans
+                    .iter()
+                    .filter(|(_, s, e)| *s < end && start < *e)
+                    .copied(),
+            );
+        }
+        out
+    }
+
+    /// The envelopes whose span holds `counter`.
+    fn holding(&self, counter: i32) -> Vec<Key> {
+        match self.segments.range(..=counter).next_back() {
+            Some((_, (end, spans))) if counter < *end => spans
+                .iter()
+                .filter(|(_, s, e)| *s <= counter && counter < *e)
+                .map(|(k, _, _)| *k)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, key: Key, start: i32, end: i32) {
+        let mut spans = vec![(key, start, end)];
+        let (mut s, mut e) = (start, end);
+        let merged: Vec<i32> = self
+            .segments
+            .range(..end)
+            .rev()
+            .take_while(|(_, (seg_end, _))| *seg_end > start)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in merged {
+            let (seg_end, seg) = self.segments.remove(&k).expect("listed above");
+            s = s.min(k);
+            e = e.max(seg_end);
+            spans.extend(seg);
+        }
+        self.segments.insert(s, (e, spans));
+    }
 }
 
 /// The accepted change envelopes of one document, and the working copy
@@ -299,7 +411,25 @@ pub struct Replica<W: WorkingCopy = LoroDoc> {
     working: W,
     entries: BTreeMap<Key, Entry>,
     hashes: BTreeMap<EnvelopeHash, Key>,
+    /// Entries not in the document.
+    pending: BTreeSet<Key>,
+    /// Readable entries' spans, by peer.
+    spans: BTreeMap<u64, PeerSpans>,
+    /// Envelope pairs whose spans overlap, with whether their updates are
+    /// byte-identical.
+    overlaps: BTreeMap<Key, BTreeMap<Key, bool>>,
     unreadable: BTreeMap<EnvelopeHash, DeviceKeyId>,
+    /// The spans each of this device's sealed envelopes covers.
+    own_sealed: BTreeMap<EnvelopeHash, Vec<IdSpan>>,
+    /// This device's own changes that waited for a dependency at the last
+    /// rebuild, as update bytes.
+    orphans: Vec<Vec<u8>>,
+    /// Statuses as they were when the current call started, for the
+    /// report; `None` for an envelope the call added.
+    before: BTreeMap<EnvelopeHash, Option<Status>>,
+    /// For each own peer, where the own envelopes in the document end (own
+    /// envelopes chain, so they cover a prefix).
+    own_end: BTreeMap<u64, i32>,
     rebuilds: u64,
 }
 
@@ -313,23 +443,13 @@ impl<W: WorkingCopy> core::fmt::Debug for Replica<W> {
     }
 }
 
-/// How to rebuild the state a batch was imported into, to find a culprit.
-#[derive(Clone, Copy)]
-enum Base {
-    /// A copy of the working copy (the batch went into a copy of it).
-    Working,
-    /// The envelopes in the document (the batch went into the working copy
-    /// or a document being rebuilt, which may now be inconsistent).
-    Applied,
-}
-
-/// The outcome of importing one batch.
-enum Batch {
-    /// Every envelope imported and passed.
-    Passed,
-    /// Some envelopes failed; their faults or extra dependencies are
-    /// recorded. The document imported into must be discarded.
-    Failed,
+/// Why importing one envelope failed. The document imported into must be
+/// discarded.
+enum Failed {
+    /// A check failed, or Loro refused the updates.
+    Check,
+    /// Loro panicked; the document may be inconsistent.
+    Panicked,
 }
 
 impl<W: WorkingCopy> Replica<W> {
@@ -355,7 +475,14 @@ impl<W: WorkingCopy> Replica<W> {
             working,
             entries: BTreeMap::new(),
             hashes: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            spans: BTreeMap::new(),
+            overlaps: BTreeMap::new(),
             unreadable: BTreeMap::new(),
+            own_sealed: BTreeMap::new(),
+            orphans: Vec::new(),
+            before: BTreeMap::new(),
+            own_end: BTreeMap::new(),
             rebuilds: 0,
         }
     }
@@ -373,6 +500,15 @@ impl<W: WorkingCopy> Replica<W> {
     /// Adds a peer this device writes under (a new session).
     pub fn add_own_peer(&mut self, peer: PeerId) {
         self.own_peers.insert(peer.get());
+    }
+
+    /// Records that this device sealed `spans` of its own changes into the
+    /// envelope `envelope_hash` ([`crate::outbox::Outgoing::spans`]). If
+    /// that envelope is quarantined, even by the envelope layer without its
+    /// plaintext, its spans are left out of the draft at the next rebuild.
+    /// Local storage persists the record (chunk D12).
+    pub fn record_sealed(&mut self, envelope_hash: EnvelopeHash, spans: Vec<IdSpan>) {
+        self.own_sealed.insert(envelope_hash, spans);
     }
 
     /// The document type.
@@ -397,33 +533,41 @@ impl<W: WorkingCopy> Replica<W> {
         self.entries.iter().map(|(k, e)| (k.2, &e.status))
     }
 
-    /// Changes this device wrote that wait in the working copy for a
-    /// dependency no accepted envelope provides any more, after a rebuild
-    /// removed it. They apply if it returns; otherwise the author can
-    /// re-apply them ([`crate::reapply`]).
-    pub fn orphaned_own_changes(&self) -> Option<Vec<u8>> {
-        self.working.doc().export_pending_updates().ok().flatten()
+    /// Whether this device has own changes waiting for a dependency that no
+    /// accepted envelope provides any more. They apply if it returns;
+    /// otherwise the author can re-apply them ([`crate::reapply`]).
+    pub fn has_orphaned_own_changes(&self) -> bool {
+        !self.orphans.is_empty()
+            || guarded(|| Ok(self.working.doc().export_pending_updates().ok().flatten()))
+                .ok()
+                .flatten()
+                .is_some()
     }
 
     /// Adds accepted envelopes and imports what can be imported.
     pub fn add(&mut self, changes: impl IntoIterator<Item = ReceivedChange>) -> Report {
-        let before = self.snapshot_statuses();
+        self.begin();
+        let mut rebuild = false;
         for c in changes {
-            self.insert(c);
+            rebuild |= self.insert(c);
         }
-        let rebuilt = self.settle();
-        self.report(before, rebuilt)
+        let rebuilt = rebuild && self.rebuild_now(None);
+        let rebuilt = self.settle() || rebuilt;
+        self.finish(rebuilt)
     }
 
     /// Records envelopes the envelope layer quarantined for this document,
     /// whose plaintext isn't available.
     pub fn add_unreadable(&mut self, unreadable: impl IntoIterator<Item = Unreadable>) -> Report {
-        let before = self.snapshot_statuses();
+        self.begin();
+        let mut own = false;
         for u in unreadable {
+            own |= self.own_sealed.contains_key(&u.envelope_hash);
             self.unreadable.insert(u.envelope_hash, u.sender);
         }
-        let rebuilt = self.settle();
-        self.report(before, rebuilt)
+        let rebuilt = own && self.rebuild_now(None);
+        let rebuilt = self.settle() || rebuilt;
+        self.finish(rebuilt)
     }
 
     /// Makes the replica's envelopes exactly `accepted` (with `unreadable`
@@ -435,7 +579,7 @@ impl<W: WorkingCopy> Replica<W> {
         accepted: impl IntoIterator<Item = ReceivedChange>,
         unreadable: impl IntoIterator<Item = Unreadable>,
     ) -> Report {
-        let before = self.snapshot_statuses();
+        self.begin();
         let accepted: Vec<ReceivedChange> = accepted.into_iter().collect();
         let keep: BTreeSet<EnvelopeHash> = accepted.iter().map(|c| c.envelope_hash).collect();
         let gone: Vec<EnvelopeHash> = self
@@ -444,25 +588,25 @@ impl<W: WorkingCopy> Replica<W> {
             .filter(|h| !keep.contains(h))
             .copied()
             .collect();
-        self.unreadable = unreadable
+        let unreadable: BTreeMap<EnvelopeHash, DeviceKeyId> = unreadable
             .into_iter()
             .map(|u| (u.envelope_hash, u.sender))
             .collect();
-        for c in accepted {
-            self.insert(c);
-        }
-        let mut rebuilt = false;
+        let own_newly_unreadable = unreadable
+            .keys()
+            .any(|h| !self.unreadable.contains_key(h) && self.own_sealed.contains_key(h));
+        self.unreadable = unreadable;
+        let mut rebuild = own_newly_unreadable;
         if !gone.is_empty() {
-            for h in &gone {
-                if let Some(k) = self.hashes.remove(h) {
-                    self.entries.remove(&k);
-                }
-            }
-            self.rebuild_now();
-            rebuilt = true;
+            self.drop_entries(&gone);
+            rebuild = true;
         }
-        rebuilt |= self.settle();
-        let mut report = self.report(before, rebuilt);
+        for c in accepted {
+            rebuild |= self.insert(c);
+        }
+        let rebuilt = rebuild && self.rebuild_now(None);
+        let rebuilt = self.settle() || rebuilt;
+        let mut report = self.finish(rebuilt);
         for h in gone {
             report.changed.remove(&h);
         }
@@ -471,16 +615,14 @@ impl<W: WorkingCopy> Replica<W> {
 
     /// Removes envelopes (no longer accepted) and rebuilds the document.
     pub fn remove(&mut self, envelope_hashes: &[EnvelopeHash]) -> Report {
-        let before = self.snapshot_statuses();
+        self.begin();
+        self.drop_entries(envelope_hashes);
         for h in envelope_hashes {
-            if let Some(k) = self.hashes.remove(h) {
-                self.entries.remove(&k);
-            }
             self.unreadable.remove(h);
         }
-        self.rebuild_now();
+        self.rebuild_now(None);
         self.settle();
-        let mut report = self.report(before, true);
+        let mut report = self.finish(true);
         for h in envelope_hashes {
             report.changed.remove(h);
         }
@@ -489,51 +631,61 @@ impl<W: WorkingCopy> Replica<W> {
 
     /// Rebuilds the document from the accepted envelopes.
     pub fn rebuild(&mut self) -> Report {
-        let before = self.snapshot_statuses();
-        self.rebuild_now();
+        self.begin();
+        self.rebuild_now(None);
         self.settle();
-        self.report(before, true)
+        self.finish(true)
     }
 
-    // ----- Internals -----
+    // ----- Statuses and the report -----
 
-    fn snapshot_statuses(&self) -> BTreeMap<EnvelopeHash, Status> {
-        self.entries
-            .iter()
-            .map(|(k, e)| (k.2, e.status.clone()))
-            .collect()
+    fn begin(&mut self) {
+        self.before.clear();
     }
 
-    fn report(&self, before: BTreeMap<EnvelopeHash, Status>, rebuilt: bool) -> Report {
+    fn set_status(&mut self, k: &Key, status: Status) {
+        let e = self.entries.get_mut(k).expect("exists");
+        if e.status != status {
+            let old = std::mem::replace(&mut e.status, status);
+            self.before.entry(k.2).or_insert(Some(old));
+        }
+    }
+
+    fn finish(&mut self, rebuilt: bool) -> Report {
         let mut report = Report {
             rebuilt,
             ..Report::default()
         };
-        for (k, e) in &self.entries {
-            if before.get(&k.2) != Some(&e.status) {
-                report.changed.insert(k.2, e.status.clone());
-                if matches!(e.status, Status::Quarantined(Quarantine::Equivocation(_))) {
-                    report.equivocations.insert(k.2);
+        for (h, old) in std::mem::take(&mut self.before) {
+            let Some(k) = self.hashes.get(&h) else {
+                continue;
+            };
+            let now = &self.entries[k].status;
+            if old.as_ref() != Some(now) {
+                report.changed.insert(h, now.clone());
+                if matches!(now, Status::Quarantined(Quarantine::Equivocation(_))) {
+                    report.equivocations.insert(h);
                 }
             }
         }
         report
     }
 
-    fn insert(&mut self, c: ReceivedChange) {
+    // ----- Entries and indexes -----
+
+    /// Adds an envelope; returns whether the document must be rebuilt
+    /// because an envelope in it now equivocates.
+    fn insert(&mut self, c: ReceivedChange) -> bool {
         if self.hashes.contains_key(&c.envelope_hash) {
-            return;
+            return false;
         }
         let key = (c.sender, c.device_seq, c.envelope_hash);
         let (parsed, fault) = match self.parse(&c) {
             Ok(p) => (Some(p), None),
             Err(q) => (None, Some(q)),
         };
-        let status = match &fault {
-            Some(q) => Status::Quarantined(q.clone()),
-            None => Status::Held {
-                missing: Vec::new(),
-            },
+        let status = Status::Held {
+            missing: Vec::new(),
         };
         self.hashes.insert(c.envelope_hash, key);
         self.entries.insert(
@@ -542,11 +694,94 @@ impl<W: WorkingCopy> Replica<W> {
                 parsed,
                 fault,
                 learned: None,
-                extra_deps: Vec::new(),
+                overlap: None,
                 in_doc: false,
                 status,
             },
         );
+        self.before.insert(c.envelope_hash, None);
+        self.pending.insert(key);
+        self.index(key)
+    }
+
+    /// Indexes a readable entry's spans and updates check 4's verdicts of
+    /// every envelope it overlaps. Returns whether an envelope in the
+    /// document now equivocates.
+    fn index(&mut self, key: Key) -> bool {
+        let Some(p) = self.entries[&key].parsed.clone() else {
+            return false;
+        };
+        let mut touched = BTreeSet::new();
+        for s in &p.spans {
+            let peer = self.spans.entry(s.peer).or_default();
+            for (other, _, _) in peer.overlapping(s.counter.start, s.counter.end) {
+                if other == key {
+                    continue;
+                }
+                let same = self.updates(&key) == self.updates(&other);
+                self.overlaps.entry(key).or_default().insert(other, same);
+                self.overlaps.entry(other).or_default().insert(key, same);
+                touched.insert(other);
+            }
+            self.spans.get_mut(&s.peer).expect("inserted above").insert(
+                key,
+                s.counter.start,
+                s.counter.end,
+            );
+        }
+        touched.insert(key);
+        let mut rebuild = false;
+        let mut swapped = Vec::new();
+        for k in touched {
+            let verdict = self.overlaps.get(&k).and_then(|o| {
+                let conflicts: BTreeSet<EnvelopeHash> = o
+                    .iter()
+                    .filter(|(_, same)| !**same)
+                    .map(|(x, _)| x.2)
+                    .collect();
+                if !conflicts.is_empty() {
+                    Some(Status::Quarantined(Quarantine::Equivocation(conflicts)))
+                } else {
+                    o.keys()
+                        .filter(|x| **x < k)
+                        .min()
+                        .map(|first| Status::Duplicate { of: first.2 })
+                }
+            });
+            let e = self.entries.get_mut(&k).expect("exists");
+            e.overlap = verdict.clone();
+            match verdict {
+                Some(Status::Quarantined(_)) if e.in_doc => rebuild = true,
+                Some(Status::Duplicate { of }) if e.in_doc => {
+                    // The earlier identical envelope takes its place.
+                    e.in_doc = false;
+                    self.pending.insert(k);
+                    swapped.push(self.hashes[&of]);
+                }
+                _ => {}
+            }
+        }
+        self.mark_in_doc(&swapped);
+        rebuild
+    }
+
+    /// Removes envelopes and rebuilds the indexes.
+    fn drop_entries(&mut self, hashes: &[EnvelopeHash]) {
+        for h in hashes {
+            if let Some(k) = self.hashes.remove(h) {
+                self.entries.remove(&k);
+                self.pending.remove(&k);
+            }
+        }
+        self.spans.clear();
+        self.overlaps.clear();
+        let keys: Vec<Key> = self.entries.keys().copied().collect();
+        for k in &keys {
+            self.entries.get_mut(k).expect("exists").overlap = None;
+        }
+        for k in keys {
+            self.index(k);
+        }
     }
 
     /// Checks 1 and 2 on the payload alone, and reads the blob's metadata.
@@ -592,50 +827,6 @@ impl<W: WorkingCopy> Replica<W> {
         })
     }
 
-    /// Check 4 over every parsed envelope: for each, the envelopes whose
-    /// spans overlap its own with different updates, and the earliest one
-    /// with the same updates.
-    fn overlaps(&self) -> BTreeMap<Key, (BTreeSet<EnvelopeHash>, Option<Key>)> {
-        let mut by_peer: BTreeMap<u64, Vec<(i32, i32, Key)>> = BTreeMap::new();
-        for (k, e) in &self.entries {
-            if let Some(p) = &e.parsed {
-                for s in &p.spans {
-                    by_peer
-                        .entry(s.peer)
-                        .or_default()
-                        .push((s.counter.start, s.counter.end, *k));
-                }
-            }
-        }
-        let mut out: BTreeMap<Key, (BTreeSet<EnvelopeHash>, Option<Key>)> = BTreeMap::new();
-        for spans in by_peer.values_mut() {
-            spans.sort();
-            for i in 0..spans.len() {
-                let (_, end_i, ki) = spans[i];
-                for &(start_j, _, kj) in &spans[i + 1..] {
-                    if start_j >= end_i {
-                        break;
-                    }
-                    if ki == kj {
-                        continue;
-                    }
-                    let same = self.updates(&ki) == self.updates(&kj);
-                    for (a, b) in [(ki, kj), (kj, ki)] {
-                        let slot = out.entry(a).or_default();
-                        if same {
-                            if b < a && slot.1.is_none_or(|first| b < first) {
-                                slot.1 = Some(b);
-                            }
-                        } else {
-                            slot.0.insert(b.2);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
     fn updates(&self, k: &Key) -> &[u8] {
         self.entries[k]
             .parsed
@@ -643,27 +834,178 @@ impl<W: WorkingCopy> Replica<W> {
             .map_or(&[][..], |p| &p.payload.updates)
     }
 
-    /// The status every envelope has before importing: a fault,
-    /// equivocation or duplicate; `None` for a candidate to import.
-    fn base_statuses(&self) -> BTreeMap<Key, Option<Status>> {
-        let overlaps = self.overlaps();
-        self.entries
-            .iter()
-            .map(|(k, e)| {
-                let status = if let Some(f) = &e.fault {
-                    Some(Status::Quarantined(f.clone()))
-                } else {
-                    match overlaps.get(k) {
-                        Some((conflicts, _)) if !conflicts.is_empty() => Some(Status::Quarantined(
-                            Quarantine::Equivocation(conflicts.clone()),
-                        )),
-                        Some((_, Some(first))) => Some(Status::Duplicate { of: first.2 }),
-                        _ => None,
-                    }
-                };
-                (*k, status)
-            })
+    /// The readable, non-duplicate envelopes whose span holds `id`.
+    fn holders(&self, id: ID) -> Vec<Key> {
+        self.spans
+            .get(&id.peer)
+            .map(|p| p.holding(id.counter))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|k| !matches!(self.entries[k].overlap, Some(Status::Duplicate { .. })))
             .collect()
+    }
+
+    // ----- Importing -----
+
+    /// A candidate to import: readable, not in the document, with no
+    /// fault, verdict or learned fault.
+    fn candidate(&self, k: &Key) -> bool {
+        let e = &self.entries[k];
+        !e.in_doc && e.parsed.is_some() && e.base().is_none() && e.learned.is_none()
+    }
+
+    /// The pending candidates importable into a document at `vv`, in
+    /// dependency order (Kahn's algorithm, ties in canonical order): each
+    /// requirement is in the document or in an earlier candidate's span.
+    fn import_order(&self, vv: &VersionVector) -> Vec<Key> {
+        let candidates: Vec<Key> = self
+            .pending
+            .iter()
+            .filter(|k| self.candidate(k))
+            .copied()
+            .collect();
+        let mut waits: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut dependents: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        'each: for k in &candidates {
+            let p = self.entries[k].parsed.as_ref().expect("candidate");
+            let mut providers = BTreeSet::new();
+            for r in p.requirements() {
+                if vv.includes_id(r) {
+                    continue;
+                }
+                let holder = self
+                    .holders(r)
+                    .into_iter()
+                    .find(|h| h != k && self.candidate(h));
+                match holder {
+                    Some(h) => {
+                        providers.insert(h);
+                    }
+                    None => continue 'each,
+                }
+            }
+            if providers.is_empty() {
+                ready.insert(*k);
+            } else {
+                waits.insert(*k, providers.len());
+                for h in providers {
+                    dependents.entry(h).or_default().push(*k);
+                }
+            }
+        }
+        let mut order = Vec::new();
+        while let Some(k) = ready.pop_first() {
+            order.push(k);
+            for d in dependents.remove(&k).unwrap_or_default() {
+                if let Some(n) = waits.get_mut(&d) {
+                    *n -= 1;
+                    if *n == 0 {
+                        waits.remove(&d);
+                        ready.insert(d);
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Imports one envelope into `doc` and runs checks 2, 5 and 6 on it. On
+    /// failure the fault is recorded and `doc` must be discarded.
+    fn import_one(&mut self, doc: &LoroDoc, k: &Key) -> Result<(), Failed> {
+        let p = self.entries[k].parsed.clone().expect("candidate");
+        let before = doc.oplog_vv();
+        match guarded(|| {
+            let status = doc.import(&p.payload.updates);
+            #[cfg(test)]
+            tests::maybe_panic(&k.2);
+            status
+        }) {
+            Ok(_) => {}
+            Err(Guarded::Panicked) => {
+                self.fault(k, Quarantine::Hostile(Hostile::Panicked));
+                return Err(Failed::Panicked);
+            }
+            Err(g) => {
+                self.fault(k, Quarantine::Hostile(g.into()));
+                return Err(Failed::Check);
+            }
+        }
+        let checked = guarded(|| Ok(self.check_import(doc, &p, &before)));
+        match checked {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(q)) => {
+                self.fault(k, q);
+                Err(Failed::Check)
+            }
+            Err(_) => {
+                self.fault(k, Quarantine::Hostile(Hostile::Panicked));
+                Err(Failed::Panicked)
+            }
+        }
+    }
+
+    /// Checks 2 and 6 on what importing `p` added to `doc`.
+    fn check_import(
+        &self,
+        doc: &LoroDoc,
+        p: &Parsed,
+        before: &VersionVector,
+    ) -> Result<(), Quarantine> {
+        let after = doc.oplog_vv();
+        let mine: BTreeSet<u64> = p.spans.iter().map(|s| s.peer).collect();
+        // Growth only on its own peers and the device's own (own changes
+        // parked by an earlier rebuild may apply now).
+        if after.iter().any(|(peer, end)| {
+            *end > before.get(peer).copied().unwrap_or(0)
+                && !mine.contains(peer)
+                && !self.own_peers.contains(peer)
+        }) {
+            return Err(Quarantine::Peers);
+        }
+        // Every listed dependency was present, so a span not fully imported
+        // waits on a dependency the metadata didn't list.
+        for s in &p.spans {
+            if after.get(&s.peer).copied().unwrap_or(0) < s.counter.end {
+                return Err(Quarantine::UndeclaredDependency);
+            }
+        }
+        for s in &p.spans {
+            let from = before
+                .get(&s.peer)
+                .copied()
+                .unwrap_or(0)
+                .max(s.counter.start);
+            if from >= s.counter.end {
+                continue;
+            }
+            // No change depends on one of its own peers at or beyond that
+            // peer's span end: such a dependency isn't listed, so whether
+            // it was already present must not matter.
+            let mut counter = from;
+            while counter < s.counter.end {
+                let Some(change) = doc.get_change(ID::new(s.peer, counter)) else {
+                    return Err(Quarantine::UndeclaredDependency);
+                };
+                for d in change.deps.iter() {
+                    let beyond = p
+                        .spans
+                        .iter()
+                        .any(|t| t.peer == d.peer && d.counter >= t.counter.end);
+                    if beyond {
+                        return Err(Quarantine::UndeclaredDependency);
+                    }
+                }
+                counter = change.id.counter + change.len as i32;
+            }
+            crdt::check_roots_in(doc, self.doc_type, IdSpan::new(s.peer, from, s.counter.end))
+                .map_err(Quarantine::Roots)?;
+        }
+        Ok(())
+    }
+
+    fn fault(&mut self, k: &Key, q: Quarantine) {
+        self.entries.get_mut(k).expect("exists").learned = Some(q);
     }
 
     /// Imports whatever can be imported and classifies the rest. Returns
@@ -671,512 +1013,317 @@ impl<W: WorkingCopy> Replica<W> {
     fn settle(&mut self) -> bool {
         let mut rebuilt = false;
         loop {
-            let base = self.base_statuses();
-            // An envelope in the document that is now a fault or an
-            // equivocator must come out: rebuild. One that became a
-            // duplicate hands its place to the earlier identical envelope.
-            let mut must_rebuild = false;
-            for (k, status) in &base {
-                let in_doc = self.entries[k].in_doc;
-                match status {
-                    Some(Status::Duplicate { of }) if in_doc => {
-                        let of_key = self.hashes[of];
-                        self.entries.get_mut(&of_key).expect("exists").in_doc = true;
-                        self.entries.get_mut(k).expect("exists").in_doc = false;
-                    }
-                    Some(Status::Quarantined(_)) if in_doc => must_rebuild = true,
-                    _ => {}
-                }
-            }
-            if must_rebuild {
-                self.rebuild_now();
-                rebuilt = true;
-                continue;
-            }
-            let batch = self.importable(&base, &self.working.doc().oplog_vv());
-            if batch.is_empty() {
-                // Faults found on import count where the envelope could be
-                // imported now.
-                let vv = self.working.doc().oplog_vv();
-                let mut base = base;
-                for (k, e) in &self.entries {
-                    if let Some(q) = &e.learned
-                        && base[k].is_none()
-                        && self.ready(e, &vv)
-                    {
-                        base.insert(*k, Some(Status::Quarantined(q.clone())));
-                    }
-                }
-                self.classify(&base);
+            let order = self.import_order(&self.working.doc().oplog_vv());
+            if order.is_empty() {
+                self.classify();
                 return rebuilt;
             }
+            // A copy of the device's own unaccepted changes, in case Loro
+            // panics on the working copy.
+            let saved = self.own_changes(self.working.doc());
             match self.mode {
                 CheckMode::Scratch => {
                     let scratch = fork(self.working.doc());
-                    match self.import_checked(&scratch, &batch, Base::Working) {
-                        Batch::Failed => continue,
-                        Batch::Passed => {}
+                    let mut passed = Vec::new();
+                    let mut failed = false;
+                    for k in &order {
+                        if self.import_one(&scratch, k).is_err() {
+                            failed = true;
+                            break;
+                        }
+                        passed.push(*k);
                     }
                     drop(scratch);
-                    let blobs = self.blobs(&batch);
-                    let ok = guarded(|| self.working.doc().import_batch(&blobs)).is_ok()
-                        && covers(&self.working.doc().oplog_vv(), &self.spans(&batch));
-                    if !ok {
-                        // The checked copy imported these; the working copy
-                        // should too. Start again from the envelopes.
-                        self.rebuild_now();
-                        rebuilt = true;
+                    if failed {
+                        // Start the round again without the culprit.
                         continue;
                     }
-                    for k in &batch {
-                        self.entries.get_mut(k).expect("exists").in_doc = true;
+                    let blobs: Vec<Vec<u8>> =
+                        passed.iter().map(|k| self.updates(k).to_vec()).collect();
+                    let doc = self.working.doc().clone();
+                    let ok = guarded(|| doc.import_batch(&blobs)).is_ok();
+                    if !ok {
+                        // The checked copy imported these; the working copy
+                        // should have too. Start again from the envelopes.
+                        rebuilt |= self.rebuild_now(saved);
+                        continue;
                     }
+                    self.mark_in_doc(&passed);
                     self.working.imported();
                 }
                 CheckMode::Direct => {
+                    // A shared handle to the working copy's document, not a
+                    // copy.
                     let doc = self.working.doc().clone();
-                    match self.import_checked(&doc, &batch, Base::Applied) {
-                        Batch::Passed => {
-                            for k in &batch {
-                                self.entries.get_mut(k).expect("exists").in_doc = true;
-                            }
-                            self.working.imported();
+                    let mut passed = Vec::new();
+                    let mut failed = false;
+                    for k in &order {
+                        if self.import_one(&doc, k).is_err() {
+                            failed = true;
+                            break;
                         }
-                        Batch::Failed => {
-                            self.rebuild_now();
-                            rebuilt = true;
-                        }
+                        passed.push(*k);
+                    }
+                    if failed {
+                        rebuilt |= self.rebuild_now(saved);
+                        continue;
+                    }
+                    self.mark_in_doc(&passed);
+                    self.working.imported();
+                }
+            }
+        }
+    }
+
+    fn mark_in_doc(&mut self, keys: &[Key]) {
+        for k in keys {
+            let e = self.entries.get_mut(k).expect("exists");
+            e.in_doc = true;
+            if let Some(p) = &e.parsed {
+                for s in &p.spans {
+                    if self.own_peers.contains(&s.peer) {
+                        let end = self.own_end.entry(s.peer).or_default();
+                        *end = (*end).max(s.counter.end);
                     }
                 }
             }
+            self.pending.remove(k);
+            self.set_status(k, Status::Applied);
         }
     }
 
-    /// Whether an envelope's dependencies, and the start of each of its
-    /// spans, are in a document at `vv`.
-    fn ready(&self, e: &Entry, vv: &VersionVector) -> bool {
-        let Some(p) = &e.parsed else { return false };
-        p.deps
-            .iter()
-            .chain(&e.extra_deps)
-            .all(|d| vv.includes_id(*d))
-            && p.spans
-                .iter()
-                .all(|s| vv.get(&s.peer).copied().unwrap_or(0) >= s.counter.start)
-    }
-
-    /// The candidates that can be imported into a document at `vv`, in
-    /// canonical order: their dependencies and the start of each span are
-    /// in the document, or in other importable candidates.
-    fn importable(&self, base: &BTreeMap<Key, Option<Status>>, vv: &VersionVector) -> Vec<Key> {
-        let mut prefix = vv.clone();
-        let mut chosen = BTreeSet::new();
-        loop {
-            let mut progress = false;
-            for (k, e) in &self.entries {
-                if e.in_doc || chosen.contains(k) || base[k].is_some() || e.learned.is_some() {
-                    continue;
-                }
-                let Some(p) = &e.parsed else { continue };
-                if self.ready(e, &prefix) {
-                    for s in &p.spans {
-                        prefix.extend_to_include_end_id(ID::new(s.peer, s.counter.end));
-                    }
-                    chosen.insert(*k);
-                    progress = true;
-                }
-            }
-            if !progress {
-                break;
+    /// Spans of the device's own envelopes that are quarantined or
+    /// dependent-quarantined, or that the envelope layer quarantined.
+    fn own_refused(&self) -> Vec<IdSpan> {
+        let mut out = Vec::new();
+        for (h, spans) in &self.own_sealed {
+            let refused = self.unreadable.contains_key(h)
+                || self.hashes.get(h).is_some_and(|k| {
+                    let e = &self.entries[k];
+                    e.learned.is_some()
+                        || matches!(e.base(), Some(Status::Quarantined(_)))
+                        || matches!(e.status, Status::DependentQuarantined { .. })
+                });
+            if refused {
+                out.extend(spans.iter().copied());
             }
         }
-        chosen.into_iter().collect()
+        out
     }
 
-    fn blobs(&self, batch: &[Key]) -> Vec<Vec<u8>> {
-        batch.iter().map(|k| self.updates(k).to_vec()).collect()
-    }
-
-    fn spans(&self, batch: &[Key]) -> Vec<IdSpan> {
-        batch
-            .iter()
-            .flat_map(|k| {
-                self.entries[k]
-                    .parsed
-                    .as_ref()
-                    .map(|p| p.spans.clone())
-                    .unwrap_or_default()
-            })
-            .collect()
-    }
-
-    /// Imports `batch` into `doc` and runs checks 2, 5 and 6 on it. On
-    /// failure, records each culprit's fault (or the dependencies it turned
-    /// out to lack) and returns [`Batch::Failed`]: `doc` must then be
-    /// discarded. `base` says how to make a copy of `doc` as it was before
-    /// the batch, to find a culprit.
-    fn import_checked(&mut self, doc: &LoroDoc, batch: &[Key], base: Base) -> Batch {
-        let before = doc.oplog_vv();
-        if self.load(doc, batch, base).is_err() {
-            return Batch::Failed;
-        }
-        let after = doc.oplog_vv();
-        // Check 2: growth only on the batch's peers and the device's own
-        // (own changes parked by an earlier rebuild may apply now). Loro
-        // imports what the metadata describes, so this is a second line of
-        // defence; a breach is traced to its envelope one blob at a time.
-        let mut failed = false;
-        let allowed: BTreeSet<u64> = self
-            .spans(batch)
-            .iter()
-            .map(|s| s.peer)
-            .chain(self.own_peers.iter().copied())
-            .collect();
-        if after.iter().any(|(peer, end)| {
-            *end > before.get(peer).copied().unwrap_or(0) && !allowed.contains(peer)
-        }) {
-            self.find_peer_breach(batch, base);
-            return Batch::Failed;
-        }
-        for k in batch {
-            let spans = self.entries[k]
-                .parsed
-                .as_ref()
-                .map(|p| p.spans.clone())
-                .unwrap_or_default();
-            // A span not fully imported waits on a change its metadata
-            // didn't list: a gap inside its own spans.
-            let mut missing = Vec::new();
-            for s in &spans {
-                let have = after.get(&s.peer).copied().unwrap_or(0);
-                if have < s.counter.end {
-                    missing.push(ID::new(s.peer, have));
-                }
-            }
-            if !missing.is_empty() {
-                let e = self.entries.get_mut(k).expect("exists");
-                e.extra_deps.extend(missing);
-                e.extra_deps.sort();
-                e.extra_deps.dedup();
-                failed = true;
+    /// The device's own changes in `doc` that no accepted envelope in the
+    /// document covers, less the spans of its own refused envelopes, as
+    /// update bytes; with the stored orphans. `None` if `doc` can't be
+    /// read (Loro panicked on it).
+    fn own_changes(&self, doc: &LoroDoc) -> Option<Vec<Vec<u8>>> {
+        let vv = guarded(|| Ok(doc.oplog_vv())).ok()?;
+        let covered = &self.own_end;
+        let refused = self.own_refused();
+        let mut spans = Vec::new();
+        for p in &self.own_peers {
+            let from = covered.get(p).copied().unwrap_or(0);
+            let to = vv.get(p).copied().unwrap_or(0);
+            if to <= from {
                 continue;
             }
-            // Check 6 on what this envelope added.
-            for s in &spans {
-                let from = before
-                    .get(&s.peer)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(s.counter.start);
-                if from >= s.counter.end {
-                    continue;
+            // Cut the refused spans out of from..to.
+            let mut cuts: Vec<(i32, i32)> = refused
+                .iter()
+                .filter(|s| s.peer == *p)
+                .map(|s| (s.counter.start, s.counter.end))
+                .collect();
+            cuts.sort();
+            let mut at = from;
+            for (s, e) in cuts {
+                if s > at {
+                    spans.push(IdSpan::new(*p, at, s.min(to)));
                 }
-                if let Err(e) = crdt::check_roots_in(
-                    doc,
-                    self.doc_type,
-                    IdSpan::new(s.peer, from, s.counter.end),
-                ) {
-                    self.fault(k, Quarantine::Roots(e));
-                    failed = true;
+                at = at.max(e);
+                if at >= to {
                     break;
                 }
             }
-        }
-        if failed { Batch::Failed } else { Batch::Passed }
-    }
-
-    /// Check 5: imports `batch` into `doc` with `import_batch_detailed`. A
-    /// blob Loro refuses is faulted. If Loro rolls the whole batch back or
-    /// panics, the blobs are imported one at a time into a copy of the
-    /// document as it was, in canonical order, and the first that fails is
-    /// faulted; if none fails alone after a rollback, `doc` receives them
-    /// one at a time instead.
-    fn load(&mut self, doc: &LoroDoc, batch: &[Key], base: Base) -> Result<(), ()> {
-        let blobs = self.blobs(batch);
-        let panicked = match guarded(|| doc.import_batch_detailed(&blobs)) {
-            Ok(d) if d.rollback_error.is_none() => {
-                let mut failed = false;
-                for (k, outcome) in batch.iter().zip(&d.blobs) {
-                    if let ImportBlobOutcome::Failed(e) = outcome {
-                        self.fault(k, Quarantine::Hostile(Hostile::Loro(e.to_string())));
-                        failed = true;
-                    }
-                }
-                return if failed { Err(()) } else { Ok(()) };
-            }
-            Ok(_) => false,
-            Err(_) => true,
-        };
-        let copy = match base {
-            Base::Working => fork(self.working.doc()),
-            Base::Applied => self.rebuilt_applied(),
-        };
-        for (k, blob) in batch.iter().zip(&blobs) {
-            if let Err(g) = guarded(|| copy.import(blob)) {
-                self.fault(k, Quarantine::Hostile(g.into()));
-                return Err(());
+            if at < to {
+                spans.push(IdSpan::new(*p, at, to));
             }
         }
-        if panicked {
-            // Loro panicked on the batch but on no blob alone: a Loro bug.
-            // Fault the last blob, which completed the state Loro failed on,
-            // so the document can still be built.
-            if let Some(k) = batch.last() {
-                self.fault(k, Quarantine::Hostile(Hostile::Panicked));
-            }
-            return Err(());
+        let mut out = self.orphans.clone();
+        spans.retain(|s| s.counter.start < s.counter.end);
+        if !spans.is_empty() {
+            let bytes = guarded(|| {
+                doc.export(ExportMode::updates_in_range(spans.clone()))
+                    .map_err(|e| loro::LoroError::DecodeError(e.to_string().into()))
+            })
+            .ok()?;
+            out.push(bytes);
         }
-        // Rolled back as a batch, but every blob imports alone: import them
-        // one at a time (the rollback left `doc` as it was).
-        for (k, blob) in batch.iter().zip(&blobs) {
-            if let Err(g) = guarded(|| doc.import(blob)) {
-                self.fault(k, Quarantine::Hostile(g.into()));
-                return Err(());
-            }
-        }
-        Ok(())
-    }
-
-    /// Imports `batch` one blob at a time into a copy of the document as it
-    /// was, and faults the first whose import grew a peer outside its own
-    /// spans and the device's own peers (check 2).
-    fn find_peer_breach(&mut self, batch: &[Key], base: Base) {
-        let copy = match base {
-            Base::Working => fork(self.working.doc()),
-            Base::Applied => self.rebuilt_applied(),
-        };
-        for k in batch {
-            let before = copy.oplog_vv();
-            let blob = self.updates(k).to_vec();
-            if let Err(g) = guarded(|| copy.import(&blob)) {
-                self.fault(k, Quarantine::Hostile(g.into()));
-                return;
-            }
-            let mine: BTreeSet<u64> = self.entries[k]
-                .parsed
-                .as_ref()
-                .map(|p| p.spans.iter().map(|s| s.peer).collect())
-                .unwrap_or_default();
-            let breach = copy.oplog_vv().iter().any(|(peer, end)| {
-                *end > before.get(peer).copied().unwrap_or(0)
-                    && !mine.contains(peer)
-                    && !self.own_peers.contains(peer)
-            });
-            if breach {
-                self.fault(k, Quarantine::Peers);
-                return;
-            }
-        }
-        // No single envelope grew another peer: fault the last, so the
-        // document can still be built (a Loro bug if it ever happens).
-        if let Some(k) = batch.last() {
-            self.fault(k, Quarantine::Peers);
-        }
-    }
-
-    /// A document holding exactly the envelopes marked as in the document.
-    fn rebuilt_applied(&self) -> LoroDoc {
-        let doc = crdt::new_doc(PeerId(self.working.doc().peer_id()));
-        let applied: Vec<Vec<u8>> = self
-            .entries
-            .values()
-            .filter(|e| e.in_doc)
-            .filter_map(|e| e.parsed.as_ref().map(|p| p.payload.updates.clone()))
-            .collect();
-        if !applied.is_empty() {
-            let _ = guarded(|| doc.import_batch(&applied));
-        }
-        doc
-    }
-
-    fn fault(&mut self, k: &Key, q: Quarantine) {
-        let e = self.entries.get_mut(k).expect("exists");
-        e.learned = Some(q.clone());
-        e.status = Status::Quarantined(q);
+        Some(out)
     }
 
     /// Rebuilds the working copy from the envelopes that pass, then adds
-    /// back this device's own changes that no accepted envelope covers.
-    fn rebuild_now(&mut self) {
+    /// back this device's own changes that no accepted envelope covers and
+    /// that no refused own envelope holds, read from the old working copy;
+    /// or `saved`, taken before an import that may have left the working
+    /// copy unusable, if it can't be read. Returns true.
+    fn rebuild_now(&mut self, saved: Option<Vec<Vec<u8>>>) -> bool {
         self.rebuilds += 1;
         let old = self.working.doc().clone();
         let peer = PeerId(old.peer_id());
         let doc = loop {
-            for e in self.entries.values_mut() {
-                e.in_doc = false;
+            let keys: Vec<Key> = self.entries.keys().copied().collect();
+            for k in &keys {
+                self.entries.get_mut(k).expect("exists").in_doc = false;
             }
+            self.pending = keys.into_iter().collect();
+            self.own_end.clear();
             let doc = crdt::new_doc(peer);
+            let order = self.import_order(&doc.oplog_vv());
             let mut failed = false;
-            loop {
-                let base = self.base_statuses();
-                let batch = self.importable(&base, &doc.oplog_vv());
-                if batch.is_empty() {
+            let mut passed = Vec::new();
+            for k in &order {
+                if self.import_one(&doc, k).is_err() {
+                    failed = true;
                     break;
                 }
-                match self.import_checked(&doc, &batch, Base::Applied) {
-                    Batch::Passed => {
-                        for k in &batch {
-                            self.entries.get_mut(k).expect("exists").in_doc = true;
-                        }
-                    }
-                    Batch::Failed => {
-                        failed = true;
-                        break;
-                    }
-                }
+                passed.push(*k);
             }
             if !failed {
+                // import_order chains every importable envelope, so one pass
+                // imports them all.
+                self.mark_in_doc(&passed);
                 break doc;
             }
         };
-        // The device's own changes beyond what accepted envelopes hold. If
-        // the old document is unusable (Loro panicked on it), they are lost
-        // here; the local store still has them.
-        let old_vv = guarded(|| Ok(old.oplog_vv())).unwrap_or_default();
-        let new_vv = doc.oplog_vv();
-        let own: Vec<IdSpan> = self
-            .own_peers
-            .iter()
-            .filter_map(|p| {
-                let from = new_vv.get(p).copied().unwrap_or(0);
-                let to = old_vv.get(p).copied().unwrap_or(0);
-                (to > from).then(|| IdSpan::new(*p, from, to))
-            })
-            .collect();
-        if !own.is_empty()
-            && let Ok(bytes) = guarded(|| {
-                old.export(ExportMode::updates_in_range(own.clone()))
-                    .map_err(|e| loro::LoroError::DecodeError(e.to_string().into()))
-            })
-        {
-            // If a dependency is gone, Loro parks them until it returns
-            // (orphaned_own_changes).
-            let _ = guarded(|| doc.import(&bytes));
-        }
         self.working.replace(doc);
+        // Fresh statuses decide which own envelopes are refused.
+        self.classify();
+        let own = self.own_changes(&old).or(saved).unwrap_or_default();
+        let doc = self.working.doc().clone();
+        let mut orphans = Vec::new();
+        for bytes in own {
+            let _ = guarded(|| doc.import(&bytes));
+            // Still waiting for a dependency: kept for the next rebuild.
+            let done = guarded(|| LoroDoc::decode_import_blob_meta(&bytes, false))
+                .map(|meta| {
+                    let vv = doc.oplog_vv();
+                    meta.partial_end_vv
+                        .iter()
+                        .all(|(p, end)| vv.get(p).copied().unwrap_or(0) >= *end)
+                })
+                .unwrap_or(true);
+            if !done {
+                orphans.push(bytes);
+            }
+        }
+        self.orphans = orphans;
+        self.working.imported();
+        true
     }
 
-    /// Statuses for everything not in the document: held, or
+    /// Statuses for everything not in the document: quarantined, held, or
     /// dependent-quarantined, computed to a fixpoint.
-    fn classify(&mut self, base: &BTreeMap<Key, Option<Status>>) {
+    fn classify(&mut self) {
         let vv = self.working.doc().oplog_vv();
-        // Spans of quarantined envelopes with readable spans.
-        let mut bad: Vec<(IdSpan, EnvelopeHash)> = Vec::new();
-        // Spans of readable envelopes that aren't quarantined.
-        let mut good: Vec<IdSpan> = Vec::new();
-        let mut sender_peers: BTreeMap<DeviceKeyId, BTreeSet<u64>> = BTreeMap::new();
-        for (k, e) in &self.entries {
-            if let Some(p) = &e.parsed {
-                sender_peers
-                    .entry(k.0)
-                    .or_default()
-                    .extend(p.spans.iter().map(|s| s.peer));
-                let quarantined = matches!(base[k], Some(Status::Quarantined(_)));
-                for s in &p.spans {
-                    if quarantined {
-                        bad.push((*s, k.2));
-                    } else {
-                        good.push(*s);
-                    }
+        let pending: Vec<Key> = self.pending.iter().copied().collect();
+        // Envelopes that count as quarantined: a fault or verdict, or a
+        // learned fault on an envelope that could be imported now.
+        let mut status: BTreeMap<Key, Status> = BTreeMap::new();
+        for k in &pending {
+            let e = &self.entries[k];
+            if let Some(s) = e.base() {
+                status.insert(*k, s);
+            } else if let (Some(q), Some(p)) = (&e.learned, &e.parsed)
+                && p.requirements().all(|r| vv.includes_id(r))
+            {
+                status.insert(*k, Status::Quarantined(q.clone()));
+            }
+        }
+        let bad = |k: &Key, status: &BTreeMap<Key, Status>| {
+            matches!(
+                status.get(k),
+                Some(Status::Quarantined(_) | Status::DependentQuarantined { .. })
+            )
+        };
+        // Peers an unreadable quarantined envelope may have written.
+        let mut unreadable_peers: BTreeMap<u64, BTreeSet<EnvelopeHash>> = BTreeMap::new();
+        if !self.unreadable.is_empty() {
+            let mut sender_peers: BTreeMap<DeviceKeyId, BTreeSet<u64>> = BTreeMap::new();
+            for sender in self.unreadable.values() {
+                sender_peers.entry(*sender).or_default();
+            }
+            for (k, e) in &self.entries {
+                if let (Some(peers), Some(p)) = (sender_peers.get_mut(&k.0), &e.parsed) {
+                    peers.extend(p.spans.iter().map(|s| s.peer));
+                }
+            }
+            for (h, sender) in &self.unreadable {
+                let derived = (0..UNREADABLE_SESSIONS)
+                    .map(|s| derive_peer(&self.space, &self.document, sender, s));
+                for peer in derived.chain(sender_peers[sender].iter().copied()) {
+                    unreadable_peers.entry(peer).or_default().insert(*h);
                 }
             }
         }
-        // Peers an unreadable quarantined envelope may have written: those
-        // its sender uses in readable envelopes, and those of its first
-        // UNREADABLE_SESSIONS sessions.
-        let mut unreadable_peers: BTreeMap<u64, BTreeSet<EnvelopeHash>> = BTreeMap::new();
-        let mut derived: BTreeMap<DeviceKeyId, BTreeSet<u64>> = BTreeMap::new();
-        for (h, sender) in &self.unreadable {
-            let peers = derived.entry(*sender).or_insert_with(|| {
-                (0..UNREADABLE_SESSIONS)
-                    .map(|s| derive_peer(&self.space, &self.document, sender, s))
-                    .collect()
-            });
-            for p in peers
-                .iter()
-                .chain(sender_peers.get(sender).into_iter().flatten())
-            {
-                unreadable_peers.entry(*p).or_default().insert(*h);
-            }
-        }
-        let inside = |span: &IdSpan, id: &ID| {
-            span.peer == id.peer
-                && span.counter.start <= id.counter
-                && id.counter < span.counter.end
-        };
-
+        // Each waiting envelope's missing changes, and who holds them.
         let mut missing: BTreeMap<Key, Vec<ID>> = BTreeMap::new();
-        for (k, e) in &self.entries {
-            if e.in_doc || base[k].is_some() {
+        let mut on: BTreeMap<Key, BTreeSet<EnvelopeHash>> = BTreeMap::new();
+        let mut dependents: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        for k in &pending {
+            if status.contains_key(k) {
                 continue;
             }
-            let Some(p) = &e.parsed else { continue };
-            let mut m: Vec<ID> = p
-                .deps
-                .iter()
-                .filter(|d| !vv.includes_id(**d))
-                .copied()
-                .collect();
-            for s in &p.spans {
-                let have = vv.get(&s.peer).copied().unwrap_or(0);
-                if have < s.counter.start {
-                    m.push(ID::new(s.peer, s.counter.start - 1));
-                }
-            }
-            // What an import attempt taught only counts once the envelope
-            // could be attempted, as on a device that never held more.
-            if m.is_empty() {
-                m.extend(e.extra_deps.iter().filter(|d| !vv.includes_id(**d)));
-            }
+            let Some(p) = &self.entries[k].parsed else {
+                continue;
+            };
+            let mut m: Vec<ID> = p.requirements().filter(|r| !vv.includes_id(*r)).collect();
             m.sort();
             m.dedup();
+            for r in &m {
+                let holders: Vec<Key> = self.holders(*r).into_iter().filter(|h| h != k).collect();
+                if holders.is_empty()
+                    && let Some(hs) = unreadable_peers.get(&r.peer)
+                {
+                    on.entry(*k).or_default().extend(hs.iter().copied());
+                }
+                for h in holders {
+                    if bad(&h, &status) {
+                        on.entry(*k).or_default().insert(h.2);
+                    } else {
+                        dependents.entry(h).or_default().push(*k);
+                    }
+                }
+            }
             missing.insert(*k, m);
         }
-        let mut dependent: BTreeMap<Key, BTreeSet<EnvelopeHash>> = BTreeMap::new();
-        loop {
-            let mut progress = false;
-            for (k, m) in &missing {
-                if dependent.contains_key(k) {
-                    continue;
-                }
-                let mut on = BTreeSet::new();
-                for id in m {
-                    on.extend(bad.iter().filter(|(s, _)| inside(s, id)).map(|(_, h)| *h));
-                    for dk in dependent.keys() {
-                        let spans = &self.entries[dk].parsed.as_ref().expect("parsed").spans;
-                        if spans.iter().any(|s| inside(s, id)) {
-                            on.insert(dk.2);
-                        }
+        // Propagate dependent quarantine along the waiting graph.
+        let mut queue: Vec<Key> = on.keys().copied().collect();
+        for k in &queue {
+            status.insert(*k, Status::DependentQuarantined { on: on[k].clone() });
+        }
+        while let Some(k) = queue.pop() {
+            for d in dependents.get(&k).cloned().unwrap_or_default() {
+                match status.get_mut(&d) {
+                    Some(Status::DependentQuarantined { on }) => {
+                        on.insert(k.2);
                     }
-                    if !good.iter().any(|s| inside(s, id))
-                        && let Some(hs) = unreadable_peers.get(&id.peer)
-                    {
-                        on.extend(hs.iter().copied());
+                    Some(_) => {}
+                    None => {
+                        status.insert(
+                            d,
+                            Status::DependentQuarantined {
+                                on: BTreeSet::from([k.2]),
+                            },
+                        );
+                        queue.push(d);
                     }
                 }
-                if !on.is_empty() {
-                    dependent.insert(*k, on);
-                    progress = true;
-                }
-            }
-            if !progress {
-                break;
             }
         }
-        let keys: Vec<Key> = self.entries.keys().copied().collect();
-        for k in keys {
-            let status = if let Some(s) = base[&k].clone() {
-                s
-            } else if self.entries[&k].in_doc {
-                Status::Applied
-            } else if let Some(on) = dependent.remove(&k) {
-                Status::DependentQuarantined { on }
-            } else {
-                Status::Held {
-                    missing: missing.remove(&k).unwrap_or_default(),
-                }
-            };
-            self.entries.get_mut(&k).expect("exists").status = status;
+        for k in pending {
+            let s = status.remove(&k).unwrap_or_else(|| Status::Held {
+                missing: missing.remove(&k).unwrap_or_default(),
+            });
+            self.set_status(&k, s);
         }
     }
 
@@ -1197,13 +1344,18 @@ impl<W: WorkingCopy> Replica<W> {
         self.entries[k].parsed.as_ref().map(|p| &p.spans[..])
     }
 
-    /// The dependencies outside an envelope's updates, if readable.
-    pub(crate) fn deps_of(&self, h: &EnvelopeHash) -> Vec<ID> {
+    /// What an envelope needs before it can be imported, if readable.
+    pub(crate) fn requirements_of(&self, h: &EnvelopeHash) -> Vec<ID> {
         self.hashes
             .get(h)
             .and_then(|k| self.entries[k].parsed.as_ref())
-            .map(|p| p.deps.clone())
+            .map(|p| p.requirements().collect())
             .unwrap_or_default()
+    }
+
+    /// The readable envelopes whose span holds `id`, duplicates left out.
+    pub(crate) fn holders_of(&self, id: ID) -> Vec<EnvelopeHash> {
+        self.holders(id).into_iter().map(|k| k.2).collect()
     }
 
     /// The sender of an envelope the replica holds.
@@ -1214,16 +1366,17 @@ impl<W: WorkingCopy> Replica<W> {
     /// Readable envelopes that are quarantined or dependent-quarantined, in
     /// canonical order.
     pub(crate) fn not_applied(&self) -> Vec<EnvelopeHash> {
-        self.entries
+        self.pending
             .iter()
-            .filter(|(_, e)| {
+            .filter(|k| {
+                let e = &self.entries[*k];
                 e.parsed.is_some()
                     && matches!(
                         e.status,
                         Status::Quarantined(_) | Status::DependentQuarantined { .. }
                     )
             })
-            .map(|(k, _)| k.2)
+            .map(|k| k.2)
             .collect()
     }
 }
@@ -1236,9 +1389,85 @@ fn fork(doc: &LoroDoc) -> LoroDoc {
     copy
 }
 
-/// Whether `vv` includes every span.
-fn covers(vv: &VersionVector, spans: &[IdSpan]) -> bool {
-    spans
-        .iter()
-        .all(|s| vv.get(&s.peer).copied().unwrap_or(0) >= s.counter.end)
+#[cfg(test)]
+mod tests {
+    //! A Loro panic can't be produced on demand, so these tests make one
+    //! after an import to check what the replica does with it.
+
+    use std::cell::RefCell;
+
+    use super::*;
+
+    thread_local! {
+        static PANIC_ON: RefCell<Option<EnvelopeHash>> = const { RefCell::new(None) };
+    }
+
+    /// Panics if `h` is the envelope a test asked to panic on.
+    pub(super) fn maybe_panic(h: &EnvelopeHash) {
+        if PANIC_ON.with(|p| p.borrow().as_ref() == Some(h)) {
+            panic!("a simulated Loro panic");
+        }
+    }
+
+    const SPACE: SpaceId = SpaceId([0x5a; 16]);
+    const DOC: DocumentId = DocumentId([0x0d; 16]);
+
+    fn peer(dev: u8) -> PeerId {
+        PeerId::new(derive_peer(&SPACE, &DOC, &DeviceKeyId([dev; 16]), 0)).unwrap()
+    }
+
+    fn change(dev: u8, seq: u64, doc: &LoroDoc, from: &VersionVector) -> ReceivedChange {
+        let payload = ChangePayload {
+            doc_type: DocumentType::Calendar,
+            sessions: vec![0],
+            updates: doc.export(ExportMode::updates(from)).unwrap(),
+        };
+        ReceivedChange {
+            envelope_hash: EnvelopeHash([dev.wrapping_mul(16).wrapping_add(seq as u8); 32]),
+            sender: DeviceKeyId([dev; 16]),
+            device_seq: seq,
+            plaintext: Zeroizing::new(payload.encode().unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_panic_on_the_working_copy_keeps_own_changes() {
+        let a = crdt::new_doc(peer(1));
+        a.get_map("events").insert("a", 1).unwrap();
+        a.commit();
+        let first = change(1, 1, &a, &VersionVector::new());
+        let v1 = a.oplog_vv();
+        a.get_map("events").insert("b", 2).unwrap();
+        a.commit();
+        let second = change(1, 2, &a, &v1);
+        for mode in [CheckMode::Direct, CheckMode::Scratch] {
+            let mut r = Replica::new(
+                SPACE,
+                DOC,
+                DocumentType::Calendar,
+                crdt::new_doc(peer(9)),
+                [peer(9)],
+                mode,
+            );
+            r.add([first.clone()]);
+            // An unsealed local edit.
+            r.working().get_map("events").insert("mine", 5).unwrap();
+            r.working().commit();
+            PANIC_ON.with(|p| *p.borrow_mut() = Some(second.envelope_hash));
+            let report = r.add([second.clone()]);
+            PANIC_ON.with(|p| *p.borrow_mut() = None);
+            assert_eq!(
+                r.status(&second.envelope_hash),
+                Some(&Status::Quarantined(Quarantine::Hostile(Hostile::Panicked))),
+                "{mode:?}"
+            );
+            assert_eq!(r.status(&first.envelope_hash), Some(&Status::Applied));
+            if mode == CheckMode::Direct {
+                assert!(report.rebuilt);
+            }
+            let events = r.working().get_map("events");
+            assert!(events.get("mine").is_some(), "{mode:?}: own edit lost");
+            assert!(events.get("b").is_none(), "{mode:?}");
+        }
+    }
 }

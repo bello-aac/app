@@ -244,6 +244,59 @@ fn main() {
         "| Relabel envelope updates | median {} |",
         kib(median_usize(edit_bytes))
     );
+
+    history_length();
+}
+
+/// How the cost grows with the number of envelopes: two devices taking
+/// turns, each building on the other's last envelope, on a small document.
+fn history_length() {
+    println!("\n### History length\n");
+    println!("Two devices taking turns, one small edit per envelope, each on the other's last.\n");
+    println!("| Envelopes | All in one call | Rebuild | One call per envelope, in total |");
+    println!("| --- | --- | --- | --- |");
+    for n in [500usize, 1_000, 2_000, 4_000] {
+        let devices = [peer(1), peer(2)];
+        let docs: Vec<LoroDoc> = devices.iter().map(|p| crdt::new_doc(*p)).collect();
+        let mut sealed = [VersionVector::new(), VersionVector::new()];
+        let mut seqs = [0u64, 0];
+        let mut all = Vec::new();
+        for i in 0..n {
+            let (w, r) = (i % 2, (i + 1) % 2);
+            docs[w]
+                .get_map("pages")
+                .insert(&format!("k{}", i % 50), i as i64)
+                .unwrap();
+            docs[w].commit();
+            let sessions = outbox::own_sessions(&SPACE, &DOC, &DeviceKeyId([w as u8 + 1; 16]), 0);
+            for o in outbox::plan(&docs[w], DocumentType::Vocabulary, &sessions, &sealed[w]) {
+                sealed[w] = o.sealed.clone();
+                seqs[w] += 1;
+                docs[r].import(&o.payload.updates).unwrap();
+                all.push(received(w as u8 + 1, seqs[w], &o.payload));
+            }
+        }
+        let add = time(3, || {
+            let mut r = replica(CheckMode::Direct);
+            r.add(all.clone());
+            r
+        });
+        let mut full = replica(CheckMode::Direct);
+        full.add(all.clone());
+        assert!(
+            all.iter()
+                .all(|c| full.status(&c.envelope_hash) == Some(&Status::Applied))
+        );
+        let rebuild = time(3, || full.rebuild());
+        let one = time(3, || {
+            let mut r = replica(CheckMode::Direct);
+            for c in &all {
+                r.add([c.clone()]);
+            }
+            r
+        });
+        println!("| {n} | {} | {} | {} |", ms(add), ms(rebuild), ms(one));
+    }
 }
 
 fn median_usize(mut v: Vec<usize>) -> usize {

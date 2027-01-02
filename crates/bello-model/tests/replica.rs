@@ -283,7 +283,7 @@ fn dependents_of_an_unreadable_envelope_are_quarantined() {
 }
 
 #[test]
-fn a_gap_inside_an_envelope_waits_for_the_gap() {
+fn a_gap_inside_an_envelope_is_an_undeclared_dependency() {
     let a = Device::new(1);
     for i in 0..3 {
         a.put(&format!("k{i}"), i);
@@ -293,19 +293,17 @@ fn a_gap_inside_an_envelope_waits_for_the_gap() {
     let middle = a.payload(vec![IdSpan::new(peer, 1, 2)]);
     let gap = received(a.id, 1, gap.encode().unwrap());
     let middle = received(a.id, 2, middle.encode().unwrap());
-    // Alone, the gapped envelope waits for the change in its hole, and
-    // nothing of it reaches the working copy.
+    // Alone, the gapped envelope's metadata lists no dependency, yet it
+    // doesn't import fully: quarantined, and nothing of it stays.
     for mode in MODES {
         let mut r = replica(mode);
         r.add([gap.clone()]);
         assert_eq!(
             status(&r, &gap),
-            Status::Held {
-                missing: vec![ID::new(peer, 1)]
-            }
+            Status::Quarantined(Quarantine::UndeclaredDependency)
         );
         assert_eq!(r.working().oplog_vv().get(&peer), None);
-        assert!(r.orphaned_own_changes().is_none());
+        assert!(!r.has_orphaned_own_changes());
     }
     // Its metadata claims the whole range 0 to 3, so the envelope that
     // fills the hole overlaps it with different updates: equivocation, in
@@ -323,6 +321,145 @@ fn a_gap_inside_an_envelope_waits_for_the_gap() {
             }
             assert_eq!(r.working().oplog_vv().get(&peer), None);
         }
+    }
+}
+
+/// Two envelopes from one device: the first covers p:0..5 and q:0..1,
+/// where q:0 depends on p:9, which its metadata doesn't list; the second
+/// covers p:5..10.
+fn undeclared_pair(dev: u8) -> [ReceivedChange; 2] {
+    let mut a = Device::new(dev);
+    for i in 0..10 {
+        a.put(&format!("u{dev}-{i}"), i);
+    }
+    let p = a.peer().get();
+    a.next_session();
+    a.put(&format!("u{dev}-q"), 1);
+    let q = a.peer().get();
+    let first = ChangePayload {
+        doc_type: TYPE,
+        sessions: vec![0, 1],
+        updates: a
+            .doc
+            .export(ExportMode::updates_in_range(vec![
+                IdSpan::new(p, 0, 5),
+                IdSpan::new(q, 0, 1),
+            ]))
+            .unwrap(),
+    };
+    let second = ChangePayload {
+        doc_type: TYPE,
+        sessions: vec![0],
+        updates: a
+            .doc
+            .export(ExportMode::updates_in_range(vec![IdSpan::new(p, 5, 10)]))
+            .unwrap(),
+    };
+    [
+        received(a.id, 1, first.encode().unwrap()),
+        received(a.id, 2, second.encode().unwrap()),
+    ]
+}
+
+#[test]
+fn an_undeclared_dependency_is_quarantined_in_any_order() {
+    let [e1, e2] = undeclared_pair(1);
+    for mode in MODES {
+        for order in [
+            vec![vec![e1.clone(), e2.clone()]],
+            vec![vec![e1.clone()], vec![e2.clone()]],
+            vec![vec![e2.clone()], vec![e1.clone()]],
+        ] {
+            let mut r = replica(mode);
+            for batch in order {
+                r.add(batch);
+            }
+            assert_eq!(
+                status(&r, &e1),
+                Status::Quarantined(Quarantine::UndeclaredDependency),
+                "{mode:?}"
+            );
+            assert_eq!(
+                status(&r, &e2),
+                Status::DependentQuarantined {
+                    on: BTreeSet::from([e1.envelope_hash])
+                },
+                "{mode:?}"
+            );
+            assert_eq!(r.working().oplog_vv().len(), 0);
+        }
+    }
+}
+
+#[test]
+fn orphaned_own_changes_survive_every_rebuild() {
+    for mode in MODES {
+        let changes = history();
+        let mut r = replica(mode);
+        r.add(changes.clone());
+        r.working().get_map("events").insert("mine", 9).unwrap();
+        r.working().commit();
+        let last = changes.last().unwrap().clone();
+        r.remove(&[last.envelope_hash]);
+        assert!(r.has_orphaned_own_changes(), "{mode:?}");
+        r.rebuild();
+        r.rebuild();
+        assert!(r.has_orphaned_own_changes(), "{mode:?}");
+        assert!(r.working().get_map("events").get("mine").is_none());
+        // The dependency returns: the change applies, and the next rebuild
+        // drops the stored copy.
+        r.sync(changes.clone(), []);
+        assert!(
+            r.working().get_map("events").get("mine").is_some(),
+            "{mode:?}"
+        );
+        r.rebuild();
+        assert!(!r.has_orphaned_own_changes(), "{mode:?}");
+        assert!(
+            r.working().get_map("events").get("mine").is_some(),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn own_changes_of_a_refused_envelope_leave_the_draft() {
+    // This device's own sealed edit is cut by the envelope layer: at the
+    // next rebuild its spans leave the draft, and a later unsealed edit
+    // that built on it waits as an orphan.
+    for mode in MODES {
+        let mut r = replica(mode);
+        let me = DeviceKeyId([0xee; 16]);
+        let mine = r.working().peer_id();
+        r.working().get_map("events").insert("sealed", 1).unwrap();
+        r.working().commit();
+        let payload = ChangePayload {
+            doc_type: TYPE,
+            sessions: vec![0],
+            updates: r
+                .working()
+                .export(ExportMode::updates_in_range(vec![IdSpan::new(mine, 0, 1)]))
+                .unwrap(),
+        };
+        let sealed = received(me, 1, payload.encode().unwrap());
+        r.record_sealed(sealed.envelope_hash, vec![IdSpan::new(mine, 0, 1)]);
+        r.working().get_map("events").insert("later", 2).unwrap();
+        r.working().commit();
+        // Accepted at first, then cut.
+        r.add([sealed.clone()]);
+        assert_eq!(status(&r, &sealed), Status::Applied);
+        let report = r.sync(
+            [],
+            [Unreadable {
+                envelope_hash: sealed.envelope_hash,
+                sender: me,
+            }],
+        );
+        assert!(report.rebuilt);
+        let events = r.working().get_map("events");
+        assert!(events.get("sealed").is_none(), "{mode:?}");
+        assert!(events.get("later").is_none(), "{mode:?}");
+        assert!(r.has_orphaned_own_changes());
     }
 }
 
@@ -383,7 +520,7 @@ fn own_changes_survive_a_rebuild() {
     // If what it built on is removed, its change waits for it.
     r.remove(&[changes.last().unwrap().envelope_hash]);
     assert!(r.working().get_map("events").get("mine").is_none());
-    assert!(r.orphaned_own_changes().is_some());
+    assert!(r.has_orphaned_own_changes());
 }
 
 #[test]
@@ -464,19 +601,53 @@ fn mixed() -> Vec<ReceivedChange> {
     let gap = g.payload(vec![IdSpan::new(peer, 0, 1), IdSpan::new(peer, 2, 3)]);
     let gap = received(g.id, 1, gap.encode().unwrap());
     out.extend([d1, d2, d3, e1, e2, twin1, f2, vec![dup, gap]].concat());
+    // Device 8's pair with an undeclared dependency.
+    out.extend(undeclared_pair(8));
+    // Device 9's second envelope, whose first the envelope layer
+    // quarantined (unreadable()): dependent-quarantined.
+    let mut h = Device::new(9);
+    h.put("h1", 1);
+    let _h1 = h.seal();
+    h.put("h2", 2);
+    out.extend(h.seal());
     out
 }
 
+/// Device 9's first envelope, quarantined by the envelope layer.
+fn unreadable() -> Unreadable {
+    Unreadable {
+        envelope_hash: bello_crypto::EnvelopeHash([0x99; 32]),
+        sender: DeviceKeyId([9; 16]),
+    }
+}
+
+/// A replica with an unsealed own edit that depends on nothing, as every
+/// device in the property test has.
+fn replica_with_own_edit(mode: CheckMode) -> bello_model::replica::Replica {
+    let r = replica(mode);
+    r.working().get_map("events").insert("own", 1).unwrap();
+    r.working().commit();
+    r
+}
+
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(24)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     /// Any arrival order and batching gives the same statuses and document,
-    /// in both modes, and a rebuild from any subset equals building that
-    /// subset from scratch.
+    /// in both modes, with the unreadable envelope learned at any point, and
+    /// a rebuild from any subset equals building that subset from scratch.
     #[test]
     fn statuses_are_a_function_of_the_set(
         order in Just(mixed()).prop_shuffle(),
-        cut in 0usize..15,
+        cut in 0usize..20,
+        unreadable_at in 0usize..20,
         direct in any::<bool>(),
     ) {
         let mode = if direct { CheckMode::Direct } else { CheckMode::Scratch };
@@ -484,22 +655,43 @@ proptest! {
         // record other timestamps).
         let mut all = order.clone();
         all.sort_by_key(|c| c.envelope_hash);
-        let mut reference = replica(CheckMode::Scratch);
-        reference.add(all.clone());
-        let mut r = replica(mode);
+        let mut references = Vec::new();
+        for m in MODES {
+            let mut one = replica_with_own_edit(m);
+            one.add_unreadable([unreadable()]);
+            one.add(all.clone());
+            references.push(one);
+            let mut chunks = replica_with_own_edit(m);
+            for chunk in all.chunks(5) {
+                chunks.add(chunk.to_vec());
+            }
+            chunks.add_unreadable([unreadable()]);
+            references.push(chunks);
+        }
+        let mut r = replica_with_own_edit(mode);
         let cut = cut.min(order.len());
+        let unreadable_at = unreadable_at.min(order.len());
         r.add(order[..cut].to_vec());
-        for c in &order[cut..] {
+        for (i, c) in order.iter().enumerate().skip(cut) {
+            if i == unreadable_at {
+                r.add_unreadable([unreadable()]);
+            }
             r.add([c.clone()]);
         }
-        prop_assert_eq!(statuses(&r), statuses(&reference));
-        prop_assert_eq!(hash(&r), hash(&reference));
+        if unreadable_at < cut || unreadable_at >= order.len() {
+            r.add_unreadable([unreadable()]);
+        }
+        for reference in &references {
+            prop_assert_eq!(statuses(&r), statuses(reference));
+            prop_assert_eq!(hash(&r), hash(reference));
+        }
 
         // Remove a prefix of the shuffled order: the rest, rebuilt, equals
         // a fresh build of the rest.
         let gone: Vec<_> = order[..cut].iter().map(|c| c.envelope_hash).collect();
         r.remove(&gone);
-        let mut fresh = replica(mode);
+        let mut fresh = replica_with_own_edit(mode);
+        fresh.add_unreadable([unreadable()]);
         fresh.add(order[cut..].to_vec());
         prop_assert_eq!(statuses(&r), statuses(&fresh));
         prop_assert_eq!(hash(&r), hash(&fresh));
@@ -540,12 +732,13 @@ fn guarded_catches_panics() {
     assert!(matches!(r, Err(crdt::Guarded::Panicked)));
 }
 
-/// Found by the `change_import` fuzz target: update bytes on which Loro
-/// 1.21.4 panics while importing (an assertion that a peer's consecutive
-/// changes never go back in time). The panic is caught, the envelope is
-/// quarantined, and the working copy is rebuilt without it.
+/// Found by the `change_import` fuzz target: update bytes whose change goes
+/// back in time while Loro merges it into device 1's previous change, which
+/// trips a `debug_assert!` inside Loro 1.21.4. The workspace builds Loro
+/// without debug assertions in every profile, so the envelope imports, the
+/// same in debug and release builds.
 #[test]
-fn a_loro_panic_quarantines_the_envelope() {
+fn a_change_going_back_in_time_imports_in_every_profile() {
     let updates = hex::decode(concat!(
         "6c6f726f0000000000000000000000005598757d00044601010101011101063b",
         "59cc752fea4a00010100000000000901a0a0c9b30d0001000601040100000209",
@@ -558,7 +751,7 @@ fn a_loro_panic_quarantines_the_envelope() {
     a.doc.get_map("events").insert("a", 1).unwrap();
     a.doc.commit();
     let first = a.seal();
-    let hostile = received(
+    let backwards = received(
         a.id,
         2,
         ChangePayload {
@@ -569,20 +762,17 @@ fn a_loro_panic_quarantines_the_envelope() {
         .encode()
         .unwrap(),
     );
+    let mut hashes = Vec::new();
     for mode in MODES {
         let mut r = replica(mode);
         r.add(first.clone());
-        let before = hash(&r);
-        r.add([hostile.clone()]);
-        let got = status(&r, &hostile);
-        assert!(
-            matches!(got, Status::Quarantined(Quarantine::Hostile(_))),
-            "{mode:?}: {got:?}"
-        );
+        r.add([backwards.clone()]);
+        assert_eq!(status(&r, &backwards), Status::Applied, "{mode:?}");
         assert_eq!(status(&r, &first[0]), Status::Applied);
-        assert_eq!(hash(&r), before);
+        hashes.push(hash(&r));
         // Still usable.
         r.working().get_map("events").insert("local", 1).unwrap();
         r.working().commit();
     }
+    assert_eq!(hashes[0], hashes[1]);
 }

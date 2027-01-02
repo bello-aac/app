@@ -13,10 +13,14 @@
 //! directly. The receiver already holds a small calendar written by two
 //! devices.
 //!
-//! libfuzzer's panic hook aborts before unwinding, so by default a panic in
-//! Loro is reported as a crash (a Loro bug, which the core survives in
-//! production by catching it). With `BELLO_FUZZ_CATCH=1` the hook is
-//! replaced so the core's catching is exercised instead.
+//! Run it as a release build (`cargo fuzz run -O`): Loro checks some
+//! invariants with `debug_assert!`, which the workspace turns off for Loro
+//! in every profile so acceptance doesn't depend on the build (data model,
+//! "Loro details confirmed in chunks D2 and D4", item 11). libfuzzer's
+//! panic hook aborts before unwinding, so a panic in Loro is reported as a
+//! crash (a Loro bug, which the core survives in production by catching
+//! it). With `BELLO_FUZZ_CATCH=1` the hook is replaced so the core's
+//! catching is exercised instead.
 
 #![no_main]
 
@@ -84,8 +88,8 @@ fn base() -> &'static Vec<ReceivedChange> {
     })
 }
 
-fn replica() -> Replica<LoroDoc> {
-    Replica::new(SPACE, DOC, TYPE, crdt::new_doc(peer(9)), [peer(9)], CheckMode::Direct)
+fn replica(mode: CheckMode) -> Replica<LoroDoc> {
+    Replica::new(SPACE, DOC, TYPE, crdt::new_doc(peer(9)), [peer(9)], mode)
 }
 
 fuzz_target!(
@@ -105,17 +109,26 @@ fuzz_target!(
         };
         let hostile = received(1, 2, plaintext);
 
-        let mut first = replica();
-        first.add(base().clone());
-        first.add([hostile.clone()]);
-        crdt::check_roots(first.working(), TYPE).expect("only schema roots reach the working copy");
-
-        let mut second = replica();
-        second.add([hostile.clone()]);
-        second.add(base().clone());
-        let a: Vec<_> = first.statuses().map(|(h, s)| (h, s.clone())).collect();
-        let b: Vec<_> = second.statuses().map(|(h, s)| (h, s.clone())).collect();
-        assert_eq!(a, b);
-        assert_eq!(first.working().oplog_vv(), second.working().oplog_vv());
+        // Both check modes, in both arrival orders, agree.
+        let mut results = Vec::new();
+        for mode in [CheckMode::Direct, CheckMode::Scratch] {
+            let mut first = replica(mode);
+            first.add(base().clone());
+            first.add([hostile.clone()]);
+            crdt::check_roots(first.working(), TYPE)
+                .expect("only schema roots reach the working copy");
+            let mut second = replica(mode);
+            second.add([hostile.clone()]);
+            second.add(base().clone());
+            for r in [first, second] {
+                let statuses: Vec<_> = r.statuses().map(|(h, s)| (h, s.clone())).collect();
+                results.push((statuses, r.working().oplog_vv(), r.working().get_deep_value()));
+            }
+        }
+        for r in &results[1..] {
+            assert_eq!(r.0, results[0].0);
+            assert_eq!(r.1, results[0].1);
+            assert_eq!(r.2, results[0].2);
+        }
     }
 );

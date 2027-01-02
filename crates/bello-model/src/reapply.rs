@@ -66,6 +66,14 @@ pub enum ReapplyError {
     /// The replica has no readable, quarantined or dependent-quarantined
     /// envelope with this hash.
     NotQuarantined(EnvelopeHash),
+    /// The envelope wasn't sent by one of the author's devices.
+    NotTheAuthors(EnvelopeHash),
+    /// The work depends on a change no quarantined envelope provides: held
+    /// in this envelope (it may still arrive), or unavailable (`None`: in an
+    /// envelope whose plaintext the envelope layer withheld).
+    Waiting(Option<EnvelopeHash>),
+    /// The fork didn't receive all of the chosen work.
+    Incomplete,
     /// Importing the envelopes into the fork failed.
     Import(Hostile),
 }
@@ -74,6 +82,9 @@ impl core::fmt::Display for ReapplyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ReapplyError::NotQuarantined(_) => f.write_str("no such quarantined envelope"),
+            ReapplyError::NotTheAuthors(_) => f.write_str("not sent by the author's devices"),
+            ReapplyError::Waiting(_) => f.write_str("the work depends on changes not available"),
+            ReapplyError::Incomplete => f.write_str("the work didn't import completely"),
             ReapplyError::Import(h) => write!(f, "importing quarantined work failed: {h:?}"),
         }
     }
@@ -95,25 +106,24 @@ pub fn quarantined_from<W: WorkingCopy>(
         .collect()
 }
 
-/// Whether one of an envelope's spans holds `id`.
-fn holds<W: WorkingCopy>(replica: &Replica<W>, h: &EnvelopeHash, id: loro::ID) -> bool {
-    replica.spans_of(h).is_some_and(|spans| {
-        spans.iter().any(|s| {
-            s.peer == id.peer && s.counter.start <= id.counter && id.counter < s.counter.end
-        })
-    })
-}
-
-/// Forks the working copy with `envelopes` imported, and lists what they
-/// touched.
+/// Forks the working copy with `envelopes`, all sent by `author_devices`
+/// (the author's devices, resolved through the log), imported, and lists
+/// what they touched.
 pub fn prepare<W: WorkingCopy>(
     replica: &Replica<W>,
+    author_devices: &[DeviceKeyId],
     envelopes: &[EnvelopeHash],
 ) -> Result<Reapply, ReapplyError> {
     let candidates = replica.not_applied();
     for h in envelopes {
         if !candidates.contains(h) {
             return Err(ReapplyError::NotQuarantined(*h));
+        }
+        if !replica
+            .sender_of(h)
+            .is_some_and(|s| author_devices.contains(&s))
+        {
+            return Err(ReapplyError::NotTheAuthors(*h));
         }
     }
     // The chosen envelopes plus, for each change they (transitively)
@@ -137,23 +147,26 @@ pub fn prepare<W: WorkingCopy>(
     let vv = replica.working().doc().oplog_vv();
     loop {
         let mut added = false;
-        let deps: Vec<loro::ID> = chosen
+        let needs: Vec<loro::ID> = chosen
             .iter()
-            .flat_map(|h| replica.deps_of(h))
+            .flat_map(|h| replica.requirements_of(h))
             .filter(|d| !vv.includes_id(*d))
             .collect();
-        for dep in deps {
-            if chosen.iter().any(|h| holds(replica, h, dep)) {
+        for dep in needs {
+            let holders = replica.holders_of(dep);
+            if holders.iter().any(|h| chosen.contains(h)) {
                 continue;
             }
-            let pick = candidates.iter().find(|c| {
-                !chosen.contains(*c)
-                    && !chosen.iter().any(|h| overlaps(h, c))
-                    && holds(replica, c, dep)
-            });
-            if let Some(c) = pick {
-                chosen.insert(*c);
-                added = true;
+            let pick = holders
+                .iter()
+                .filter(|c| candidates.contains(c))
+                .find(|c| !chosen.iter().any(|h| overlaps(h, c)));
+            match pick {
+                Some(c) => {
+                    chosen.insert(*c);
+                    added = true;
+                }
+                None => return Err(ReapplyError::Waiting(holders.first().copied())),
             }
         }
         if !added {
@@ -168,6 +181,17 @@ pub fn prepare<W: WorkingCopy>(
         .filter_map(|h| replica.updates_of(h).map(<[u8]>::to_vec))
         .collect();
     guarded(|| fork.import_batch(&blobs)).map_err(|g| ReapplyError::Import(g.into()))?;
+    let fork_vv = fork.oplog_vv();
+    let complete = chosen.iter().all(|h| {
+        replica
+            .spans_of(h)
+            .unwrap_or_default()
+            .iter()
+            .all(|s| fork_vv.get(&s.peer).copied().unwrap_or(0) >= s.counter.end)
+    });
+    if !complete {
+        return Err(ReapplyError::Incomplete);
+    }
 
     let mut touched = BTreeSet::new();
     for h in envelopes {
