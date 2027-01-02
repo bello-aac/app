@@ -16,3 +16,22 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Loro checks some of its own invariants with debug_assert!, so a crafted
+# update blob can panic in a debug build and import in a release build.
+# Acceptance of change envelopes must not depend on the build profile (data
+# model, "Loro details confirmed in chunks D2 and D4", item 11), so the Loro
+# crates never have debug assertions. The test and bench profiles inherit
+# these from dev and release.
+[profile.dev.package.loro]
+debug-assertions = false
+[profile.dev.package.loro-internal]
+debug-assertions = false
+[profile.dev.package.loro-common]
+debug-assertions = false
+[profile.dev.package.loro-delta]
+debug-assertions = false
+[profile.dev.package.loro-rle]
+debug-assertions = false
+[profile.dev.package.loro-kv-store]
+debug-assertions = false

@@ -610,6 +610,23 @@ def d_bytes(v):
         raise kind_error(v)
 
 
+# The most data items a change payload may hold: the map, four keys, the
+# version, the type, the session array and 256 sessions, and the updates.
+CHANGE_PAYLOAD_MAX_ITEMS = 1 + 4 + 1 + 1 + 1 + 256 + 1
+
+
+def count_items(data):
+    """The number of data items in one well-formed profile item, map keys
+    included."""
+    def walk(v):
+        if type(v) is list:
+            return 1 + sum(walk(x) for x in v)
+        if type(v) is dict:
+            return 1 + sum(1 + walk(x) for x in v.values())
+        return 1
+    return walk(cbor_decode(data))
+
+
 def d_change_payload(v):
     """data-model.md, "Change payload": version 1, a document type code 1
     to 5, strictly ascending sessions, the Loro updates."""
@@ -642,6 +659,9 @@ TYPE_DECODERS = {
 def decode_as(type_name, data):
     """Return None if the encoding is accepted, else the error code."""
     try:
+        if type_name == "ChangePayload" and count_items(data) > CHANGE_PAYLOAD_MAX_ITEMS:
+            # The decoder's item budget fails before the structure is read.
+            return "too-many-items"
         TYPE_DECODERS[type_name](cbor_decode(data))
     except Reject as err:
         return err.code
@@ -820,6 +840,18 @@ INVALID_VALUES = [
     ("ChangePayload", "payload session repeated", hx("a4", "0101", "0201", "03820202", "0441aa"), "duplicate-collection-key"),
     ("ChangePayload", "payload updates as text", hx("a4", "0101", "0201", "038100", "046161"), "wrong-type"),
     ("ChangePayload", "payload null updates", hx("a4", "0101", "0201", "038100", "04f6"), "null"),
+    (
+        "ChangePayload",
+        "payload with 257 sessions, over the item budget before the unknown key",
+        hx("a5", "0101", "0201", "03990101", "".join("%02x" % i for i in range(24)) + "".join("18%02x" % i for i in range(24, 256)) + "190100", "0441aa", "0500"),
+        "too-many-items",
+    ),
+    (
+        "ChangePayload",
+        "payload with 254 sessions and an unknown key, within the item budget",
+        hx("a5", "0101", "0201", "0398fe", "".join("%02x" % i for i in range(24)) + "".join("18%02x" % i for i in range(24, 254)), "0441aa", "0500"),
+        "unknown-key",
+    ),
     # Profile errors.
     ("Rect", "non-minimal integer", hx("84", "1800", "00", "01", "01"), "non-shortest"),
     ("Rect", "non-minimal length", hx("9804", "00", "00", "01", "01"), "non-shortest"),
