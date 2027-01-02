@@ -1,7 +1,7 @@
 ---
 title: Encryption and key management
 status: accepted
-updated: 2027-01-01
+updated: 2027-01-02
 summary: How Bello keeps every communicator's content end-to-end encrypted across many authors and devices, so the sync server and its operator can never read it.
 ---
 
@@ -421,7 +421,7 @@ If the server rejects an upload, the device resends the same envelope, except af
 **Opening.** Receivers check in this order and stop at the first failure:
 
 1. Decode strictly; check size limits, suite and space id.
-2. Resolve the log position. If the log seq is beyond the local head, **hold** the envelope until the log catches up. If the local entry at that seq has a different hash, treat it as fork evidence: reject and alert.
+2. Resolve the log position. If the log seq is beyond the local head, **hold** the envelope until the log catches up. If the local entry at that seq has a different hash, reject the envelope. Nothing is authenticated yet, so the mismatch is only a candidate for fork evidence (see [forks](#forks-and-stale-devices)).
 3. Look up the sender key id in the membership at that position. Unknown keys are rejected.
 4. Verify the signature with `verify_strict`.
 5. Apply cuts and check the permission for the kind (see [authorisation](#authorisation-by-log-position)).
@@ -466,13 +466,13 @@ Whether an envelope is valid must not depend on how up to date the receiving dev
 Each device numbers its envelopes in a space 1, 2, 3 and so on, across all documents. Receivers track them per device:
 
 - **Gaps** show withheld or lost envelopes. The app flags a gap that persists for more than a day.
-- **Re-seals.** Two envelopes with the same device and sequence number but different epochs may be an honest re-seal after a stale-epoch rejection (a hostile server could show the rejected copy to frame the sender). The receiver decrypts both; if the plaintexts match, it keeps the one with the newer epoch and raises no alert.
+- **Re-seals.** Two envelopes with the same device and sequence number but different epochs may be an honest re-seal after a stale-epoch rejection (a hostile server could show the rejected copy to frame the sender). The receiver decrypts both; if the plaintexts match, it keeps the one with the newer epoch and raises no alert. A crash between upload and recording the sealed bytes can also produce an honest re-seal in the same epoch; if the epochs are equal and the plaintexts match, it keeps the one with the lower envelope hash, so every device makes the same choice.
 - **Equivocation**, two envelopes with the same device and sequence number and different plaintexts, is never honest. Both are quarantined and admins are alerted to remove the device.
 - **Duplicates** (the same envelope twice) are dropped.
 
 ### Forks and stale devices
 
-Each envelope names the log head its sender had seen. A device that receives an envelope naming a head that doesn't match its own log at that position has proof of a fork: it raises an alert and stops accepting content from the other branch. Devices compare log heads during in-person pairing and invitations, and the app offers a "check this device is up to date" scan between any two member devices.
+Each envelope names the log head its sender had seen. A device that receives an envelope naming a head that doesn't match its own log at that position rejects it. The named position is not authenticated at that point, so a server could forge it. The device treats the mismatch as proof of a fork only after it verifies the envelope's signature with the sender's key as its own log records it at that position. Only then does it raise an alert, start the hold warning, and stop accepting content from the other branch; an envelope whose signature doesn't verify is rejected quietly, so a server cannot cause false fork alerts. Devices compare log heads during in-person pairing and invitations, and the app offers a "check this device is up to date" scan between any two member devices.
 
 Admin devices show when a member device keeps sending envelopes that name a log position older than a removal for more than a day. That device hasn't learned of the removal, so what it writes is still readable by the removed device.
 
