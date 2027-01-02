@@ -949,6 +949,176 @@ impl VocabularyDraft {
     }
 }
 
+impl VocabularyDraft {
+    /// Re-applies an author's quarantined work (`changes.reapply`, data
+    /// model "Holds and quarantine"): every page, zone, cell and board that
+    /// the quarantined changes touched ([`crate::reapply::prepare`]) is
+    /// copied from the fork into the draft, and the difference is committed
+    /// as one action under this device's peer. It is checked like any
+    /// action, and as a layout action: if it changes established positions
+    /// it fails with [`ActionError::NeedsConfirmation`], and succeeds when
+    /// called again with that impact.
+    ///
+    /// A page or zone the fork holds and the draft doesn't is copied whole;
+    /// a touched page or zone field copies the page's or zone's own fields
+    /// and keeps the draft's cells; a touched cell copies that cell.
+    pub fn reapply(
+        &mut self,
+        from: &crate::reapply::Reapply,
+        confirm: Option<&LayoutImpact>,
+    ) -> Result<()> {
+        let theirs = read::read(&from.fork).map_err(ActionError::Unreadable)?;
+        let items: BTreeSet<Touched> = from.touched.iter().filter_map(|p| touched(p)).collect();
+        let ids: Vec<Id> = items.iter().filter_map(Touched::id).collect();
+        self.run(
+            crate::reapply::REAPPLY_ACTION,
+            ids,
+            Kind::Layout,
+            confirm,
+            |v| {
+                for t in &items {
+                    copy_touched(v, &theirs, t);
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+impl crate::replica::WorkingCopy for VocabularyDraft {
+    fn doc(&self) -> &LoroDoc {
+        &self.doc
+    }
+
+    fn imported(&mut self) {
+        // An unreadable result is kept in `unreadable` and refuses actions.
+        let _ = self.refresh();
+    }
+
+    fn replace(&mut self, doc: LoroDoc) {
+        self.doc = doc;
+        let _ = self.refresh();
+    }
+}
+
+/// An item of the vocabulary that quarantined changes touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Touched {
+    Board,
+    /// A page added or removed as a whole.
+    Page(Id),
+    /// One of a page's own fields.
+    PageFields(Id),
+    Zone(Id),
+    ZoneFields(Id),
+    Cell(CellHome, Id),
+}
+
+impl Touched {
+    fn id(&self) -> Option<Id> {
+        match self {
+            Touched::Board => None,
+            Touched::Page(id)
+            | Touched::PageFields(id)
+            | Touched::Zone(id)
+            | Touched::ZoneFields(id) => Some(*id),
+            Touched::Cell(_, id) => Some(*id),
+        }
+    }
+}
+
+/// The item a written key belongs to, from its path.
+fn touched(path: &[String]) -> Option<Touched> {
+    let id = |s: &String| Id::from_base32(s);
+    match path {
+        [root, ..] if root == "board" => Some(Touched::Board),
+        [root, page] if root == "pages" => Some(Touched::Page(id(page)?)),
+        [root, page, cells, cell, ..] if root == "pages" && cells == "cells" => {
+            Some(Touched::Cell(CellHome::Page(id(page)?), id(cell)?))
+        }
+        [root, page, ..] if root == "pages" => Some(Touched::PageFields(id(page)?)),
+        [root, zone] if root == "zones" => Some(Touched::Zone(id(zone)?)),
+        [root, zone, cells, cell, ..] if root == "zones" && cells == "cells" => {
+            Some(Touched::Cell(CellHome::Zone(id(zone)?), id(cell)?))
+        }
+        [root, zone, ..] if root == "zones" => Some(Touched::ZoneFields(id(zone)?)),
+        // meta, and the library links chunk D11 defines.
+        _ => None,
+    }
+}
+
+/// Copies one touched item from `theirs` into `v`.
+fn copy_touched(v: &mut Vocabulary, theirs: &Vocabulary, t: &Touched) {
+    match *t {
+        Touched::Board => {
+            if let Some(b) = &theirs.board {
+                v.board = Some(b.clone());
+            }
+        }
+        Touched::Page(id) => {
+            if let Some(p) = theirs.pages.get(&id) {
+                v.pages.insert(id, p.clone());
+            }
+        }
+        Touched::PageFields(id) => match (v.pages.get_mut(&id), theirs.pages.get(&id)) {
+            (Some(mine), Some(p)) => {
+                let cells = std::mem::take(&mut mine.cells);
+                *mine = p.clone();
+                mine.cells = cells;
+            }
+            (None, Some(p)) => {
+                v.pages.insert(id, p.clone());
+            }
+            _ => {}
+        },
+        Touched::Zone(id) => {
+            if let Some(z) = theirs.zones.get(&id) {
+                v.zones.insert(id, z.clone());
+            }
+        }
+        Touched::ZoneFields(id) => match (v.zones.get_mut(&id), theirs.zones.get(&id)) {
+            (Some(mine), Some(z)) => {
+                let cells = std::mem::take(&mut mine.cells);
+                *mine = z.clone();
+                mine.cells = cells;
+            }
+            (None, Some(z)) => {
+                v.zones.insert(id, z.clone());
+            }
+            _ => {}
+        },
+        Touched::Cell(home, cell) => {
+            let theirs_cell = match home {
+                CellHome::Page(p) => theirs.pages.get(&p).and_then(|x| x.cells.get(&cell)),
+                CellHome::Zone(z) => theirs.zones.get(&z).and_then(|x| x.cells.get(&cell)),
+            };
+            let Some(c) = theirs_cell else { return };
+            match home {
+                CellHome::Page(p) => match v.pages.get_mut(&p) {
+                    Some(page) => {
+                        page.cells.insert(cell, c.clone());
+                    }
+                    None => {
+                        if let Some(page) = theirs.pages.get(&p) {
+                            v.pages.insert(p, page.clone());
+                        }
+                    }
+                },
+                CellHome::Zone(z) => match v.zones.get_mut(&z) {
+                    Some(zone) => {
+                        zone.cells.insert(cell, c.clone());
+                    }
+                    None => {
+                        if let Some(zone) = theirs.zones.get(&z) {
+                            v.zones.insert(z, zone.clone());
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
 /// What a write of size bound `est` costs in a commit whose message is
 /// `message` bytes long.
 fn write_cost(est: usize, message: usize) -> usize {

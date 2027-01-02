@@ -804,6 +804,70 @@ impl MediaLibraryDraft {
     }
 }
 
+impl MediaLibraryDraft {
+    /// Re-applies an author's quarantined work (`changes.reapply`, data
+    /// model "Holds and quarantine"): each media item the quarantined
+    /// changes touched ([`crate::reapply::prepare`]) is copied from the
+    /// fork. An item the draft doesn't have is added whole; for an item it
+    /// has, only the editable fields (description, licence, personal flag,
+    /// trash) are copied, because an item's content never changes after it
+    /// is added. An AI approval is not re-applied: the author approves again
+    /// ([`Self::approve_ai`]), so the approval is this device's own write.
+    pub fn reapply(&mut self, from: &crate::reapply::Reapply) -> Result<()> {
+        let theirs = super::read::read(&from.fork).map_err(ActionError::Unreadable)?;
+        let ids: BTreeSet<Id> = from
+            .touched
+            .iter()
+            .filter_map(|p| match p.as_slice() {
+                [root, id, ..] if root == "items" => Id::from_base32(id),
+                _ => None,
+            })
+            .collect();
+        self.run(
+            crate::reapply::REAPPLY_ACTION,
+            ids.iter().copied().collect(),
+            |lib| {
+                for id in &ids {
+                    let Some(t) = theirs.items.get(id) else {
+                        continue;
+                    };
+                    match lib.items.get_mut(id) {
+                        None => {
+                            let mut item = t.clone();
+                            if let Some(ai) = item.ai.as_mut() {
+                                ai.approved = false;
+                            }
+                            lib.items.insert(*id, item);
+                        }
+                        Some(mine) => {
+                            mine.alt = t.alt.clone();
+                            mine.licence = t.licence.clone();
+                            mine.personal = t.personal;
+                            mine.trashed = t.trashed;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+impl crate::replica::WorkingCopy for MediaLibraryDraft {
+    fn doc(&self) -> &LoroDoc {
+        &self.doc
+    }
+
+    fn imported(&mut self) {
+        let _ = self.refresh();
+    }
+
+    fn replace(&mut self, doc: LoroDoc) {
+        self.doc = doc;
+        let _ = self.refresh();
+    }
+}
+
 fn live_original(lib: &mut MediaLibrary, id: Id) -> Result<&mut MediaItem> {
     lib.items
         .get_mut(&id)
