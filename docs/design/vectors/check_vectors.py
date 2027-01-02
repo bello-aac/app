@@ -704,6 +704,303 @@ def open_envelope(data, receiver):
     return plaintext
 
 
+# --- Membership log entries (section 5) ---------------------------------------
+
+MAX_LOG_ENTRY = 262144
+LOG_MAX_ITEMS = 4096
+MAX_OPS = 64
+MAX_INNER_OPS = 16
+MAX_WRAPS = 200
+
+
+class LogError(Exception):
+    def __init__(self, code):
+        Exception.__init__(self, code)
+        self.code = code
+
+
+def malformed():
+    return LogError("malformed")
+
+
+def expect(value, kind, size=None):
+    if value[0] != kind or (size is not None and len(value[1]) != size):
+        raise malformed()
+    return value[1]
+
+
+def decode_signing_key(value):
+    items = expect(value, "array")
+    if len(items) != 2:
+        raise malformed()
+    alg = expect(items[0], "uint")
+    key = expect(items[1], "bytes")
+    if alg != 1 or len(key) != 32 or key_rule(key) is not None:
+        raise malformed()
+    return key
+
+
+def decode_op(value, inner):
+    items = expect(value, "array")
+    if not items:
+        raise malformed()
+    code = expect(items[0], "uint")
+    sizes = {1: 4, 2: 2, 3: 3, 4: 2, 5: 2, 6: 2, 7: 1}
+    if code not in sizes or len(items) != sizes[code]:
+        raise malformed()
+    if inner and code not in (1, 2, 3, 7):
+        raise malformed()
+    if not inner and code == 7:
+        raise malformed()
+    if code == 1:
+        decode_signing_key(items[1])
+        if items[2][0] != "null":
+            decode_signing_key(items[2])
+        if expect(items[3], "uint") not in (1, 2, 3, 4):
+            raise malformed()
+    elif code == 2:
+        expect(items[1], "bytes", 16)
+    elif code == 3:
+        expect(items[1], "bytes", 16)
+        if expect(items[2], "uint") not in (1, 2):
+            raise malformed()
+    elif code == 4:
+        inner_ops = expect(items[1], "array")
+        if not inner_ops or len(inner_ops) > MAX_INNER_OPS:
+            raise malformed()
+        for op in inner_ops:
+            decode_op(op, True)
+    elif code in (5, 6):
+        ref = expect(items[1], "array")
+        if len(ref) != 2:
+            raise malformed()
+        expect(ref[0], "uint")
+        expect(ref[1], "bytes", 32)
+    return code
+
+
+def decode_log_header(header_bytes):
+    """Section 5.2's order: the suite if the first key is 1, the whole header
+    within 4096 items, unknown keys, then each field."""
+    r = Reader(header_bytes)
+    try:
+        if r.pull_map_len() > 0:
+            try:
+                key, suite = r.map_key(None), r.pull_uint()
+            except CborError:
+                key = suite = None
+            if key == 1 and suite != 1 and suite is not None:
+                raise LogError("unsupported-suite")
+    except CborError:
+        pass
+    try:
+        value = cbor_decode(header_bytes, LOG_MAX_ITEMS)
+    except CborError:
+        raise malformed()
+    fields = dict(expect(value, "map"))
+    if any(k not in range(1, 13) for k in fields):
+        raise malformed()
+    for k in range(1, 11):
+        if k not in fields:
+            raise malformed()
+    if expect(fields[1], "uint") != 1:
+        raise LogError("unsupported-suite")
+    h = {
+        "space_id": expect(fields[2], "bytes", 16),
+        "seq": expect(fields[3], "uint"),
+        "prev_hash": expect(fields[4], "bytes", 32),
+        "signer": expect(fields[5], "bytes", 16),
+        "body_epoch": expect(fields[6], "uint"),
+        "epoch_key_id": expect(fields[7], "bytes", 32),
+        "new_epoch": expect(fields[8], "bool"),
+        "nonce": expect(fields[9], "bytes", 24),
+        "body_hash": expect(fields[10], "bytes", 32),
+        "wraps_hash": expect(fields[11], "bytes", 32) if 11 in fields else None,
+    }
+    if 12 in fields:
+        ops = expect(fields[12], "array")
+        if not ops or len(ops) > MAX_OPS:
+            raise malformed()
+        codes = [decode_op(op, False) for op in ops]
+        if codes.count(4) > 1:
+            raise malformed()
+    return h
+
+
+def check_wraps_shape(wraps_bytes):
+    try:
+        value = cbor_decode(wraps_bytes)
+    except CborError:
+        raise malformed()
+    wraps = expect(value, "array")
+    if not wraps or len(wraps) > MAX_WRAPS:
+        raise malformed()
+    previous = None
+    for w in wraps:
+        entries = expect(w, "map")
+        if [k for k, _ in entries] != [1, 2, 3]:
+            raise malformed()
+        recipient = expect(entries[0][1], "bytes", 16)
+        expect(entries[1][1], "bytes", 1120)
+        expect(entries[2][1], "bytes", 48)
+        if previous is not None and recipient <= previous:
+            raise malformed()
+        previous = recipient
+
+
+def decode_log_entry(data):
+    if len(data) > MAX_LOG_ENTRY:
+        raise LogError("too-large")
+    try:
+        value = cbor_decode(data, LOG_MAX_ITEMS)
+    except CborError:
+        raise malformed()
+    items = expect(value, "array")
+    if len(items) != 4:
+        raise malformed()
+    header_bytes = expect(items[0], "bytes")
+    signature = expect(items[1], "bytes", 64)
+    body = expect(items[2], "bytes")
+    wraps = None if items[3][0] == "null" else expect(items[3], "bytes")
+    h = decode_log_header(header_bytes)
+    if (h["wraps_hash"] is None) != (wraps is None):
+        raise malformed()
+    if wraps is not None:
+        check_wraps_shape(wraps)
+    return h, header_bytes, signature, body, wraps
+
+
+def log_signature_message(header_bytes):
+    return b"bello/log/v1\x00" + sha256(header_bytes)
+
+
+def log_body_key(epoch_key, space_id, epoch):
+    return hkdf(epoch_key, space_id, b"bello/log-body/v1\x00" + u64(epoch), 32)
+
+
+def log_body_aad(h):
+    return h["space_id"] + u64(h["seq"]) + h["prev_hash"] + h["signer"]
+
+
+def encode_log_entry(header_bytes, signature, body, wraps):
+    return cbor_encode(("array", [
+        ("bytes", header_bytes),
+        ("bytes", signature),
+        ("bytes", body),
+        ("null", None) if wraps is None else ("bytes", wraps),
+    ]))
+
+
+def check_log_entries():
+    data = load("log-entry.json")
+    previous_hash = None
+    for case in data["cases"]:
+        name, inputs = case["name"], case["inputs"]
+        if case["type"] == "build":
+            out = case["outputs"]
+            space = unhex(inputs["space_id_hex"])
+            seed = unhex(inputs["signing_seed_hex"])
+            epoch = inputs["body_epoch"]
+            epoch_key = unhex(inputs["epoch_key_hex"])
+            nonce = unhex(inputs["nonce_hex"])
+            body_plain = unhex(inputs["body_hex"])
+            wraps = unhex(inputs["wraps_hex"]) if inputs["wraps_hex"] is not None else None
+            prev_hash = unhex(inputs["prev_hash_hex"])
+            if inputs["seq"] == 0:
+                check(prev_hash == bytes(32), name + ": genesis previous hash")
+            else:
+                check(prev_hash == previous_hash, name + ": chained to the previous case")
+            body = cbor_decode(body_plain)
+            check(body[0] == "map" and body[1][0] == (1, ("uint", inputs["entry_type"])), name + ": entry type")
+            signer = key_id(1, public_key(seed))
+            check(signer.hex() == out["signer_key_id_hex"], name + ": signer key id")
+            commitment = epoch_key_id(epoch_key, space, epoch)
+            check(commitment.hex() == out["epoch_key_id_hex"], name + ": epoch_key_id")
+            key = log_body_key(epoch_key, space, epoch)
+            check(key.hex() == out["log_body_key_hex"], name + ": log body key")
+            check(padded_len(len(body_plain)) == out["padded_len"], name + ": padded length")
+            h = {"space_id": space, "seq": inputs["seq"], "prev_hash": prev_hash, "signer": signer}
+            ciphertext = xchacha20poly1305_seal(key, nonce, log_body_aad(h), pad(body_plain))
+            check(ciphertext.hex() == out["body_ciphertext_hex"], name + ": body ciphertext")
+            check(sha256(ciphertext).hex() == out["body_hash_hex"], name + ": body hash")
+            fields = [
+                (1, ("uint", 1)),
+                (2, ("bytes", space)),
+                (3, ("uint", inputs["seq"])),
+                (4, ("bytes", prev_hash)),
+                (5, ("bytes", signer)),
+                (6, ("uint", epoch)),
+                (7, ("bytes", commitment)),
+                (8, ("bool", inputs["new_epoch"])),
+                (9, ("bytes", nonce)),
+                (10, ("bytes", sha256(ciphertext))),
+            ]
+            if wraps is not None:
+                wh = labelled("bello/wraps/v1", wraps)
+                check(wh.hex() == out["wraps_hash_hex"], name + ": wraps hash")
+                fields.append((11, ("bytes", wh)))
+            if inputs["ops_hex"] is not None:
+                fields.append((12, cbor_decode(unhex(inputs["ops_hex"]))))
+            header = cbor_encode(("map", fields))
+            check(header.hex() == out["header_hex"], name + ": header")
+            signature = sign(seed, log_signature_message(header))
+            check(signature.hex() == out["signature_hex"], name + ": signature")
+            entry = encode_log_entry(header, signature, ciphertext, wraps)
+            check(entry.hex() == out["entry_hex"], name + ": entry")
+            entry_hash = labelled("bello/log-entry/v1", header)
+            check(entry_hash.hex() == out["entry_hash_hex"], name + ": entry hash")
+            decoded = decode_log_entry(entry)[0]
+            check(decoded["seq"] == inputs["seq"] and decoded["new_epoch"] == inputs["new_epoch"], name + ": decodes")
+            opened = xchacha20poly1305_open(key, nonce, log_body_aad(decoded), ciphertext)
+            check(opened is not None and unpad(opened) == body_plain, name + ": body opens")
+            previous_hash = entry_hash
+        elif case["type"] == "decode":
+            if "entry_zero_bytes" in inputs:
+                raw = bytes(inputs["entry_zero_bytes"])
+            else:
+                raw = unhex(inputs["entry_hex"])
+            try:
+                decode_log_entry(raw)
+                got = None
+            except LogError as e:
+                got = e.code
+            want = None if case["valid"] else case["error"]
+            check(got == want, "%s: got %s, want %s" % (name, got, want))
+        elif case["type"] == "check":
+            h, header_bytes, signature, body, wraps = decode_log_entry(unhex(inputs["entry_hex"]))
+            public = unhex(inputs["signer_public_hex"])
+            if not verify_strict(public, log_signature_message(header_bytes), signature):
+                got = "bad-log-signature"
+            elif sha256(body) != h["body_hash"]:
+                got = "body-hash"
+            elif (None if wraps is None else labelled("bello/wraps/v1", wraps)) != h["wraps_hash"]:
+                got = "wraps-hash"
+            else:
+                got = None
+            want = None if case["valid"] else case["error"]
+            check(got == want, "%s: got %s, want %s" % (name, got, want))
+        elif case["type"] == "open-body":
+            h, _, _, body, _ = decode_log_entry(unhex(inputs["entry_hex"]))
+            key = log_body_key(unhex(inputs["epoch_key_hex"]), h["space_id"], h["body_epoch"])
+            opened = xchacha20poly1305_open(key, h["nonce"], log_body_aad(h), body)
+            plain = None if opened is None else unpad(opened)
+            if plain is None:
+                got = "body-decrypt"
+            else:
+                try:
+                    cbor_decode(plain)
+                    got = None
+                except CborError:
+                    got = "body-decode"
+            want = None if case["valid"] else case["error"]
+            check(got == want, "%s: got %s, want %s" % (name, got, want))
+            if got is None:
+                check(plain.hex() == case["outputs"]["body_hex"], name + ": body")
+        else:
+            raise AssertionError("unknown case type " + case["type"])
+    return len(data["cases"])
+
+
 # --- The checks ---------------------------------------------------------------
 
 
@@ -905,6 +1202,7 @@ def main():
         ("key-id.json", check_key_ids),
         ("ed25519-keys.json", check_ed25519_keys),
         ("envelope.json", check_envelopes),
+        ("log-entry.json", check_log_entries),
     ]:
         count = fn()
         print("%s: %d cases match" % (name, count))

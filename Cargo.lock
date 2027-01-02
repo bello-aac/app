@@ -311,7 +311,10 @@ version = "0.0.0"
 dependencies = [
  "bello-cbor",
  "bello-crypto",
+ "bello-envelope",
+ "hex",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

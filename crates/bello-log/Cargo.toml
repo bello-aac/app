@@ -13,6 +13,13 @@ workspace = true
 [dependencies]
 bello-cbor = { path = "../bello-cbor" }
 bello-crypto = { path = "../bello-crypto" }
+# The opening traits (EpochKeys, LogView, DeviceSeqs) the log plugs into.
+bello-envelope = { path = "../bello-envelope" }
 
 [dev-dependencies]
+# Fixed nonces, so the known-answer vectors in docs/design/vectors are
+# reproducible. Test builds only.
+bello-crypto = { path = "../bello-crypto", features = ["known-answer-tests"] }
+hex = "=0.4.3"
 proptest = "=1.12.0"
+serde_json = "=1.0.158"
