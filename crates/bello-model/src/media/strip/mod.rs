@@ -7,15 +7,20 @@
 //!
 //! [`strip`] removes location, device and other identifying metadata from an
 //! image file while copying its coded pixel data unchanged. Each format keeps
-//! an allow-list of the parts needed to show the image and removes the rest:
+//! an allow-list of the parts needed to show the image; anything else is
+//! removed or, where removing it could break the image, makes the file fall
+//! back to re-encoding ([`StripError::Unsupported`]):
 //!
-//! | Format | Kept | Removed |
-//! | --- | --- | --- |
-//! | JPEG | JFIF header (without its thumbnail), ICC profile, Adobe colour segment, tables, frames and scans | Exif (GPS, maker notes, thumbnail), XMP, IPTC and Photoshop data, comments, MPF and other vendor segments, anything after the end marker |
-//! | PNG | Critical chunks, transparency, colour, physical size, background, APNG animation | Text chunks (including XMP), eXIf, tIME, unknown ancillary chunks, anything after IEND |
-//! | WebP | Image data, alpha, ICC profile, animation | EXIF, XMP, unknown chunks (also inside animation frames), anything after the RIFF size |
-//! | GIF | Image data, graphic control, plain text, looping extensions | Comments, XMP and other application extensions, anything after the trailer |
-//! | HEIF, HEIC, AVIF | Every box and image item, unchanged in size and place | Exif, XMP and other metadata items and `xml ` boxes are overwritten in place with empty metadata; unreferenced bytes in `mdat` and `idat`, and `free`, `skip` and `uuid` boxes, are zeroed |
+//! | Format | Kept | Removed | Refused |
+//! | --- | --- | --- | --- |
+//! | JPEG | JFIF header (without its thumbnail), ICC profile (scrubbed), Adobe segment cut to 12 bytes, SOF0 to SOF15 except 0xC8, DHT, DAC, DQT, DRI, DNL, DHP, EXP, scans | Exif (GPS, maker notes, thumbnail), XMP, IPTC and Photoshop data, comments, MPF and other application segments, reserved markers, anything after the end marker | |
+//! | PNG | IHDR, PLTE, IDAT, IEND, transparency, colour, physical size, background, APNG; iCCP under a fixed name with a scrubbed profile | Text chunks (including XMP), eXIf, tIME, unknown ancillary chunks, anything after IEND | Other critical chunks |
+//! | WebP | Image data, alpha, animation frames; in extended files a 6-byte ANIM and a scrubbed ICCP | EXIF, XMP, unknown chunks (also inside animation frames), ANIM and ICCP in simple files, anything after the RIFF size | |
+//! | GIF | Image data; graphic control and looping extensions rebuilt with only their defined sub-block | Comments, plain text, XMP and other application extensions, anything after the trailer | |
+//! | HEIF, HEIC, AVIF | Every box, unchanged in size and place; known image item types and properties | Exif, XMP and other metadata items and `xml ` boxes overwritten with empty metadata; handler and item names zeroed; ICC scrubbed; unreferenced bytes in `mdat` and `idat`, and `free`, `skip` and `uuid` boxes, zeroed | Other item types and properties, and the other structures listed in the data model |
+//!
+//! ICC profiles lose their date, device, creator and profile ID fields and
+//! their device description tags.
 //!
 //! **Orientation.** In JPEG, PNG and WebP the Exif orientation tag decides
 //! how the photo is turned, so removing Exif would show a portrait photo on
@@ -35,6 +40,7 @@ use std::collections::BTreeSet;
 mod exif;
 mod gif;
 mod heif;
+mod icc;
 mod jpeg;
 mod png;
 mod webp;

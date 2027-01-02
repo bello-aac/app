@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Removed, StripError, be16, exif, slice};
+use super::{Removed, StripError, be16, exif, icc, slice};
 
 const EXIF: &[u8] = b"Exif\0\0";
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -27,6 +27,17 @@ const APP2: u8 = 0xE2;
 const APP13: u8 = 0xED;
 const APP14: u8 = 0xEE;
 const COM: u8 = 0xFE;
+
+/// Adobe APP14 body: identifier, version, two flag words and the colour
+/// transform. Anything after it is dropped.
+const ADOBE_LEN: usize = 12;
+
+/// Frame, table and restart markers needed to decode: SOF0 to SOF15 except
+/// the reserved 0xC8 (DHT 0xC4 and DAC 0xCC among them), DNL, DQT, DRI, DHP
+/// and EXP.
+fn decoding(marker: u8) -> bool {
+    matches!(marker, 0xC0..=0xCF if marker != 0xC8) || matches!(marker, 0xDB..=0xDF)
+}
 
 fn standalone(marker: u8) -> bool {
     (0xD0..=0xD7).contains(&marker) || marker == 0x01
@@ -51,6 +62,8 @@ pub(super) fn strip(
     out.extend_from_slice(&[0xFF, SOI]);
     let mut pos = 2;
     let mut orientation = None;
+    // ICC segments: (sequence number, count, where their data sits in out).
+    let mut icc_parts: Vec<(u8, u8, usize, usize)> = Vec::new();
     loop {
         if b.get(pos) != Some(&0xFF) {
             return Err(StripError::Malformed);
@@ -125,11 +138,27 @@ pub(super) fn strip(
             APP1 if body.starts_with(XMP) || body.starts_with(XMP_EXTENDED) => {
                 removed.insert(Removed::Xmp);
             }
-            APP2 if body.starts_with(ICC) => out.extend_from_slice(&b[seg_start..segment_end]),
+            APP2 if body.starts_with(ICC) && body.len() > ICC.len() + 2 => {
+                out.extend_from_slice(&b[seg_start..segment_end]);
+                let data_len = body.len() - ICC.len() - 2;
+                icc_parts.push((
+                    body[ICC.len()],
+                    body[ICC.len() + 1],
+                    out.len() - data_len,
+                    data_len,
+                ));
+            }
             APP13 => {
                 removed.insert(Removed::Iptc);
             }
-            APP14 if body.starts_with(ADOBE) => out.extend_from_slice(&b[seg_start..segment_end]),
+            APP14 if body.starts_with(ADOBE) && body.len() >= ADOBE_LEN => {
+                if body.len() == ADOBE_LEN {
+                    out.extend_from_slice(&b[seg_start..segment_end]);
+                } else {
+                    removed.insert(Removed::Vendor);
+                    push_segment(&mut out, APP14, &body[..ADOBE_LEN])?;
+                }
+            }
             0xE0..=0xEF => {
                 removed.insert(Removed::Vendor);
             }
@@ -159,9 +188,47 @@ pub(super) fn strip(
                 pos = i;
                 continue;
             }
-            _ => out.extend_from_slice(&b[seg_start..segment_end]),
+            m if decoding(m) => out.extend_from_slice(&b[seg_start..segment_end]),
+            _ => {
+                removed.insert(Removed::Vendor);
+            }
         }
         pos = segment_end;
     }
+    scrub_icc(&mut out, icc_parts, removed)?;
     Ok((out, orientation.unwrap_or(1)))
+}
+
+/// Scrubs an ICC profile split across APP2 segments, in place in `out`.
+fn scrub_icc(
+    out: &mut [u8],
+    mut parts: Vec<(u8, u8, usize, usize)>,
+    removed: &mut BTreeSet<Removed>,
+) -> Result<(), StripError> {
+    if parts.is_empty() {
+        return Ok(());
+    }
+    parts.sort_by_key(|p| p.0);
+    let count = parts[0].1;
+    if usize::from(count) != parts.len()
+        || parts
+            .iter()
+            .enumerate()
+            .any(|(i, p)| usize::from(p.0) != i + 1 || p.1 != count)
+    {
+        return Err(StripError::Malformed);
+    }
+    let mut profile: Vec<u8> = parts
+        .iter()
+        .flat_map(|&(_, _, at, len)| out[at..at + len].iter().copied())
+        .collect();
+    if icc::scrub(&mut profile)? {
+        removed.insert(Removed::Vendor);
+        let mut i = 0;
+        for &(_, _, at, len) in &parts {
+            out[at..at + len].copy_from_slice(&profile[i..i + len]);
+            i += len;
+        }
+    }
+    Ok(())
 }

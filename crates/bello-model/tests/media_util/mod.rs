@@ -100,6 +100,59 @@ pub fn pixels(bytes: &[u8]) -> RgbaImage {
     image::load_from_memory(bytes).unwrap().to_rgba8()
 }
 
+// ----- ICC -----
+
+/// A small invented ICC profile with a creation date, device fields, a
+/// profile ID and device description tags naming the camera.
+pub fn icc_profile() -> Vec<u8> {
+    let mut p = vec![0u8; 132 + 12 * 3];
+    p[24..36].copy_from_slice(b"\x07\xe6\x00\x01\x00\x02\x00\x03\x00\x04\x00\x05");
+    p[36..40].copy_from_slice(b"acsp");
+    p[48..56].copy_from_slice(b"EXMPCAM1");
+    p[80..100].copy_from_slice(b"CRTRprofile-id-bytes");
+    p[128..132].copy_from_slice(&3u32.to_be_bytes());
+    let mut maker = b"mluc".to_vec();
+    maker.extend_from_slice(CAMERA);
+    let mut model = b"mluc".to_vec();
+    model.extend_from_slice(SECRET);
+    let mut data = Vec::new();
+    for (i, (sig, body)) in [
+        (b"desc", b"descDisplay colour".to_vec()),
+        (b"dmnd", maker),
+        (b"dmdd", model),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = p.len() + data.len();
+        let e = 132 + 12 * i;
+        p[e..e + 4].copy_from_slice(sig);
+        p[e + 4..e + 8].copy_from_slice(&(offset as u32).to_be_bytes());
+        p[e + 8..e + 12].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(&body);
+    }
+    p.extend(data);
+    let len = p.len() as u32;
+    p[0..4].copy_from_slice(&len.to_be_bytes());
+    p
+}
+
+pub fn zlib(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+pub fn unzlib(data: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(data)
+        .read_to_end(&mut out)
+        .unwrap();
+    out
+}
+
 // ----- Exif -----
 
 /// A big-endian TIFF structure with a camera make, an optional orientation,
@@ -212,8 +265,13 @@ pub fn jpeg_with_metadata(jpeg: &[u8], orientation: Option<u16>) -> Vec<u8> {
     jfxx.extend_from_slice(SECRET);
     out.extend(jpeg_segment(0xE0, &jfxx));
     let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
-    icc.extend_from_slice(b"fake profile bytes");
+    icc.extend_from_slice(&icc_profile());
     out.extend(jpeg_segment(0xE2, &icc));
+    let mut adobe = b"Adobe\x00\x64\x00\x00\x00\x00\x01".to_vec();
+    adobe.extend_from_slice(SECRET);
+    out.extend(jpeg_segment(0xEE, &adobe));
+    // A reserved JPGn marker segment.
+    out.extend(jpeg_segment(0xF1, SECRET));
     out.extend_from_slice(&jpeg[2..]);
     out.extend_from_slice(b"trailer ");
     out.extend_from_slice(SECRET);
@@ -239,6 +297,9 @@ pub fn png_with_metadata(png: &[u8], orientation: Option<u16>) -> Vec<u8> {
     let ihdr_end = 8 + 25;
     let mut out = png[..ihdr_end].to_vec();
     out.extend(png_chunk(b"gAMA", &45455u32.to_be_bytes()));
+    let mut iccp = b"Camera profile\0\0".to_vec();
+    iccp.extend(zlib(&icc_profile()));
+    out.extend(png_chunk(b"iCCP", &iccp));
     let mut text = b"Location\0".to_vec();
     text.extend_from_slice(SECRET);
     out.extend(png_chunk(b"tEXt", &text));
@@ -273,10 +334,11 @@ fn riff_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 pub fn webp_with_metadata(webp: &[u8], w: u32, h: u32, orientation: Option<u16>) -> Vec<u8> {
     assert_eq!(&webp[12..16], b"VP8L");
     let image_chunk = &webp[12..];
-    let mut vp8x = vec![0x08 | 0x04, 0, 0, 0];
+    let mut vp8x = vec![0x20 | 0x08 | 0x04, 0, 0, 0];
     vp8x.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
     vp8x.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
     let mut body = riff_chunk(b"VP8X", &vp8x);
+    body.extend(riff_chunk(b"ICCP", &icc_profile()));
     body.extend_from_slice(image_chunk);
     body.extend(riff_chunk(b"EXIF", &exif_tiff(orientation)));
     body.extend(riff_chunk(b"XMP ", &xmp_packet()));
@@ -304,6 +366,17 @@ pub fn gif_with_metadata(gif: &[u8]) -> Vec<u8> {
         out.push(0);
     };
     out.extend_from_slice(&[0x21, 0xFE]);
+    sub_blocks(&mut out, SECRET);
+    // Plain text.
+    out.extend_from_slice(&[0x21, 0x01, 12, 0, 0, 0, 0, 8, 0, 8, 0, 8, 8, 1, 0]);
+    sub_blocks(&mut out, SECRET);
+    // Looping with an extra sub-block after the defined one.
+    out.extend_from_slice(&[0x21, 0xFF, 11]);
+    out.extend_from_slice(b"NETSCAPE2.0");
+    out.extend_from_slice(&[3, 1, 0, 0]);
+    sub_blocks(&mut out, SECRET);
+    // A graphic control extension with an extra sub-block.
+    out.extend_from_slice(&[0x21, 0xF9, 4, 0, 10, 0, 0]);
     sub_blocks(&mut out, SECRET);
     out.extend_from_slice(&[0x21, 0xFF, 11]);
     out.extend_from_slice(b"XMP DataXMP");
@@ -349,12 +422,80 @@ pub struct Heif {
     pub xmp: std::ops::Range<usize>,
 }
 
+/// Variations of the synthetic HEIC file, to probe what the stripper
+/// refuses.
+#[derive(Clone)]
+pub struct HeifOpts {
+    /// Further top-level boxes.
+    pub extra_top: Vec<u8>,
+    /// The image item's `infe` version.
+    pub infe_version: u8,
+    /// The Exif item's type.
+    pub exif_type: [u8; 4],
+    /// Further item properties.
+    pub extra_ipco: Vec<u8>,
+    /// Further boxes in `iinf`.
+    pub extra_iinf: Vec<u8>,
+    /// An `iloc` entry for an item with no `infe`.
+    pub orphan_item: bool,
+    /// The handler name.
+    pub hdlr_name: Vec<u8>,
+    /// A `dinf` box, if any.
+    pub dinf: Option<Vec<u8>>,
+    /// An `iref` box, if any.
+    pub iref: Option<Vec<u8>>,
+    /// The image item's data is split into this many one-byte extents
+    /// (0: one extent of the usual data).
+    pub image_extents: u16,
+}
+
+impl Default for HeifOpts {
+    fn default() -> Self {
+        Self {
+            extra_top: Vec::new(),
+            infe_version: 2,
+            exif_type: *b"Exif",
+            extra_ipco: Vec::new(),
+            extra_iinf: Vec::new(),
+            orphan_item: false,
+            hdlr_name: b"Handler made by ExampleCam\0".to_vec(),
+            dinf: None,
+            iref: None,
+            image_extents: 0,
+        }
+    }
+}
+
+pub fn iso_box_pub(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    iso_box(kind, body)
+}
+
+pub fn full_box_pub(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut b = flags.to_be_bytes().to_vec();
+    b[0] = version;
+    b.extend_from_slice(body);
+    iso_box(kind, &b)
+}
+
 /// A synthetic HEIC file: one `hvc1` image item (with fake coded data), an
 /// Exif item and an XMP item in `mdat`, an unreferenced leftover in `mdat`,
-/// and a `uuid` box, all carrying the secret. `extra_top` is appended as
-/// further top-level boxes; `infe_version` sets the item info version.
+/// a `uuid` box, an ICC profile naming the camera, and a handler name, all
+/// carrying the secret or the camera. `extra_top` is appended as further
+/// top-level boxes; `infe_version` sets the image item's info version.
 pub fn heif(extra_top: &[u8], infe_version: u8) -> Heif {
-    let image_data = b"HEVC-CODED-IMAGE-DATA-0123456789".to_vec();
+    heif_with(HeifOpts {
+        extra_top: extra_top.to_vec(),
+        infe_version,
+        ..HeifOpts::default()
+    })
+}
+
+pub fn heif_with(o: HeifOpts) -> Heif {
+    let image_data = if o.image_extents == 0 {
+        b"HEVC-CODED-IMAGE-DATA-0123456789".to_vec()
+    } else {
+        (0..o.image_extents).map(|i| (i % 251) as u8 | 1).collect()
+    };
     let mut exif_data = vec![0, 0, 0, 6];
     exif_data.extend_from_slice(b"Exif\0\0");
     exif_data.extend_from_slice(&exif_tiff(Some(6)));
@@ -364,47 +505,74 @@ pub fn heif(extra_top: &[u8], infe_version: u8) -> Heif {
 
     let ftyp = iso_box(b"ftyp", b"heic\0\0\0\0mif1heic");
     let build = |mdat_start: usize| -> Vec<u8> {
-        let hdlr = full_box(b"hdlr", 0, b"\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        let mut hdlr_body = b"\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+        hdlr_body.extend_from_slice(&o.hdlr_name);
+        let hdlr = full_box(b"hdlr", 0, &hdlr_body);
         let pitm = full_box(b"pitm", 0, &1u16.to_be_bytes());
         let mut entries = 3u16.to_be_bytes().to_vec();
         let mut hvc = infe(1, b"hvc1", &[]);
-        if infe_version != 2 {
-            hvc[8] = infe_version;
+        if o.infe_version != 2 {
+            hvc[8] = o.infe_version;
         }
         entries.extend(hvc);
-        entries.extend(infe(2, b"Exif", &[]));
+        entries.extend(infe(2, &o.exif_type, &[]));
         entries.extend(infe(3, b"mime", b"application/rdf+xml\0"));
+        entries.extend_from_slice(&o.extra_iinf);
         let iinf = full_box(b"iinf", 0, &entries);
         // iloc version 1: offset 4, length 4, base 0, index 0.
         let mut il = vec![0x44, 0x00];
-        il.extend_from_slice(&3u16.to_be_bytes());
+        let items = 3 + u16::from(o.orphan_item);
+        il.extend_from_slice(&items.to_be_bytes());
         let body = mdat_start + 8;
-        let places = [
-            (1u16, body, image_data.len()),
-            (2, body + image_data.len(), exif_data.len()),
-            (3, body + image_data.len() + exif_data.len(), xmp_data.len()),
-        ];
-        for (id, off, len) in places {
+        let push = |il: &mut Vec<u8>, id: u16, extents: &[(usize, usize)]| {
             il.extend_from_slice(&id.to_be_bytes());
             il.extend_from_slice(&0u16.to_be_bytes()); // construction method 0
             il.extend_from_slice(&0u16.to_be_bytes()); // data reference 0
-            il.extend_from_slice(&1u16.to_be_bytes()); // one extent
-            il.extend_from_slice(&(off as u32).to_be_bytes());
-            il.extend_from_slice(&(len as u32).to_be_bytes());
+            il.extend_from_slice(&(extents.len() as u16).to_be_bytes());
+            for &(off, len) in extents {
+                il.extend_from_slice(&(off as u32).to_be_bytes());
+                il.extend_from_slice(&(len as u32).to_be_bytes());
+            }
+        };
+        let image_extents: Vec<(usize, usize)> = if o.image_extents == 0 {
+            vec![(body, image_data.len())]
+        } else {
+            (0..image_data.len()).map(|i| (body + i, 1)).collect()
+        };
+        push(&mut il, 1, &image_extents);
+        push(&mut il, 2, &[(body + image_data.len(), exif_data.len())]);
+        push(
+            &mut il,
+            3,
+            &[(body + image_data.len() + exif_data.len(), xmp_data.len())],
+        );
+        if o.orphan_item {
+            push(&mut il, 9, &[(body, 4)]);
         }
         let iloc = full_box(b"iloc", 1, &il);
         let ispe = full_box(b"ispe", 0, &[0, 0, 0, 64, 0, 0, 0, 48]);
         let irot = iso_box(b"irot", &[1]);
+        let mut colr_body = b"prof".to_vec();
+        colr_body.extend(icc_profile());
+        let colr = iso_box(b"colr", &colr_body);
         let mut ipco_body = ispe;
         ipco_body.extend(irot);
+        ipco_body.extend(colr);
+        ipco_body.extend_from_slice(&o.extra_ipco);
         let ipco = iso_box(b"ipco", &ipco_body);
-        let ipma = full_box(b"ipma", 0, &[0, 0, 0, 1, 0, 1, 2, 0x81, 0x02]);
+        let ipma = full_box(b"ipma", 0, &[0, 0, 0, 1, 0, 1, 3, 0x81, 0x02, 0x03]);
         let mut iprp_body = ipco;
         iprp_body.extend(ipma);
         let iprp = iso_box(b"iprp", &iprp_body);
         let mut meta_body = hdlr;
         for b in [pitm, iinf, iloc, iprp] {
             meta_body.extend(b);
+        }
+        if let Some(d) = &o.dinf {
+            meta_body.extend_from_slice(d);
+        }
+        if let Some(r) = &o.iref {
+            meta_body.extend_from_slice(r);
         }
         full_box(b"meta", 0, &meta_body)
     };
@@ -425,7 +593,7 @@ pub fn heif(extra_top: &[u8], infe_version: u8) -> Heif {
     bytes.extend(meta);
     bytes.extend(mdat);
     bytes.extend(uuid);
-    bytes.extend_from_slice(extra_top);
+    bytes.extend_from_slice(&o.extra_top);
     let body = mdat_start + 8;
     let exif_start = body + image_data.len();
     let xmp_start = exif_start + exif_data.len();

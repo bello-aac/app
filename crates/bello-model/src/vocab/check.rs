@@ -13,9 +13,10 @@
 //! them itself and reports them through these invariants.
 //!
 //! Media references (page backgrounds, cell images and recordings) are
-//! checked against the media library's [`MediaCatalog`] when it is known,
-//! under [`MEDIA_REFERENCES`]: each must name a live original of the right
-//! kind. Not checked here: WordRefs (chunk D8), library link contents (chunk
+//! checked against the media library's [`MediaCatalog`] under
+//! [`MEDIA_REFERENCES`]: each must name a live original of the right kind.
+//! Without a catalog they are skipped while editing and fail at publish.
+//! Not checked here: WordRefs (chunk D8), library link contents (chunk
 //! D11) and the publisher's position confirmations (chunk D5).
 
 use crate::ids::Id;
@@ -220,6 +221,17 @@ fn report_overlaps<'a>(
 }
 
 impl VocabularyCheck<'_> {
+    /// A media reference resolves in the catalog. Without a catalog it isn't
+    /// checked while editing, but a publish can't be checked without one, so
+    /// it fails.
+    fn media_ref(&self, c: &mut Checker, id: &Id, kind: MediaKind) {
+        match self.media {
+            Some(m) => c.check(&MEDIA_REFERENCES, || m.resolves(id, kind)),
+            None if c.phase() == Phase::Publish => c.report(&MEDIA_REFERENCES),
+            None => {}
+        }
+    }
+
     fn zone(&self, c: &mut Checker, z: &Zone) {
         c.within("size", |c| c.check(&GRID_SIZE, || in_size(z.size)));
         c.within("cells", |c| {
@@ -264,11 +276,9 @@ impl VocabularyCheck<'_> {
             }
         }
         c.nested("background", &p.content.background);
-        if let (Some(m), Some(bg)) = (self.media, &p.content.background) {
+        if let Some(bg) = &p.content.background {
             c.within("background", |c| {
-                c.check(&MEDIA_REFERENCES, || {
-                    m.resolves(&bg.media, MediaKind::Image)
-                });
+                self.media_ref(c, &bg.media, MediaKind::Image)
             });
         }
         c.within("colour_scheme", |c| {
@@ -364,21 +374,15 @@ impl VocabularyCheck<'_> {
         c.nested("rect", &cell.rect);
         c.nested("area", &cell.area);
         c.nested("image", &cell.content.image);
-        if let Some(m) = self.media {
-            if let Some(image) = &cell.content.image {
-                c.within("image", |c| {
-                    c.check(&MEDIA_REFERENCES, || {
-                        m.resolves(&image.media, MediaKind::Image)
-                    });
-                });
-            }
-            if let Some(audio) = &cell.content.audio {
-                c.within("audio", |c| {
-                    c.check(&MEDIA_REFERENCES, || {
-                        m.resolves(&audio.media, MediaKind::Audio)
-                    });
-                });
-            }
+        if let Some(image) = &cell.content.image {
+            c.within("image", |c| {
+                self.media_ref(c, &image.media, MediaKind::Image)
+            });
+        }
+        if let Some(audio) = &cell.content.audio {
+            c.within("audio", |c| {
+                self.media_ref(c, &audio.media, MediaKind::Audio)
+            });
         }
         c.nested("origin", &cell.content.origin);
         if let (Some(page), Some(g)) = (page, &cell.content.scan_group) {

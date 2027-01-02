@@ -39,6 +39,7 @@
 //! ImageIO, Android's ImageDecoder). A HEIF file is still stripped in the
 //! core; the platform only supplies the pixels for its rendition.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 
@@ -53,6 +54,12 @@ use super::{MAX_IMAGE_BYTES, RENDITION_MAX, THUMB_MAX};
 
 /// The largest width or height the core decodes.
 pub const MAX_DIMENSION: u32 = 16_384;
+
+/// The most pixels the core decodes: 50 megapixels, enough for a 48
+/// megapixel phone photo. Decoded as 8-bit RGBA that is 200 MB, and a
+/// rendition and a thumbnail add little, so a phone with 3 GB of memory
+/// copes; anything larger is refused rather than risk the app being killed.
+pub const MAX_PIXELS: u64 = 50_000_000;
 
 /// The most memory a decoder may allocate.
 const MAX_DECODE_BYTES: u64 = 512 << 20;
@@ -71,6 +78,15 @@ pub struct DecodedImage {
 
 /// Decodes images the core can't: HEIC, HEIF, AVIF, SVG and others. The
 /// apps implement it with the platform's codecs.
+///
+/// The bytes come from an author's file, so they are untrusted. An
+/// implementation must never fetch anything while decoding: in particular,
+/// when it renders an SVG it must not load external resources (`xlink:href`
+/// or `href` to other files or URLs, CSS `url()` and `@import`, web fonts,
+/// or anything else over the network or from the file system). Fetching
+/// would leak that the file was opened, and from where, and would let the
+/// file pull in content nobody approved. Render with external loading
+/// disabled, or refuse the file.
 pub trait PlatformDecoder {
     /// The pixels of `bytes`, whose format the core detected as `format`
     /// (`None` if it didn't recognise it), or `None` if the platform can't
@@ -127,6 +143,8 @@ pub enum PrepareError {
     /// Neither the core nor the platform can decode it, so it can be neither
     /// re-encoded nor given a rendition.
     Undecodable,
+    /// More than [`MAX_PIXELS`] pixels.
+    TooManyPixels,
     /// Encoding a rendition, thumbnail or re-encoded copy failed.
     Encode,
 }
@@ -136,6 +154,7 @@ impl core::fmt::Display for PrepareError {
         f.write_str(match self {
             PrepareError::TooLarge => "the image is larger than 32 MiB",
             PrepareError::Undecodable => "the image can't be decoded",
+            PrepareError::TooManyPixels => "the image has more than 50 megapixels",
             PrepareError::Encode => "the image couldn't be encoded",
         })
     }
@@ -151,49 +170,118 @@ fn limits() -> Limits {
     l
 }
 
-/// Decodes with the core's own decoders, applying Exif orientation.
-fn core_decode(bytes: &[u8], format: ImageFormat) -> Option<DynamicImage> {
+/// Decodes with the core's own decoders, applying Exif orientation. The
+/// size is checked against [`MAX_PIXELS`] before any pixel is decoded.
+fn core_decode(bytes: &[u8], format: ImageFormat) -> Result<Option<DynamicImage>, PrepareError> {
     let f = match format {
         ImageFormat::Jpeg => image::ImageFormat::Jpeg,
         ImageFormat::Png => image::ImageFormat::Png,
         ImageFormat::Gif => image::ImageFormat::Gif,
         ImageFormat::WebP => image::ImageFormat::WebP,
         ImageFormat::Bmp => image::ImageFormat::Bmp,
-        _ => return None,
+        _ => return Ok(None),
     };
     let mut reader = ImageReader::with_format(Cursor::new(bytes), f);
     reader.limits(limits());
-    let mut decoder = reader.into_decoder().ok()?;
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return Ok(None);
+    };
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(PrepareError::TooManyPixels);
+    }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder).ok()?;
+    let Ok(mut img) = DynamicImage::from_decoder(decoder) else {
+        return Ok(None);
+    };
     img.apply_orientation(orientation);
-    Some(img)
+    Ok(Some(img))
 }
 
+/// Pixels from the platform, checked against the same limits as the core's
+/// own decoding: at most [`MAX_DIMENSION`] each way, [`MAX_PIXELS`] in all,
+/// and exactly `width * height * 4` bytes.
 fn platform_decode(
     bytes: &[u8],
     format: Option<ImageFormat>,
     platform: &dyn PlatformDecoder,
-) -> Option<DynamicImage> {
-    let d = platform.decode(bytes, format)?;
+) -> Result<Option<DynamicImage>, PrepareError> {
+    let Some(d) = platform.decode(bytes, format) else {
+        return Ok(None);
+    };
     if d.width == 0 || d.height == 0 || d.width > MAX_DIMENSION || d.height > MAX_DIMENSION {
-        return None;
+        return Ok(None);
     }
-    image::RgbaImage::from_raw(d.width, d.height, d.rgba).map(DynamicImage::ImageRgba8)
+    let pixels = u64::from(d.width) * u64::from(d.height);
+    if pixels > MAX_PIXELS || pixels * 4 > MAX_DECODE_BYTES {
+        return Err(PrepareError::TooManyPixels);
+    }
+    if d.rgba.len() as u64 != pixels * 4 {
+        return Ok(None);
+    }
+    Ok(image::RgbaImage::from_raw(d.width, d.height, d.rgba).map(DynamicImage::ImageRgba8))
 }
 
 fn decode(
     bytes: &[u8],
     format: Option<ImageFormat>,
     platform: &dyn PlatformDecoder,
-) -> Option<DynamicImage> {
-    format
-        .and_then(|f| core_decode(bytes, f))
-        .or_else(|| platform_decode(bytes, format, platform))
+) -> Result<DynamicImage, PrepareError> {
+    if let Some(f) = format
+        && let Some(img) = core_decode(bytes, f)?
+    {
+        return Ok(img);
+    }
+    platform_decode(bytes, format, platform)?.ok_or(PrepareError::Undecodable)
 }
 
+/// True if any pixel is not fully opaque, read in place without converting
+/// the image.
 fn has_alpha(img: &DynamicImage) -> bool {
-    img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p.0[3] != 255)
+    match img {
+        DynamicImage::ImageRgba8(b) => b
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] != u8::MAX),
+        DynamicImage::ImageLumaA8(b) => b
+            .as_raw()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|p| p[1] != u8::MAX),
+        DynamicImage::ImageRgba16(b) => b
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] != u16::MAX),
+        DynamicImage::ImageLumaA16(b) => b
+            .as_raw()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|p| p[1] != u16::MAX),
+        DynamicImage::ImageRgba32F(b) => b.as_raw().as_chunks::<4>().0.iter().any(|p| p[3] < 1.0),
+        _ => false,
+    }
+}
+
+/// `img` as 8-bit RGBA, borrowed when it already is.
+fn rgba8(img: &DynamicImage) -> Cow<'_, image::RgbaImage> {
+    match img.as_rgba8() {
+        Some(b) => Cow::Borrowed(b),
+        None => Cow::Owned(img.to_rgba8()),
+    }
+}
+
+/// `img` as 8-bit RGB, borrowed when it already is.
+fn rgb8(img: &DynamicImage) -> Cow<'_, image::RgbImage> {
+    match img.as_rgb8() {
+        Some(b) => Cow::Borrowed(b),
+        None => Cow::Owned(img.to_rgb8()),
+    }
 }
 
 fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, PrepareError> {
@@ -201,9 +289,9 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, PrepareError> {
     let (w, h) = (img.width(), img.height());
     let encoder = PngEncoder::new(&mut out);
     if has_alpha(img) {
-        encoder.write_image(img.to_rgba8().as_raw(), w, h, ExtendedColorType::Rgba8)
+        encoder.write_image(rgba8(img).as_raw(), w, h, ExtendedColorType::Rgba8)
     } else {
-        encoder.write_image(img.to_rgb8().as_raw(), w, h, ExtendedColorType::Rgb8)
+        encoder.write_image(rgb8(img).as_raw(), w, h, ExtendedColorType::Rgb8)
     }
     .map_err(|_| PrepareError::Encode)?;
     Ok(out)
@@ -213,7 +301,7 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, PrepareError>
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, quality)
         .write_image(
-            img.to_rgb8().as_raw(),
+            rgb8(img).as_raw(),
             img.width(),
             img.height(),
             ExtendedColorType::Rgb8,
@@ -288,13 +376,17 @@ pub fn prepare_image(
         return Err(PrepareError::TooLarge);
     }
     let format = detect(bytes);
+    // Post-condition: the stripped file strips again to itself with nothing
+    // removed. If not, something slipped past, so re-encode instead.
     let stripped = format
         .filter(|f| f.strippable())
-        .and_then(|_| strip(bytes).ok());
+        .and_then(|_| strip(bytes).ok())
+        .filter(|s| {
+            strip(&s.bytes).is_ok_and(|again| again.removed.is_empty() && again.bytes == s.bytes)
+        });
     let (original, pixels, lossless, turned, reencoded, removed) = match stripped {
         Some(s) => {
-            let pixels =
-                decode(&s.bytes, Some(s.format), platform).ok_or(PrepareError::Undecodable)?;
+            let pixels = decode(&s.bytes, Some(s.format), platform)?;
             let lossless = matches!(s.format, ImageFormat::Png | ImageFormat::Gif);
             let turned = s.orientation != 1 && s.format != ImageFormat::Jpeg;
             let original = EncodedImage {
@@ -306,7 +398,7 @@ pub fn prepare_image(
             (original, pixels, lossless, turned, false, s.removed)
         }
         None => {
-            let pixels = decode(bytes, format, platform).ok_or(PrepareError::Undecodable)?;
+            let pixels = decode(bytes, format, platform)?;
             let lossless = source_lossless(bytes, format);
             let (out, mime) = if lossless || has_alpha(&pixels) {
                 (encode_png(&pixels)?, ImageFormat::Png.mime())

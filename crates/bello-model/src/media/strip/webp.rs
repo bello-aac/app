@@ -7,10 +7,14 @@
 
 use std::collections::BTreeSet;
 
-use super::{Removed, StripError, exif, le32, slice};
+use super::{Removed, StripError, exif, icc, le32, slice};
 
-/// Chunks kept at the top level.
-const KEPT: &[&[u8; 4]] = &[b"VP8 ", b"VP8L", b"ALPH", b"ANIM", b"ANMF", b"ICCP"];
+/// Image chunks kept at the top level. ANIM (exactly 6 bytes) and ICCP
+/// (scrubbed) are kept only in extended files.
+const KEPT: &[&[u8; 4]] = &[b"VP8 ", b"VP8L", b"ALPH", b"ANMF"];
+
+/// The size of an ANIM chunk: background colour and loop count.
+const ANIM_LEN: usize = 6;
 /// Chunks kept inside an animation frame.
 const FRAME_KEPT: &[&[u8; 4]] = &[b"VP8 ", b"VP8L", b"ALPH"];
 /// Bytes of an ANMF header before its sub-chunks.
@@ -142,6 +146,16 @@ pub(super) fn strip(
             }
             b"XMP " => {
                 removed.insert(Removed::Xmp);
+            }
+            b"ANIM" if extended && c.data.len() == ANIM_LEN => body.extend_from_slice(c.raw),
+            b"ICCP" if extended => {
+                let mut profile = c.data.to_vec();
+                if icc::scrub(&mut profile)? {
+                    removed.insert(Removed::Vendor);
+                    push_chunk(&mut body, b"ICCP", &profile)?;
+                } else {
+                    body.extend_from_slice(c.raw);
+                }
             }
             k if KEPT.contains(&k) => body.extend_from_slice(c.raw),
             _ => {

@@ -199,3 +199,36 @@ fn undecodable_and_oversized_files_are_refused() {
         Err(PrepareError::Undecodable)
     );
 }
+
+#[test]
+fn pixel_budget_applies_to_core_and_platform_decoding() {
+    // A PNG whose header claims 8,000 by 8,000 pixels: refused before any
+    // pixel is decoded.
+    let mut f = png(1, 1);
+    f[16..20].copy_from_slice(&8_000u32.to_be_bytes());
+    f[20..24].copy_from_slice(&8_000u32.to_be_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&f[12..29]);
+    let sum = crc.finalize().to_be_bytes();
+    f[29..33].copy_from_slice(&sum);
+    assert_eq!(
+        prepare_image(&f, &NoPlatformDecoder),
+        Err(PrepareError::TooManyPixels)
+    );
+    // The platform is held to the same budget (it reports the size; the
+    // test pattern it would send isn't built for this case).
+    struct Huge;
+    impl PlatformDecoder for Huge {
+        fn decode(&self, _: &[u8], _: Option<ImageFormat>) -> Option<DecodedImage> {
+            Some(DecodedImage {
+                width: 8_000,
+                height: 8_000,
+                rgba: Vec::new(),
+            })
+        }
+    }
+    assert_eq!(
+        prepare_image(&heif(&[], 2).bytes, &Huge),
+        Err(PrepareError::TooManyPixels)
+    );
+}

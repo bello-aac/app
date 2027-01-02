@@ -12,7 +12,6 @@ const EXTENSION: u8 = 0x21;
 const IMAGE: u8 = 0x2C;
 const TRAILER: u8 = 0x3B;
 
-const PLAIN_TEXT: u8 = 0x01;
 const GRAPHIC_CONTROL: u8 = 0xF9;
 const COMMENT: u8 = 0xFE;
 const APPLICATION: u8 = 0xFF;
@@ -70,13 +69,45 @@ pub(super) fn strip(b: &[u8], removed: &mut BTreeSet<Removed>) -> Result<Vec<u8>
             EXTENSION => {
                 let label = *b.get(pos + 1).ok_or(StripError::Malformed)?;
                 let end = sub_blocks_end(b, pos + 2)?;
+                // A kept extension is rebuilt with only its defined
+                // sub-block; anything else in it goes.
+                let original = &b[start..end];
+                let mut keep =
+                    |rebuilt: Option<Vec<u8>>, removed: &mut BTreeSet<Removed>| match rebuilt {
+                        Some(r) if r == original => out.extend_from_slice(original),
+                        Some(r) => {
+                            removed.insert(Removed::Vendor);
+                            out.extend_from_slice(&r);
+                        }
+                        None => {
+                            removed.insert(Removed::Vendor);
+                        }
+                    };
                 match label {
-                    GRAPHIC_CONTROL | PLAIN_TEXT => out.extend_from_slice(&b[start..end]),
+                    GRAPHIC_CONTROL => {
+                        // Block size 4: flags, delay, transparent index.
+                        let rebuilt = (b.get(pos + 2) == Some(&4)).then(|| {
+                            let mut r = vec![EXTENSION, GRAPHIC_CONTROL, 4];
+                            r.extend_from_slice(&b[pos + 3..pos + 7]);
+                            r.push(0);
+                            r
+                        });
+                        keep(rebuilt, removed);
+                    }
                     APPLICATION => {
                         let first = *b.get(pos + 2).ok_or(StripError::Malformed)?;
                         let id = slice(b, pos + 3, usize::from(first))?;
                         if first == 11 && KEPT_APPLICATIONS.contains(&id) {
-                            out.extend_from_slice(&b[start..end]);
+                            // The looping sub-block: 3 bytes, id 1, count.
+                            let sub = pos + 3 + 11;
+                            let rebuilt = (b.get(sub) == Some(&3) && b.get(sub + 1) == Some(&1))
+                                .then(|| {
+                                    let mut r = b[start..sub].to_vec();
+                                    r.extend_from_slice(&b[sub..sub + 4]);
+                                    r.push(0);
+                                    r
+                                });
+                            keep(rebuilt, removed);
                         } else if id.starts_with(b"XMP Data") {
                             removed.insert(Removed::Xmp);
                         } else {

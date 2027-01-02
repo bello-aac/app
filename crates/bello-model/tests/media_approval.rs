@@ -211,6 +211,75 @@ fn concurrent_approvals_resolve_as_loro_does() {
     }
 }
 
+/// The last operation `d` wrote and its Lamport timestamp, if a raw write
+/// advanced the log (Loro skips a write of an equal value).
+fn last_op(d: &MediaLibraryDraft, peer: u64, before: i32) -> Option<(loro::ID, u32)> {
+    let end = d.doc().oplog_vv().get(&peer).copied().unwrap_or(0);
+    if end == before {
+        return None;
+    }
+    let id = loro::ID::new(peer, end - 1);
+    let change = d.doc().get_change(id).unwrap();
+    Some((id, change.lamport + (id.counter - change.id.counter) as u32))
+}
+
+fn counter(d: &MediaLibraryDraft, peer: u64) -> i32 {
+    d.doc().oplog_vv().get(&peer).copied().unwrap_or(0)
+}
+
+#[test]
+fn removing_the_marking_is_caught() {
+    // Deleting `ai` makes the image look ordinary.
+    let (mut p, mut e, image) = setup();
+    item_map(&e, image.original).delete("ai").unwrap();
+    e.doc().commit();
+    e.refresh().unwrap();
+    sync(&mut p, &mut e);
+    assert_eq!(p.model().items[&image.original].ai, None);
+    assert_eq!(status(&p, image.original), Approval::Unverifiable);
+    assert!(
+        !p.publish_check(&BTreeSet::from([image.original]), &Log)
+            .is_empty()
+    );
+    // Rewriting `source` is caught the same way, AI or not.
+    let (mut p, mut e, image) = setup();
+    let source = LoroValue::Map(LoroMapValue::from(vec![(
+        "kind".to_string(),
+        LoroValue::from("file"),
+    )]));
+    item_map(&e, image.thumb).insert("source", source).unwrap();
+    e.doc().commit();
+    e.refresh().unwrap();
+    sync(&mut p, &mut e);
+    assert_eq!(status(&p, image.thumb), Approval::Unverifiable);
+    // An untouched ordinary item is fine.
+    assert_eq!(status(&p, image.original), Approval::Pending);
+}
+
+#[test]
+fn approving_again_after_a_content_change_uses_the_new_approval() {
+    let (mut p, mut e, image) = setup();
+    p.approve_ai(&[image.original]).unwrap();
+    let first = match status(&p, image.original) {
+        Approval::Approved(c) => c,
+        other => panic!("{other:?}"),
+    };
+    sync(&mut p, &mut e);
+    raw_ref(&mut e, image.original, 42);
+    sync(&mut p, &mut e);
+    assert!(matches!(status(&p, image.original), Approval::Stale(_)));
+    p.approve_ai(&[image.original]).unwrap();
+    sync(&mut p, &mut e);
+    match status(&e, image.original) {
+        Approval::Approved(c) => {
+            assert_eq!(c.op.peer, PUBLISHER);
+            assert!(c.lamport > first.lamport);
+            assert_ne!(c.op, first.op);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -222,15 +291,25 @@ proptest! {
         steps in proptest::collection::vec((any::<bool>(), 0u8..3), 1..16)
     ) {
         let (mut p, mut e, image) = setup();
+        // An oracle of every ai write that took effect: (lamport, peer, op).
+        let mut oracle: Vec<(u32, u64, loro::ID)> = Vec::new();
         for (on_publisher, what) in steps {
-            let d = if on_publisher { &mut p } else { &mut e };
+            let (d, peer) = if on_publisher { (&mut p, PUBLISHER) } else { (&mut e, EDITOR) };
+            let before = counter(d, peer);
             match what {
                 0 => raw_ai(d, image.original, true),
                 1 => raw_ai(d, image.original, false),
-                _ => sync(&mut p, &mut e),
+                _ => {
+                    sync(&mut p, &mut e);
+                    continue;
+                }
+            }
+            if let Some((op, lamport)) = last_op(d, peer, before) {
+                oracle.push((lamport, peer, op));
             }
         }
         sync(&mut p, &mut e);
+        let expected = oracle.iter().max().map(|&(l, _, op)| (op, l));
         let approved = p.model().items[&image.original].ai.as_ref().unwrap().approved;
         let winner = item_map(&p, image.original).get_last_editor("ai").unwrap();
         match status(&p, image.original) {
@@ -239,11 +318,13 @@ proptest! {
                 prop_assert!(approved);
                 prop_assert_eq!(c.op.peer, winner);
                 prop_assert_eq!(winner, PUBLISHER);
+                prop_assert_eq!(Some((c.op, c.lamport)), expected);
             }
             Approval::NotByPublisher(c) => {
                 prop_assert!(approved);
                 prop_assert_eq!(c.op.peer, winner);
                 prop_assert_eq!(winner, EDITOR);
+                prop_assert_eq!(Some((c.op, c.lamport)), expected);
             }
             other => prop_assert!(false, "{:?}", other),
         }

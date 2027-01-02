@@ -11,7 +11,9 @@ mod media_util;
 use std::collections::BTreeSet;
 
 use bello_model::invariants::Phase;
-use bello_model::media::draft::{ImageIds, MediaDetails, MediaEdit, MediaLibraryDraft};
+use bello_model::media::draft::{
+    AUDIO_SOURCE_REFUSED, ImageIds, MediaDetails, MediaEdit, MediaLibraryDraft, VIDEO_REFUSED,
+};
 use bello_model::media::model::{MediaKind, Source, SourceKind};
 use bello_model::media::seal::SealedImage;
 use bello_model::peer::PeerId;
@@ -242,18 +244,45 @@ fn audio_and_video() {
         ),
         vec!["media-fields"]
     );
-    let video = s.ids.next_id();
+    // Speech is accepted; imported audio files are not, until their
+    // metadata is stripped.
+    let speech = s.ids.next_id();
     s.draft
-        .add_video(
+        .add_audio(
+            speech,
+            &fake_file(8, 900),
+            "audio/mp4",
+            600,
+            &MediaDetails::new(Source::new(SourceKind::Speech)),
+        )
+        .unwrap();
+    for kind in [SourceKind::File, SourceKind::Import, SourceKind::Copy] {
+        let id = s.ids.next_id();
+        assert!(matches!(
+            s.draft.add_audio(
+                id,
+                &fake_file(9, 900),
+                "audio/mp4",
+                600,
+                &MediaDetails::new(Source::new(kind))
+            ),
+            Err(ActionError::InvalidArgument(AUDIO_SOURCE_REFUSED))
+        ));
+    }
+    // Video is a later feature.
+    let video = s.ids.next_id();
+    assert!(matches!(
+        s.draft.add_video(
             video,
             &fake_file(7, 5 << 20),
             "video/mp4",
             (1920, 1080),
             30_000,
             &MediaDetails::new(Source::new(SourceKind::Camera)),
-        )
-        .unwrap();
-    assert_eq!(s.draft.model().items[&video].width, Some(1920));
+        ),
+        Err(ActionError::InvalidArgument(VIDEO_REFUSED))
+    ));
+    assert!(!s.draft.model().items.contains_key(&video));
     assert!(s.draft.validate(Phase::Publish).is_empty());
 }
 
@@ -730,4 +759,75 @@ proptest! {
         prop_assert_eq!(a.draft.model(), b.draft.model());
         prop_assert_eq!(a.draft.state_hash().unwrap(), b.draft.state_hash().unwrap());
     }
+}
+
+#[test]
+fn large_actions_leave_items_out_of_their_record() {
+    let mut s = Setup::new(1);
+    let images: Vec<_> = (0..800u32)
+        .map(|n| {
+            (
+                s.image_ids(),
+                fake_jpeg((n % 200) as u8),
+                MediaDetails::new(Source::new(SourceKind::SymbolSet)),
+            )
+        })
+        .collect();
+    s.draft.add_images("media.import", &images).unwrap();
+    let originals: Vec<Id> = images.iter().map(|(ids, _, _)| ids.original).collect();
+    let before = s.draft.version();
+    s.draft.trash(&originals).unwrap();
+    let updates = s.draft.export_updates(&before);
+    assert!(
+        updates.len() < 200 * 1024,
+        "trashing 800 images took {} KiB",
+        updates.len() / 1024
+    );
+    assert!(!last_message(&s.draft).contains("items"));
+    let before = s.draft.version();
+    s.draft.restore(&originals[..2]).unwrap();
+    assert!(last_message(&s.draft).contains(&originals[0].to_base32()));
+    assert!(s.draft.export_updates(&before).len() < 4096);
+}
+
+#[test]
+fn a_publish_refers_only_to_live_originals() {
+    struct Anyone;
+    impl bello_model::media::ApprovalAuthority for Anyone {
+        fn could_publish(&self, _: &bello_model::media::ApprovalChange) -> bool {
+            true
+        }
+    }
+    let mut s = Setup::new(1);
+    let ids = s.add(&fake_heic(1), SourceKind::File);
+    assert!(
+        s.draft
+            .publish_check(&BTreeSet::from([ids.original]), &Anyone)
+            .is_empty()
+    );
+    let v = s
+        .draft
+        .publish_check(&BTreeSet::from([ids.thumb, Id([9; 16])]), &Anyone);
+    let names: Vec<_> = v.iter().map(|x| x.invariant).collect();
+    assert_eq!(names, vec!["media-references", "media-references"]);
+}
+
+#[test]
+fn publishing_without_the_library_fails_media_references() {
+    let mut ids = IdSource::new(3);
+    let home = ids.next_id();
+    let mut vocab = VocabularyDraft::new(PeerId::new(3).unwrap());
+    let page = Page::grid(GridSize { rows: 2, cols: 2 }, PageContent::default());
+    vocab.create(home, vec![], vec![(home, page)]).unwrap();
+    let at = CellRef {
+        home: CellHome::Page(home),
+        cell: ids.next_id(),
+    };
+    vocab
+        .add_cell(at, cell_at(0, Some(Id([9; 16])), None))
+        .unwrap();
+    assert!(vocab.validate(Phase::Write, None).is_empty());
+    let p = vocab.validate(Phase::Publish, None);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].invariant, "media-references");
 }

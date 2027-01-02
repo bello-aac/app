@@ -43,8 +43,18 @@ use super::write;
 
 type Result<T> = std::result::Result<T, ActionError>;
 
-/// The most items a large action's record lists.
-pub const MAX_RECORD_ITEMS: usize = 32;
+/// Why [`MediaLibraryDraft::add_video`] fails in version 1.
+pub const VIDEO_REFUSED: &str =
+    "video is a later feature; version 1 supports images and recordings";
+
+/// Why [`MediaLibraryDraft::add_audio`] fails for other sources.
+pub const AUDIO_SOURCE_REFUSED: &str = "audio is accepted only from the app's recorder or rendered speech until audio metadata is stripped";
+
+/// True for the audio sources version 1 accepts: the app's own recorder and
+/// rendered speech, which carry no metadata.
+pub fn audio_source_allowed(kind: SourceKind) -> bool {
+    matches!(kind, SourceKind::Recording | SourceKind::Speech)
+}
 
 /// What the author says about a new item.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,8 +255,9 @@ impl MediaLibraryDraft {
 
     /// The publish-phase violations for a publish that refers to the media
     /// items `ids`: the media library's invariants over the items and their
-    /// renditions and thumbnails, a missing item, and rules 8's approval
-    /// from history.
+    /// renditions and thumbnails, any of `ids` that isn't a live original
+    /// (a publish refers only to originals), and rule 8's approval from
+    /// history.
     pub fn publish_check(
         &self,
         ids: &BTreeSet<Id>,
@@ -259,7 +270,7 @@ impl MediaLibraryDraft {
             .filter(|v| matches!(v.path.0.get(1), Some(Segment::Key(k)) if keys.contains(k)))
             .collect();
         for id in ids {
-            if self.model.live(id).is_none() {
+            if !self.model.live(id).is_some_and(MediaItem::is_original) {
                 out.push(Violation {
                     invariant: MEDIA_REFERENCES.id,
                     path: item_path(id),
@@ -590,7 +601,12 @@ impl MediaLibraryDraft {
         Ok(entries)
     }
 
-    /// Adds an audio file (`media.add`): a recording, or rendered speech.
+    /// Adds an audio file (`media.add`): a recording made with the app's
+    /// own recorder, or rendered speech. Other audio sources are refused
+    /// with [`AUDIO_SOURCE_REFUSED`] until audio metadata stripping lands:
+    /// imported audio files can carry location and device data (a voice
+    /// memo app may name a file after the place it was recorded), while the
+    /// app's recorder and speech renderer write none.
     pub fn add_audio(
         &mut self,
         id: Id,
@@ -599,27 +615,29 @@ impl MediaLibraryDraft {
         duration_ms: u64,
         details: &MediaDetails,
     ) -> Result<()> {
+        if !audio_source_allowed(details.source.kind) {
+            return Err(ActionError::InvalidArgument(AUDIO_SOURCE_REFUSED));
+        }
         let mut item = Self::new_original(MediaKind::Audio, file, mime.to_string(), details)?;
         item.duration_ms = Some(duration_ms);
         self.add_entries("media.add", vec![id], vec![(id, item)])
     }
 
-    /// Adds a video (`media.add`). Rule 11 asks renditions only of images;
-    /// a video is shown by the platform's player.
+    /// Video is a later feature: version 1 supports images, text and button
+    /// recordings. Always refused with [`VIDEO_REFUSED`]. The `video` kind
+    /// stays in the schema, and a video item that arrives from a newer
+    /// device is still read and checked, so adding video later needs no
+    /// format change.
     pub fn add_video(
         &mut self,
-        id: Id,
-        file: &SealedFile,
-        mime: &str,
-        size: (u32, u32),
-        duration_ms: u64,
-        details: &MediaDetails,
+        _id: Id,
+        _file: &SealedFile,
+        _mime: &str,
+        _size: (u32, u32),
+        _duration_ms: u64,
+        _details: &MediaDetails,
     ) -> Result<()> {
-        let mut item = Self::new_original(MediaKind::Video, file, mime.to_string(), details)?;
-        item.width = Some(size.0);
-        item.height = Some(size.1);
-        item.duration_ms = Some(duration_ms);
-        self.add_entries("media.add", vec![id], vec![(id, item)])
+        Err(ActionError::InvalidArgument(VIDEO_REFUSED))
     }
 
     /// Adds many images as one action named `action` (for example
@@ -634,14 +652,7 @@ impl MediaLibraryDraft {
         for (ids, image, details) in images {
             entries.extend(Self::image_entries(*ids, image, details)?);
         }
-        // The record names the images only when there are few: it is
-        // repeated in every stored change of the action, and history reads
-        // the operations anyway.
-        let items = if images.len() <= MAX_RECORD_ITEMS {
-            images.iter().map(|(ids, _, _)| ids.original).collect()
-        } else {
-            Vec::new()
-        };
+        let items = images.iter().map(|(ids, _, _)| ids.original).collect();
         self.add_entries(action, items, entries)
     }
 

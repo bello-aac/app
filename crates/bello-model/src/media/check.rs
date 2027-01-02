@@ -41,7 +41,7 @@ pub static MEDIA_REFERENCES: Invariant = Invariant {
 pub static MEDIA_DERIVED: Invariant = Invariant {
     id: "media-derived",
     rule: Some(2),
-    summary: "a rendition, thumbnail or derived_from reference names a live item; a rendition or thumbnail is an image derived from the original that names it, and has none of its own",
+    summary: "a rendition, thumbnail or derived_from reference names a live item; a rendition or thumbnail is an image derived from the original that names it, and has none of its own; an original's rendition and thumbnail differ",
     phases: &[W, M, P],
 };
 
@@ -172,6 +172,11 @@ fn check_item(lib: &MediaLibrary, id: &Id, item: &MediaItem, c: &mut Checker) {
             c.check(&MEDIA_RENDITION, || displayable_mime(&item.mime));
         });
     }
+    if item.rendition.is_some() {
+        c.within("thumb", |c| {
+            c.check(&MEDIA_DERIVED, || item.thumb != item.rendition);
+        });
+    }
     for (name, derived) in [("rendition", item.rendition), ("thumb", item.thumb)] {
         if let Some(d) = derived {
             c.within(name, |c| {
@@ -280,6 +285,20 @@ mod tests {
                 ("media-rendition", format!("items[{:?}].mime", key(B))),
                 ("media-derived", format!("items[{:?}].thumb", key(B))),
             ]
+        );
+    }
+
+    #[test]
+    fn rendition_and_thumbnail_differ() {
+        let mut lib = MediaLibrary::default();
+        let mut original = item("image/heic", None);
+        original.rendition = Some(B);
+        original.thumb = Some(B);
+        lib.items.insert(A, original);
+        lib.items.insert(B, item("image/png", Some(A)));
+        assert_eq!(
+            ids(&lib),
+            vec![("media-derived", format!("items[{:?}].thumb", key(A)))]
         );
     }
 

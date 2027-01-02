@@ -324,6 +324,7 @@ dependencies = [
  "bello-cbor",
  "bello-crypto",
  "crc32fast",
+ "flate2",
  "hex",
  "image",
  "loro",

@@ -29,6 +29,9 @@ image = { version = "=0.25.10", default-features = false, features = ["bmp", "gi
 # PNG chunk checksums for the rewritten eXIf chunk (MIT OR Apache-2.0). The
 # same version the png crate already uses.
 crc32fast = "=1.5.6"
+# zlib for PNG iCCP profiles, which are scrubbed (MIT OR Apache-2.0). The
+# same version the png crate already uses, with its pure-Rust backend.
+flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] }
 # Media keys inside MediaRef zeroize on drop.
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 

@@ -20,6 +20,15 @@
 //! caller answers that through [`ApprovalAuthority`] (chunk D4 resolves a
 //! change to its envelope, signer and log position).
 //!
+//! **The marking can't be removed either.** An editor could otherwise make
+//! an unapproved AI image look like an ordinary one by deleting its `ai`
+//! field or rewriting its `source`. Both are written once, when the item is
+//! added, and never again, so an item whose `source` was written more than
+//! once or by another device, or whose `ai` was written at all when it has
+//! none now, is [`Approval::Unverifiable`] and blocks a publish. An editor
+//! who imports AI pixels with source "file" in the first place is a stated
+//! limitation: the core can't tell where pixels came from.
+//!
 //! **The approval covers the content the approver saw.** Otherwise an editor
 //! could swap the pixels of an approved image by rewriting its `ref`, or its
 //! rendition or thumbnail, after the approval. So the approving change must
@@ -73,8 +82,9 @@ pub enum Approval {
     /// Approved before the item's content, rendition or thumbnail was last
     /// changed.
     Stale(ApprovalChange),
-    /// The write could not be found or doesn't match the current value, for
-    /// example because the history is trimmed.
+    /// The write could not be found or doesn't match the current value (for
+    /// example because the history is trimmed), or the item's AI marking
+    /// (`ai`, `source`) was changed after it was added.
     Unverifiable,
     /// No such item.
     NotFound,
@@ -109,13 +119,19 @@ fn item_container(doc: &LoroDoc, id: &Id) -> Option<ContainerID> {
     }
 }
 
-/// The winning write of each `(container, key)` in `targets`, from the whole
-/// history.
-fn winning_writes(
-    doc: &LoroDoc,
-    targets: &HashSet<(ContainerID, &'static str)>,
-) -> HashMap<(ContainerID, &'static str), Write> {
-    let mut out: HashMap<(ContainerID, &'static str), Write> = HashMap::new();
+/// A map key of one container.
+type Target = (ContainerID, String);
+
+/// Every write to each `(container, key)` in `targets`, from the whole
+/// history, in no particular order.
+///
+/// This converts the whole history to Loro's JSON form on every call, which
+/// is fine for the media library (a few operations per item) and for chunk
+/// D3's tests. Publishing (chunk D5) should read the persisted heads index
+/// that chunk D7 builds instead, or at least limit the scan to the spans
+/// that touched the items' containers.
+fn all_writes(doc: &LoroDoc, targets: &HashSet<Target>) -> HashMap<Target, Vec<Write>> {
+    let mut out: HashMap<Target, Vec<Write>> = HashMap::new();
     let containers: HashSet<&ContainerID> = targets.iter().map(|(c, _)| c).collect();
     for (peer, end) in doc.oplog_vv().iter() {
         for change in doc.export_json_in_id_span(IdSpan::new(*peer, 0, *end)) {
@@ -127,34 +143,31 @@ fn winning_writes(
                     continue;
                 };
                 let (key, value) = match map_op {
-                    JsonMapOp::Insert { key, value } => (key.as_str(), Some(value.clone())),
-                    JsonMapOp::Delete { key } => (key.as_str(), None),
+                    JsonMapOp::Insert { key, value } => (key, Some(value.clone())),
+                    JsonMapOp::Delete { key } => (key, None),
                 };
-                let Some(target) = ["ai", "ref", "rendition", "thumb"]
-                    .into_iter()
-                    .find(|k| *k == key)
-                    .map(|k| (op.container.clone(), k))
-                    .filter(|t| targets.contains(t))
-                else {
+                let target = (op.container.clone(), key.clone());
+                if !targets.contains(&target) {
                     continue;
-                };
+                }
                 let offset = u32::try_from(op.counter - change.id.counter).unwrap_or(0);
-                let write = Write {
+                out.entry(target).or_default().push(Write {
                     lamport: change.lamport.saturating_add(offset),
                     op: ID::new(change.id.peer, op.counter),
                     timestamp: change.timestamp,
                     value,
-                };
-                match out.get(&target) {
-                    Some(current) if !write.beats(current) => {}
-                    _ => {
-                        out.insert(target, write);
-                    }
-                }
+                });
             }
         }
     }
     out
+}
+
+/// The write Loro shows: the highest Lamport timestamp, then peer.
+fn winner(writes: &[Write]) -> Option<&Write> {
+    writes
+        .iter()
+        .reduce(|best, w| if w.beats(best) { w } else { best })
 }
 
 /// True if the operation `op` is in the causal past of (or is) `at`.
@@ -162,6 +175,35 @@ fn includes(doc: &LoroDoc, at: ID, op: ID) -> bool {
     doc.frontiers_to_vv(&Frontiers::from_id(at))
         .and_then(|vv| vv.get(&op.peer).copied())
         .is_some_and(|end| end > op.counter)
+}
+
+fn target(c: &ContainerID, key: &str) -> Target {
+    (c.clone(), key.to_string())
+}
+
+/// True if the item's AI marking is as it was added: `source` was written
+/// once, by the device that added the item, after creating it, and `ai`
+/// was never written if it is absent now. An editor who removed `ai` or
+/// changed `source` to make an AI image look like an ordinary one is caught
+/// here. (An editor who imports AI pixels with source "file" in the first
+/// place is not: the core can't tell where pixels came from.)
+fn marking_intact(
+    writes: &HashMap<Target, Vec<Write>>,
+    created: &Target,
+    c: &ContainerID,
+    ai_now: bool,
+) -> bool {
+    let Some(creation) = writes.get(created).and_then(|w| winner(w)) else {
+        return false;
+    };
+    let source_ok = match writes.get(&target(c, "source")).map(Vec::as_slice) {
+        Some([w]) => {
+            w.value.is_some() && w.op.peer == creation.op.peer && w.op.counter > creation.op.counter
+        }
+        _ => false,
+    };
+    let ai_ok = ai_now || writes.get(&target(c, "ai")).is_none_or(Vec::is_empty);
+    source_ok && ai_ok
 }
 
 /// The approval status of each item in `ids`, read from `doc`, whose current
@@ -173,6 +215,7 @@ pub fn approvals(
     authority: &dyn ApprovalAuthority,
 ) -> BTreeMap<Id, Approval> {
     let mut out = BTreeMap::new();
+    let items_root = doc.get_map("items").id();
     let mut targets = HashSet::new();
     let mut pending = Vec::new();
     for id in ids {
@@ -180,62 +223,65 @@ pub fn approvals(
             out.insert(*id, Approval::NotFound);
             continue;
         };
-        match &item.ai {
-            None => {
-                out.insert(*id, Approval::NotAi);
-            }
-            Some(AiInfo {
-                approved: false, ..
-            }) => {
-                out.insert(*id, Approval::Pending);
-            }
-            Some(_) => {
-                let Some(c) = item_container(doc, id) else {
-                    out.insert(*id, Approval::Unverifiable);
-                    continue;
-                };
-                let mut content = vec![
-                    (c.clone(), "ref"),
-                    (c.clone(), "rendition"),
-                    (c.clone(), "thumb"),
-                ];
-                for d in [item.rendition, item.thumb].into_iter().flatten() {
-                    if let Some(dc) = item_container(doc, &d) {
-                        content.push((dc, "ref"));
-                    }
-                }
-                targets.insert((c.clone(), "ai"));
-                targets.extend(content.iter().cloned());
-                pending.push((*id, c, content));
+        let Some(c) = item_container(doc, id) else {
+            out.insert(*id, Approval::Unverifiable);
+            continue;
+        };
+        let created = target(&items_root, &id.to_base32());
+        targets.insert(created.clone());
+        targets.insert(target(&c, "source"));
+        targets.insert(target(&c, "ai"));
+        let mut content = vec![
+            target(&c, "ref"),
+            target(&c, "rendition"),
+            target(&c, "thumb"),
+        ];
+        for d in [item.rendition, item.thumb].into_iter().flatten() {
+            if let Some(dc) = item_container(doc, &d) {
+                content.push(target(&dc, "ref"));
             }
         }
+        targets.extend(content.iter().cloned());
+        pending.push((*id, c, created, content));
     }
     if pending.is_empty() {
         return out;
     }
-    let writes = winning_writes(doc, &targets);
-    for (id, c, content) in pending {
+    let writes = all_writes(doc, &targets);
+    for (id, c, created, content) in pending {
         let current = lib.items.get(&id).and_then(|i| i.ai.clone());
-        let status = match writes.get(&(c, "ai")) {
-            Some(w) if w.value.as_ref().and_then(|v| AiInfo::from_loro(v).ok()) == current => {
-                let change = ApprovalChange {
-                    op: w.op,
-                    lamport: w.lamport,
-                    timestamp: w.timestamp,
-                };
-                let seen = content.iter().all(|target| match writes.get(target) {
-                    Some(cw) => includes(doc, w.op, cw.op),
-                    None => true,
-                });
-                if !authority.could_publish(&change) {
-                    Approval::NotByPublisher(change)
-                } else if !seen {
-                    Approval::Stale(change)
-                } else {
-                    Approval::Approved(change)
+        if !marking_intact(&writes, &created, &c, current.is_some()) {
+            out.insert(id, Approval::Unverifiable);
+            continue;
+        }
+        let status = match &current {
+            None => Approval::NotAi,
+            Some(AiInfo {
+                approved: false, ..
+            }) => Approval::Pending,
+            Some(_) => match writes.get(&target(&c, "ai")).and_then(|w| winner(w)) {
+                Some(w) if w.value.as_ref().and_then(|v| AiInfo::from_loro(v).ok()) == current => {
+                    let change = ApprovalChange {
+                        op: w.op,
+                        lamport: w.lamport,
+                        timestamp: w.timestamp,
+                    };
+                    let seen = content.iter().all(|t| {
+                        writes
+                            .get(t)
+                            .and_then(|cw| winner(cw))
+                            .is_none_or(|cw| includes(doc, w.op, cw.op))
+                    });
+                    if !authority.could_publish(&change) {
+                        Approval::NotByPublisher(change)
+                    } else if !seen {
+                        Approval::Stale(change)
+                    } else {
+                        Approval::Approved(change)
+                    }
                 }
-            }
-            _ => Approval::Unverifiable,
+                _ => Approval::Unverifiable,
+            },
         };
         out.insert(id, status);
     }

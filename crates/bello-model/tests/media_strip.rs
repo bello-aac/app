@@ -57,8 +57,13 @@ fn jpeg_strips_everything_but_orientation_and_colour() {
     ] {
         assert!(s.removed.contains(&r), "{r:?}");
     }
-    // The ICC profile stays.
+    // The ICC profile stays, scrubbed; Adobe is cut to its 12 bytes and
+    // the reserved marker goes.
     assert!(contains(&out, b"ICC_PROFILE\0"));
+    assert!(contains(&out, b"Display colour"));
+    assert!(!contains(&out, b"EXMPCAM1"));
+    assert!(contains(&out, b"\xFF\xEE\x00\x0EAdobe"));
+    assert!(!contains(&out, &[0xFF, 0xF1]));
     // The scan is copied byte for byte: the pixels are identical.
     assert_eq!(pixels(&out), pixels(&clean));
     let scan = |b: &[u8]| {
@@ -117,6 +122,14 @@ fn png_strips_text_exif_and_private_chunks() {
     }
     assert!(contains(&out, b"gAMA"));
     assert!(contains(&out, b"eXIf"));
+    // The iCCP chunk keeps a scrubbed profile under a fixed name.
+    let at = out.windows(4).position(|w| w == b"iCCP").unwrap();
+    let len = u32::from_be_bytes(out[at - 4..at].try_into().unwrap()) as usize;
+    let data = &out[at + 4..at + 4 + len];
+    assert!(data.starts_with(b"ICC profile\0\0"));
+    let profile = unzlib(&data[13..]);
+    assert!(contains(&profile, b"Display colour"));
+    assert!(!contains(&profile, CAMERA) && !contains(&profile, b"EXMPCAM1"));
     assert_eq!(pixels(&out), pixels(&clean));
     // Without an orientation the eXIf chunk goes entirely.
     let plain = strip(&png_with_metadata(&clean, None)).unwrap();
@@ -149,8 +162,9 @@ fn webp_strips_exif_xmp_and_unknown_chunks() {
     assert!(s.removed.contains(&Removed::Xmp));
     assert!(s.removed.contains(&Removed::Vendor));
     assert!(s.removed.contains(&Removed::TrailingData));
-    // VP8X flags: EXIF kept for the orientation, XMP cleared.
-    assert_eq!(out[20] & 0x0C, 0x08);
+    // VP8X flags: ICC and EXIF kept, XMP cleared.
+    assert_eq!(out[20] & 0x2C, 0x28);
+    assert!(contains(&out, b"Display colour"));
     let size = u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize;
     assert_eq!(size + 8, out.len());
     assert_eq!(pixels(&out), pixels(&clean));
@@ -176,8 +190,13 @@ fn gif_strips_comments_and_application_data() {
     ] {
         assert!(s.removed.contains(&r), "{r:?}");
     }
-    assert_eq!(out, clean);
     assert_eq!(pixels(&out), pixels(&clean));
+    // Plain text goes; looping and graphic control are rebuilt with only
+    // their defined sub-block.
+    assert!(!contains(&out, &[0x21, 0x01]));
+    let looping = [b"\x21\xFF\x0BNETSCAPE2.0".as_slice(), &[3, 1, 0, 0, 0]].concat();
+    assert!(contains(&out, &looping));
+    assert!(contains(&out, &[0x21, 0xF9, 4, 0, 10, 0, 0, 0]));
 }
 
 #[test]
@@ -194,9 +213,19 @@ fn heif_overwrites_metadata_in_place() {
     ] {
         assert!(s.removed.contains(&r), "{r:?}");
     }
-    // The coded image and every box header are untouched.
+    // The coded image is untouched, and so is everything in `meta` apart
+    // from the handler name and the ICC profile's identifying fields.
     assert_eq!(out[h.image.clone()], h.bytes[h.image.clone()]);
-    assert_eq!(out[..h.image.start], h.bytes[..h.image.start]);
+    let differ: Vec<usize> = (0..h.image.start)
+        .filter(|&i| out[i] != h.bytes[i])
+        .collect();
+    assert!(!differ.is_empty());
+    assert!(contains(
+        &h.bytes[..h.image.start],
+        b"Handler made by ExampleCam"
+    ));
+    assert!(!contains(&out[..h.image.start], b"ExampleCam"));
+    assert_eq!(out[..60], h.bytes[..60]);
     // The Exif item is an Exif payload with an empty IFD0.
     let exif = &out[h.exif.clone()];
     assert_eq!(&exif[..4], &[0, 0, 0, 0]);
@@ -276,4 +305,181 @@ proptest! {
             prop_assert_eq!(again.bytes, s.bytes);
         }
     }
+}
+
+// ----- Review round 1: stricter allow-lists -----
+
+fn refused(bytes: &[u8]) {
+    assert_eq!(strip(bytes), Err(StripError::Unsupported));
+    assert!(!is_clean(bytes));
+}
+
+#[test]
+fn heif_zeroes_names_and_scrubs_colour() {
+    let h = heif_with(HeifOpts::default());
+    let out = strip(&h.bytes).unwrap().bytes;
+    assert!(!contains(&out, b"Handler made by"));
+    assert!(contains(&out, b"Display colour"));
+    assert!(!contains(&out, b"EXMPCAM1"));
+}
+
+#[test]
+fn heif_refuses_unknown_item_types() {
+    // An Exif item relabelled as a JPEG image item keeps its GPS data if
+    // the stripper trusts the label, so only known image types are kept.
+    for kind in [*b"jpeg", *b"xyzw"] {
+        refused(
+            &heif_with(HeifOpts {
+                exif_type: kind,
+                ..HeifOpts::default()
+            })
+            .bytes,
+        );
+    }
+}
+
+#[test]
+fn heif_refuses_unknown_properties() {
+    // A user description property carrying text.
+    let mut udes = vec![0, 0, 0, 0];
+    udes.extend_from_slice(b"en\0Our trip\0");
+    udes.extend_from_slice(SECRET);
+    udes.push(0);
+    refused(
+        &heif_with(HeifOpts {
+            extra_ipco: iso_box_pub(b"udes", &udes),
+            ..HeifOpts::default()
+        })
+        .bytes,
+    );
+}
+
+#[test]
+fn heif_refuses_items_without_info_and_foreign_iinf_boxes() {
+    refused(
+        &heif_with(HeifOpts {
+            orphan_item: true,
+            ..HeifOpts::default()
+        })
+        .bytes,
+    );
+    refused(
+        &heif_with(HeifOpts {
+            extra_iinf: iso_box_pub(b"abcd", SECRET),
+            ..HeifOpts::default()
+        })
+        .bytes,
+    );
+}
+
+#[test]
+fn heif_data_references_must_be_self_contained() {
+    let dinf = |entry: Vec<u8>| {
+        let mut dref = 1u32.to_be_bytes().to_vec();
+        dref.extend(entry);
+        iso_box_pub(b"dinf", &full_box_pub(b"dref", 0, 0, &dref))
+    };
+    let ok = heif_with(HeifOpts {
+        dinf: Some(dinf(full_box_pub(b"url ", 0, 1, &[]))),
+        ..HeifOpts::default()
+    });
+    assert!(strip(&ok.bytes).is_ok());
+    let mut url = b"https://example.invalid/".to_vec();
+    url.push(0);
+    refused(
+        &heif_with(HeifOpts {
+            dinf: Some(dinf(full_box_pub(b"url ", 0, 0, &url))),
+            ..HeifOpts::default()
+        })
+        .bytes,
+    );
+}
+
+#[test]
+fn heif_references_hold_only_ids() {
+    let reference = |extra: &[u8]| {
+        // thmb from item 1 to item 1, version 0.
+        let mut r = vec![0, 1, 0, 1, 0, 1];
+        r.extend_from_slice(extra);
+        full_box_pub(b"iref", 0, 0, &iso_box_pub(b"thmb", &r))
+    };
+    let ok = heif_with(HeifOpts {
+        iref: Some(reference(&[])),
+        ..HeifOpts::default()
+    });
+    assert!(strip(&ok.bytes).is_ok());
+    refused(
+        &heif_with(HeifOpts {
+            iref: Some(reference(SECRET)),
+            ..HeifOpts::default()
+        })
+        .bytes,
+    );
+}
+
+#[test]
+fn heif_many_extents_stay_fast_and_are_capped() {
+    let many = heif_with(HeifOpts {
+        image_extents: 60_000,
+        ..HeifOpts::default()
+    });
+    let started = std::time::Instant::now();
+    let s = strip(&many.bytes).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(s.bytes[many.image.clone()], many.bytes[many.image.clone()]);
+    // 65,535 image extents plus the Exif and XMP items is over the cap.
+    let over = heif_with(HeifOpts {
+        image_extents: u16::MAX,
+        ..HeifOpts::default()
+    });
+    refused(&over.bytes);
+}
+
+#[test]
+fn jpeg_keeps_only_decoding_markers() {
+    let clean = jpeg(16, 16);
+    // A reserved 0xC8 segment after SOI.
+    let mut f = clean[..2].to_vec();
+    f.extend_from_slice(&[0xFF, 0xC8, 0x00, 0x04, 1, 2]);
+    f.extend_from_slice(&clean[2..]);
+    let s = strip(&f).unwrap();
+    assert!(s.removed.contains(&Removed::Vendor));
+    assert_eq!(s.bytes, clean);
+}
+
+#[test]
+fn png_refuses_unknown_critical_chunks() {
+    let clean = png(8, 8);
+    let mut f = clean[..33].to_vec();
+    f.extend(png_chunk(b"ABCD", SECRET));
+    f.extend_from_slice(&clean[33..]);
+    refused(&f);
+}
+
+#[test]
+fn webp_keeps_animation_and_colour_only_where_valid() {
+    let clean = webp(8, 8);
+    // A simple file with ANIM and ICCP chunks: both dropped.
+    let mut body = clean[12..].to_vec();
+    for (kind, data) in [(b"ANIM", vec![0u8; 6]), (b"ICCP", icc_profile())] {
+        body.extend_from_slice(kind);
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&data);
+    }
+    let mut f = b"RIFF".to_vec();
+    f.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+    f.extend_from_slice(b"WEBP");
+    f.extend_from_slice(&body);
+    let s = strip(&f).unwrap();
+    assert_eq!(s.bytes, clean);
+    // An extended file with an ANIM chunk of the wrong size: dropped.
+    let ext = webp_with_metadata(&clean, 8, 8, None);
+    let stripped = strip(&ext).unwrap().bytes;
+    let mut with_anim = stripped[..12].to_vec();
+    let mut rest = stripped[12..].to_vec();
+    rest.extend_from_slice(b"ANIM\x07\x00\x00\x00abcdefg\x00");
+    with_anim.extend_from_slice(&rest);
+    let size = (with_anim.len() - 8) as u32;
+    with_anim[4..8].copy_from_slice(&size.to_le_bytes());
+    assert_eq!(strip(&with_anim).unwrap().bytes, stripped);
 }

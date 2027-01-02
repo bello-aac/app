@@ -6,18 +6,71 @@
 
 use std::collections::BTreeSet;
 
-use super::{Removed, StripError, be32, exif, slice};
+use std::io::{Read, Write};
+
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+
+use super::{Removed, StripError, be32, exif, icc, slice};
 
 pub(super) const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-/// Ancillary chunks needed to show the image as intended.
+/// Critical chunks: anything else critical can't be dropped safely, so the
+/// file is refused.
+const CRITICAL: &[&[u8; 4]] = &[b"IHDR", b"PLTE", b"IDAT", b"IEND"];
+
+/// Ancillary chunks needed to show the image as intended (iCCP is rewritten).
 const KEPT: &[&[u8; 4]] = &[
-    b"tRNS", b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB", b"cICP", b"mDCV", b"mDCv", b"cLLI",
-    b"cLLi", b"bKGD", b"hIST", b"pHYs", b"acTL", b"fcTL", b"fdAT",
+    b"tRNS", b"cHRM", b"gAMA", b"sBIT", b"sRGB", b"cICP", b"mDCV", b"mDCv", b"cLLI", b"cLLi",
+    b"bKGD", b"hIST", b"pHYs", b"acTL", b"fcTL", b"fdAT",
 ];
+
+/// The name every kept ICC profile gets.
+const ICC_NAME: &[u8] = b"ICC profile";
+
+/// The largest decompressed ICC profile read.
+const MAX_ICC: u64 = 4 << 20;
 
 fn critical(kind: &[u8]) -> bool {
     kind[0] & 0x20 == 0
+}
+
+/// The iCCP chunk data with a fixed name and a scrubbed profile, or `None`
+/// if it is already so.
+fn iccp(data: &[u8]) -> Result<Option<Vec<u8>>, StripError> {
+    let nul = data
+        .iter()
+        .position(|&c| c == 0)
+        .ok_or(StripError::Malformed)?;
+    let (name, rest) = (&data[..nul], &data[nul + 1..]);
+    // Compression method 0 (zlib), then the compressed profile.
+    let (&method, compressed) = rest.split_first().ok_or(StripError::Malformed)?;
+    if method != 0 {
+        return Err(StripError::Malformed);
+    }
+    let mut profile = Vec::new();
+    ZlibDecoder::new(compressed)
+        .take(MAX_ICC + 1)
+        .read_to_end(&mut profile)
+        .map_err(|_| StripError::Malformed)?;
+    if profile.len() as u64 > MAX_ICC {
+        return Err(StripError::Malformed);
+    }
+    let scrubbed = icc::scrub(&mut profile)?;
+    if !scrubbed && name == ICC_NAME {
+        return Ok(None);
+    }
+    let mut out = ICC_NAME.to_vec();
+    out.extend_from_slice(&[0, 0]);
+    let mut encoder = ZlibEncoder::new(out, Compression::default());
+    encoder
+        .write_all(&profile)
+        .map_err(|_| StripError::Malformed)?;
+    encoder
+        .finish()
+        .map(Some)
+        .map_err(|_| StripError::Malformed)
 }
 
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(), StripError> {
@@ -98,7 +151,15 @@ pub(super) fn strip(
             b"tIME" => {
                 removed.insert(Removed::Timestamp);
             }
-            k if critical(k) || KEPT.contains(&k) => out.extend_from_slice(raw),
+            b"iCCP" => match iccp(data)? {
+                None => out.extend_from_slice(raw),
+                Some(new) => {
+                    removed.insert(Removed::Vendor);
+                    push_chunk(&mut out, b"iCCP", &new)?;
+                }
+            },
+            k if CRITICAL.contains(&k) || KEPT.contains(&k) => out.extend_from_slice(raw),
+            k if critical(k) => return Err(StripError::Unsupported),
             _ => {
                 removed.insert(Removed::Vendor);
             }

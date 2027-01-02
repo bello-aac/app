@@ -11,7 +11,9 @@ use crate::ids::Id;
 use crate::vocab::draft::ActionError;
 
 use super::check::size_limit;
-use super::draft::{ImageIds, MediaDetails, MediaLibraryDraft};
+use super::draft::{
+    AUDIO_SOURCE_REFUSED, ImageIds, MediaDetails, MediaLibraryDraft, audio_source_allowed,
+};
 use super::model::MediaKind;
 use super::prepare::{PlatformDecoder, PrepareError, prepare_image};
 use super::seal::{BlobStore, MediaSealer, SealError, seal_file, seal_image};
@@ -84,8 +86,10 @@ pub fn import_image(
     })
 }
 
-/// Adds an audio file (a recording or rendered speech) to the media library.
-/// The platform supplies its MIME type and duration.
+/// Adds an audio file to the media library: a recording from the app's own
+/// recorder or rendered speech; other sources are refused before anything is
+/// sealed ([`MediaLibraryDraft::add_audio`]). The platform supplies its MIME
+/// type and duration.
 #[allow(clippy::too_many_arguments)]
 pub fn import_audio(
     draft: &mut MediaLibraryDraft,
@@ -97,6 +101,11 @@ pub fn import_audio(
     sealer: &dyn MediaSealer,
     store: &mut dyn BlobStore,
 ) -> Result<(), ImportError> {
+    if !audio_source_allowed(details.source.kind) {
+        return Err(ImportError::Action(ActionError::InvalidArgument(
+            AUDIO_SOURCE_REFUSED,
+        )));
+    }
     if bytes.len() as u64 > size_limit(MediaKind::Audio) {
         return Err(ImportError::TooLarge);
     }
