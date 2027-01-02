@@ -1,7 +1,7 @@
 ---
 title: Encryption wire format
 status: review
-updated: 2027-01-01
+updated: 2027-01-02
 summary: Normative byte-level specification of every structure, label and protocol message in the encryption design, so independent implementations produce identical bytes.
 ---
 
@@ -92,6 +92,7 @@ Decoders and servers MUST reject anything larger. Limits marked "new" are introd
 | Wraps in one entry | 200 | new (fits in 256 KiB with headroom) |
 | Keys on a space's access list | 199 with flags admin, member or device, plus at most 1 recovery key | new; enforced by the server at `add` (section 11.5), so a new-epoch entry that wraps to every device and the recovery key always fits in 200 wraps |
 | Access operations in one entry | 64, and inner operations in one `propose` 16 | new |
+| Pending proposals made by admin keys | 64 (a recovery proposal doesn't count) | new; enforced by the server at `propose` (section 5.4.1) |
 | Devices in one `AuthorRecord` | 64 | new |
 | Encoded `Envelope` | 4 194 304 bytes (4 MiB) | new; the data model design keeps payloads within it (see [envelope sizes](data-model.md#envelope-sizes)) |
 | Publish counter | 2^53 | encryption.md |
@@ -380,7 +381,7 @@ The server applies the ops of an entry in array order, atomically with the entry
 | Member (2) | `add` with flag 2 (the signer becomes the sponsor); `remove` itself, or a device with flag 1, 2 or 3 that it sponsored (whatever that device's flag is now, so including a sponsored device later set to admin, with the last-admin rule as the backstop; never the recovery key, which is removed only by an executed proposal); `execute` the recovery proposal of the type 12 entry that added the signer's own device. Nothing else: no `propose`, no `cancel`. |
 | Recovery (4) | Only an entry whose ops are exactly `[add(content, log, 2), propose([set-flag(that device id, 1)])]`, and only while no proposal whose proposer is the recovery key is pending. |
 | Device (3) | Nothing. Device keys connect and download only. |
-| Any | The list never loses its last admin key: at least one key with flag 1 remains after all of the entry's ops. After an entry whose ops (including inner ops applied by an `execute`) remove its own signer's device, the next entry must start a new epoch and be signed by a different device. The list holds at most 199 keys with flags 1 to 3 and at most one with flag 4. At most 64 proposals made by admin keys may be pending at once; a `propose` beyond that is refused. A recovery proposal doesn't count, so pending admin proposals never block a kit recovery. |
+| Any | The list never loses its last admin key: at least one key with flag 1 remains after all of the entry's ops. After an entry whose ops (including inner ops applied by an `execute`) remove its own signer's device, the next entry must start a new epoch and be signed by a different device. The list holds at most 199 keys with flags 1 to 3 and at most one with flag 4. At most 64 proposals made by admin keys may be pending at once, counted after the entry's preceding ops (so a `cancel` earlier in the same entry makes room); a `propose` beyond that is refused. A recovery proposal doesn't count, so pending admin proposals never block a kit recovery. |
 
 The server only sees devices, so "a different device from the proposer" is all it checks for `cancel`. The author-level rule, that an admin cannot cancel a proposal made by any device of their own author, is checked by clients under the permission matrix.
 
@@ -584,12 +585,12 @@ Publish counters and ordering are per document id. A publishing device sets fiel
 Receivers run the checks in encryption.md's [opening](encryption.md#content-envelopes) list in order and stop at the first failure. At the byte level:
 
 1. Decoding checks, in this order: the encoded size (at most 4 MiB); the outer array, read item by item as `[bstr, bstr, bstr .size 64]` with nothing after it (a well-formed item of the wrong type or length is a shape error, anything else a CBOR profile error); that `header_bytes` holds a map; the suite, if the map's first key is 1 holding an unsigned integer; then the whole header under the CBOR profile, within 32 data items (map keys count), and each field. The item budget and the item-by-item reading keep decoding from allocating much more than the input, whatever it claims. The header's space id must equal the space the envelope was fetched for.
-2. Log position: the envelope is judged at the membership state just after the entry at field 9. If field 9 is beyond the receiver's verified head, the envelope is held; if the receiver's entry hash at that seq differs from field 10, the envelope is refused. Fields 9 and 10 are not yet authenticated at this check, so a mismatch is not by itself fork evidence; the membership log layer (encryption chunk 5) decides whether it is.
+2. Log position: the envelope is judged at the membership state just after the entry at field 9. If field 9 is beyond the receiver's verified head, the envelope is held; if the receiver's entry hash at that seq differs from field 10, the envelope is refused. Fields 9 and 10 are not yet authenticated at this check, so a mismatch is not by itself fork evidence. It becomes fork evidence only if, in the receiver's own log, field 7 names a member device in the membership just after the entry at field 9, that device is still a member at the receiver's verified head (no removal of it is recorded in the receiver's own log), and the signature verifies with that device's content signing key (`verify_strict`, over the check 4 payload). If field 7 names no member device at that position, or that device has since been removed, the envelope is rejected with no alert (encryption.md, [forks](encryption.md#forks-and-stale-devices)). The membership log layer makes these checks. A held envelope (field 9 beyond the head) counts towards the 7-day warning only under the conditions in encryption.md's hold rule.
 3. The sender is looked up by field 7 in the membership at that position.
 4. The signature is verified over `"bello/envelope/v1" || 0x00 || H(header_bytes) || H(ciphertext)`, with the bytes as received.
 5. Cuts, then the permission for the kind.
 6. The epoch in effect at that position must equal field 5, and its commitment must equal field 6. No epoch with a trusted key is in effect when a no-op entry started the current one, or after a removal whose new epoch hasn't started yet (invariant 5, for example just after a self-removal); envelopes naming such a position are rejected.
-7. An envelope whose hash equals one already accepted at the same sender and device seq is a duplicate and is dropped. A different envelope at the same sender and device seq continues through decryption, because telling an honest re-seal from equivocation needs both plaintexts; the comparison happens after check 9.
+7. An envelope whose hash equals one already accepted at the same sender and device seq is a duplicate and is dropped. A different envelope at the same sender and device seq continues through decryption, because telling an honest re-seal from equivocation needs both plaintexts; the comparison happens after check 9. If they match (same kind, document id and plaintext), the receiver keeps the envelope with the newer epoch, or with the lower envelope hash when the epochs are equal; anything else at the same seq is equivocation.
 8. Publish ordering decides which publish a communicator device shows. It never rejects a publish, because lower-ordered publishes are still kept for version history.
 9. The receiver derives the content key from its own copy of the epoch key. A receiver that holds no key for the epoch cannot open the envelope yet. Before decrypting it confirms that the key's commitment equals field 6. Decryption uses nonce field 11 and associated data `header_bytes`; unpadding follows section 3.1.
 
@@ -762,6 +763,8 @@ CodeOffer = {
 4. The PAKE password is the six ASCII digits. The PAKE transcript hash MUST cover both PAKE messages, the mailbox id, the nameplate number and the X-Wing public key in slot 0; its exact formula is defined with the PAKE in chunk 8. The device that typed the code plays the scanning device's role throughout: it writes `PairingFirst`, and its channel messages use `k_s2d`.
 5. `psk = HKDF(PAKE session key, empty, "bello/pairing/pake/v1" || 0x00 || PAKE transcript hash, 32)`. The protocol continues as in 8.3 with this PSK, with `H(public key)` taken over the key in slot 0. A failed decryption of slot 2 ends the run and the displaying device closes the mailbox. If the chosen PAKE needs explicit key confirmation messages, chunk 8 inserts slots after slot 1 and renumbers.
 
+Nameplate numbers are short, so someone who claims numbers at random (within the per-IP rate limit) can take a nameplate before the intended device does. That disrupts one pairing attempt, which the users see and retry; it doesn't break pairing, because the claimer doesn't know the six-digit code and gets one PAKE guess per run.
+
 ## 9. Invitations
 
 ### 9.1 Link
@@ -928,7 +931,7 @@ Response    = [2, req-id: uint, status: uint, body: { * uint => any }]
 Notify      = [3, { 1: uint, ? 2: uint }]               ; space connections only: log head seq, latest envelope cursor
 ```
 
-The server sends `ServerHello` first on every connection. This document defines protocol version 1. A body with no fields is the empty map `0xa0`.
+The server sends `ServerHello` first on every connection. This document defines protocol version 1. Clients keep request ids unique on a connection so they can match responses; servers need not enforce it. A body with no fields is the empty map `0xa0`.
 
 | Status | Meaning |
 | --- | --- |
@@ -944,12 +947,15 @@ The server sends `ServerHello` first on every connection. This document defines 
 | 9 | Slot or id already taken |
 | 10 | Expired |
 | 11 | Quota exceeded |
+| 12 | Server error; the request may be retried |
 
-A non-zero status has body `{ ? 1: uint }`, an optional detail code for logs, unless the request's table below says otherwise.
+A non-zero status has body `{ ? 1: uint }`, an optional detail code for logs, unless the request's table below says otherwise. Detail codes are implementation-defined; clients MUST NOT depend on them.
+
+If the server cannot read a frame's request id (the message is not canonical CBOR, is not an array of `[req-id, type, body]` with `req-id >= 1`, or exceeds the frame limit in section 1.6), it answers with request id 0 (status 5, or 6 for an oversized message) and closes the connection. A text WebSocket message is treated the same way as an unreadable frame.
 
 ### 11.3 Connection authentication
 
-The first client frame on a space connection is `Auth` (type 1) or `CreateSpace` (type 2). Any other request before success gets status 4 and the connection closes.
+The first client frame on a space connection is `Auth` (type 1) or `CreateSpace` (type 2). Any other request before success gets status 4 and the connection closes. A failed `Auth` or `CreateSpace` also closes the connection: each challenge allows one attempt. Every `Auth` failure (an unknown space id, a device id not on the list, or a signature that fails) gets the same status and the same detail code, so `Auth` reveals nothing about which spaces exist. A space connection that has not authenticated within a server-chosen deadline (10 to 30 seconds is suitable) is closed.
 
 ```
 exporter = TLS-Exporter(label = "EXPORTER-Channel-Binding", context = empty, length = 32)   ; RFC 9266
@@ -970,12 +976,12 @@ Genesis rules the server checks: the header's space id equals request field 2, s
 
 | Type | Request | Body | OK body | Checks and errors |
 | --- | --- | --- | --- | --- |
-| 3 | `AppendEntry` | `{1: LogEntry}` | `{1: seq, 2: entry hash}` | Section 11.5. Status 1 with body `{1: head seq, 2: head entry hash}` on a lost compare-and-swap. |
+| 3 | `AppendEntry` | `{1: LogEntry}` | `{1: seq, 2: entry hash}` | Section 11.5. Status 1 with body `{1: head seq, 2: head entry hash}` on a lost compare-and-swap. A connection authenticated with a device-only key (flag 3) gets status 4. The entry's validity does not depend on which connection uploaded it. |
 | 4 | `FetchLog` | `{1: from seq (inclusive), ? 2: limit, 3: parts}` | `{1: [* FetchedEntry], 2: head seq, 3: head entry hash}` | `parts` bit 0: include bodies; bit 1: include wraps. The server returns entries in seq order and stops before the response would exceed the frame limit; the client pages by asking again from the last seq received plus one until it reaches field 2. |
-| 5 | `UploadEnvelope` | `{1: Envelope}` | `{1: cursor}` | Space and sender match the connection; sender flag is admin or member; epoch is current (else status 2 with `{1: current epoch, 2: head seq}`); device seq higher than any accepted from the device; log seq at most the head; size. |
+| 5 | `UploadEnvelope` | `{1: Envelope}` | `{1: cursor}` | Space and sender match the connection; sender flag is admin or member; epoch is current (else status 2 with `{1: current epoch, 2: head seq}`); device seq higher than any accepted from the device; log seq at most the head; size. An honest server also refuses (status 5) an envelope whose `epoch_key_id` is not the current epoch's commitment, whose log seq is before the entry that started the current epoch, whose field 10 is not the entry hash at its log seq, or whose `bello/envelope/v1` signature fails `verify_strict` against the sender's content key. None of these is needed by clients, which check all of them when opening. |
 | 6 | `FetchEnvelopes` | `{1: document-id, 2: after cursor, ? 3: limit}` | `{1: [* FetchedEnvelope], 2: bool}` (more) | Cursor 0 means from the start. The server stops before the frame limit and sets field 2. |
 | 7 | `ListDocuments` | `{1: after cursor}` | `{1: [* [document-id, cursor]], 2: cursor}` | Documents with envelopes after the cursor, each with its latest cursor; field 2 is the space's latest cursor. |
-| 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Parts in order; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; quota. |
+| 8 | `PutMedia` | `{1: content address, 2: total length, 3: offset, 4: bstr}` | `{1: received length, 2: bool}` (complete) | Connection flag is admin or member; parts non-empty and in order; a part at offset 0 restarts an incomplete upload; on completion `H(blob)` equals the address, else status 5 and the blob is discarded; if a complete blob with that address and length is already stored, the server answers complete without storing the part; quota. |
 | 9 | `GetMedia` | `{1: content address, 2: offset, 3: length}` | `{1: bstr, 2: total length}` | Length at most 1 MiB. |
 | 10 | `GetAccessList` | `{}` | `{1: [+ AccessListEntry], 2: [* ProposalState], 3: seq}` | Field 3 is the log seq the list reflects. Field 2 lists every pending proposal and at most the 64 most recent others (cancelled, executed or lapsed, by the seq of the proposing entry), in log order. |
 | 11 | `RegisterPush` | `{1: platform, ? 2: bstr}` | `{}` | Platform 1 APNs, 2 FCM, 3 other. Absent token unregisters. |
@@ -1023,18 +1029,20 @@ The server accepts an entry only if all hold, and then applies it and its ops at
 
 Clients apply the same checks, except the 72-hour delay, to classify forgeries (section 5.9).
 
+**Storage quota.** Separately from checks 1 to 8, a server enforces a per-space storage quota covering log entries, envelopes and media. Log appends never count against the plain quota: a space may store log entries up to its quota plus a fixed margin (operator-configured). Past that, the server accepts an entry only if it is the recovery key's entry (whose shape section 5.4.1 fixes) and no proposal by a recovery key has a server receive time within the last 259 200 seconds (72 hours), or if it has no top-level `add` or `propose` and it removes a key from the list (top-level or through an executed proposal), is the new-epoch entry that check 8 requires after a self-removal, or contains a `cancel` or `execute`. It refuses every other entry with status 11. So a lost or hostile device can always be removed, a thief's proposal cancelled and a kit recovery started and activated, while growth past the margin stays bounded: removals consume a list that only a recovery entry can refill, and over quota at most one recovery cycle (a recovery entry and the removal and rotate that may follow it) fits in each 72 hours; cancels and executes consume at most the 64 pending admin proposals, which cannot be replenished while proposing is refused. The first recovery attempt on a full space always succeeds, and cancelling or activating it is unaffected. A server keeps the receive time of the latest recovery proposal for this check, however old. Clients cannot see quotas, so this refusal is not part of the forgery test; like any refusal, it never causes a client to reject an entry the server accepted. A client that gets status 11 on an append treats the space as full and retries later: it is not a lost compare-and-swap to rebuild on, and not evidence of misbehaviour.
+
 ### 11.6 Mailbox requests
 
 | Type | Request | Body | OK body | Rules |
 | --- | --- | --- | --- | --- |
-| 20 | `MailboxCreate` | `{1: mailbox id (16), 2: purpose, ? 3: lifetime seconds}` | `{1: expires at}` | Purpose 1 pairing (max 600 s), 2 invitation (max 604 800 s). Status 9 if the id exists. |
+| 20 | `MailboxCreate` | `{1: mailbox id (16), 2: purpose, ? 3: lifetime seconds}` | `{1: expires at}` | Purpose 1 pairing (max 600 s), 2 invitation (max 604 800 s). An absent lifetime means the maximum; 0 is refused. Status 9 if the id exists, including a closed mailbox that has not yet expired. |
 | 21 | `MailboxPost` | `{1: mailbox id, 2: slot, 3: bstr}` | `{}` | Slot 0 to 15. Each slot written once (status 9 otherwise). Message at most 64 KiB. |
 | 22 | `MailboxFetch` | `{1: mailbox id, 2: slot, ? 3: wait ms}` | `{1: bstr}` | Status 3 if the slot is empty after waiting (wait at most 30 000 ms). |
 | 23 | `NameplateAllocate` | `{}` | `{1: number, 2: mailbox id, 3: expires at}` | Creates a purpose 1 mailbox. Numbers start at three digits and grow under load. |
 | 24 | `NameplateClaim` | `{1: number}` | `{1: mailbox id}` | Single claim; the number is freed. |
 | 25 | `MailboxClose` | `{1: mailbox id}` | `{}` | Deletes the mailbox and its slots. |
 
-All mailbox requests are rate-limited per IP address. Expired mailboxes are deleted with their contents.
+All mailbox requests are rate-limited per IP address (status 7). The server also caps the number of open mailboxes and the bytes held in slots, in total and per creating IP address; a `MailboxCreate`, `NameplateAllocate` or `MailboxPost` over a cap gets status 11. Expired mailboxes are deleted with their contents. A server may process the requests on one connection in order, so a `MailboxFetch` that waits delays later requests on that connection; a client that needs to wait on two slots at once uses two connections. A request naming a mailbox that has expired but not yet been deleted gets status 10; one naming a closed or deleted mailbox gets status 3. A closed mailbox keeps a tombstone until its expiry, so its id cannot be created again during its lifetime.
 
 ## 12. Versioning
 
@@ -1126,6 +1134,7 @@ These are places where encryption.md was internally inconsistent or could not be
 | D11 | Header field 8 is described as "body epoch = previous epoch + 1", which is undefined for genesis. | Genesis has field 8 `true` and body epoch 0. |
 | D12 | HKDF labels with no fields use `label \|\| 0x00` under the stated rule, while the HPKE `psk_id` is "label only"; exporter contexts are not specified. | HKDF `info` with no fields is `label \|\| 0x00`; HPKE `psk_id` and exporter contexts are the label only, with no separator. encryption.md now says so. |
 | D13 | The server rule lets a member remove only "keys it sponsored, and itself", but the permission matrix lets every author remove all of their own devices. Example: an admin invites a teacher, whose first device T1 the admin's device sponsors; T1 pairs T2. The server would refuse T2 removing a lost T1, and a teacher leaving from T2 could not remove T1. | The matrix is narrowed to match the server: a non-admin can remove only devices it sponsored, plus itself; any other device, including the author's own devices sponsored by someone else, is removed by an admin. A lost first device of a non-admin author is therefore removed by an admin. Author groups are not added to the access list, because that would show the server which keys belong to one person. encryption.md's matrix and flows are amended. |
+| D14 | encryption.md's opening check 2 and its forks section treated a log position mismatch as fork evidence and raised an alert, although the position is not authenticated before the signature check, so a server could cause false fork alerts. | The check order is unchanged. A mismatch rejects the envelope, and becomes fork evidence (an alert naming the signing device; check 2 keeps rejecting the other branch) only if the sender is a member at that position in the receiver's own log and has not since been removed, and the signature verifies (section 6.4). Held envelopes count towards the 7-day warning only when similarly authenticated. encryption.md is amended. It also now fixes the tie-break for an honest re-seal in the same epoch: keep the lower envelope hash. |
 
 ## 15. Details this specification fixes
 
@@ -1146,6 +1155,7 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Ed25519 key encoding:** only the canonical encoding of a point in the prime-order subgroup is accepted (section 2.1), stricter than `verify_strict`, so the server and every client accept the same keys and each key has one key id. It is a decoding rule, so it also covers `add` ops inside a `propose`, whose permissions and targets are checked only when executed (section 5.4).
 - **Envelope decoding and opening details** (sections 6.1 and 6.4): device seq 0 is rejected; the outer array and the header's first key are fixed across suites and the suite is read first; the header is decoded within 32 items; a reused device seq is resolved after decryption; publish ordering never rejects; the receiver confirms its epoch key against the header's commitment before decrypting.
 - **Server rule details fixed in chunk 7:** the last-admin rule is judged after all of an entry's ops; lapses take effect after each op; the self-removal rule counts removals by an executed proposal's inner ops; keys added by an executed proposal are sponsored by the proposer; members never remove the recovery key; at most 64 admin proposals pending; `set-flag` must change the flag.
+- **Server protocol details fixed in chunk 7:** unreadable frames are answered with request id 0 and end the connection; a failed `Auth` or `CreateSpace` ends the connection, `Auth` does not reveal whether a space exists, and unauthenticated connections time out; status 12 for server failures; log appends past quota plus a margin are limited to bounded kinds that keep removal, cancelling and kit recovery possible; mailbox caps answer status 11; device-only connections cannot append, and only admin and member connections upload media; a complete blob is not stored twice; closed mailbox ids stay taken until they expire.
 
 ## 16. Appendix: worked examples
 

@@ -68,7 +68,9 @@ pub enum Detail {
     WrongEndpoint = 5,
     // Connection authentication.
     NotAuthenticated = 10,
-    NotOnList = 12,
+    /// Every `Auth` failure: unknown space, key not on the list or bad
+    /// signature, so `Auth` reveals nothing about which spaces exist.
+    AuthFailed = 12,
     BadConnectionSignature = 13,
     AlreadyAuthenticated = 14,
     SpaceExists = 15,

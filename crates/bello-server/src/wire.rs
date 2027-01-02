@@ -529,7 +529,7 @@ impl LogEntry {
     /// 256 KiB limit on its encoding.
     pub fn from_value(v: Value) -> Result<Self, WireError> {
         // Accepted encodings are canonical, so this is the received length.
-        if cbor::encode(&v).len() > MAX_LOG_ENTRY {
+        if cbor::encoded_len(&v) > MAX_LOG_ENTRY {
             return Err(WireError::TooLarge);
         }
         let mut items = v.into_array_n(4)?.into_iter();
@@ -713,10 +713,10 @@ impl Envelope {
     /// Decodes an envelope that arrived as a nested item, checking the
     /// 4 MiB limit on its encoding.
     pub fn from_value(v: Value) -> Result<Self, WireError> {
-        let bytes = cbor::encode(&v);
-        if bytes.len() > MAX_ENVELOPE {
+        if cbor::encoded_len(&v) > MAX_ENVELOPE {
             return Err(WireError::TooLarge);
         }
+        let bytes = cbor::encode(&v);
         let mut items = v.into_array_n(3)?.into_iter();
         let header_bytes = next(&mut items)?.into_bytes()?;
         let ciphertext = next(&mut items)?.into_bytes()?;

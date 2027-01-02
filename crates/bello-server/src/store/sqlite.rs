@@ -86,6 +86,12 @@ CREATE TABLE IF NOT EXISTS mailbox_slots (
     bytes BLOB NOT NULL,
     PRIMARY KEY (id, slot)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mailbox_totals (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    open INTEGER NOT NULL,
+    bytes INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO mailbox_totals (id, open, bytes) VALUES (0, 0, 0);
 CREATE TABLE IF NOT EXISTS nameplates (
     number INTEGER PRIMARY KEY,
     mailbox_id BLOB NOT NULL,
@@ -151,6 +157,7 @@ impl SqliteStore {
 
     fn init(conn: Connection) -> StoreResult<Self> {
         conn.execute_batch(SCHEMA).map_err(be)?;
+        recount_mailboxes(&conn)?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -593,6 +600,8 @@ impl Store for SqliteStore {
         if n == 0 {
             return Err(StoreError::Exists);
         }
+        conn.execute("UPDATE mailbox_totals SET open = open + 1", [])
+            .map_err(be)?;
         Ok(())
     }
 
@@ -624,6 +633,11 @@ impl Store for SqliteStore {
         if n == 0 {
             return Err(StoreError::Exists);
         }
+        conn.execute(
+            "UPDATE mailbox_totals SET bytes = bytes + ?1",
+            params![bytes.len() as i64],
+        )
+        .map_err(be)?;
         Ok(())
     }
 
@@ -641,14 +655,27 @@ impl Store for SqliteStore {
     fn mailbox_close(&self, id: &[u8; 16]) -> StoreResult<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(be)?;
+        let slot_bytes: i64 = tx
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(bytes)), 0) FROM mailbox_slots WHERE id = ?1",
+                params![id.as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(be)?;
         tx.execute(
             "DELETE FROM mailbox_slots WHERE id = ?1",
             params![id.as_slice()],
         )
         .map_err(be)?;
+        let closed = tx
+            .execute(
+                "UPDATE mailboxes SET closed = 1 WHERE id = ?1 AND closed = 0",
+                params![id.as_slice()],
+            )
+            .map_err(be)?;
         tx.execute(
-            "UPDATE mailboxes SET closed = 1 WHERE id = ?1",
-            params![id.as_slice()],
+            "UPDATE mailbox_totals SET open = open - ?1, bytes = bytes - ?2",
+            params![closed as i64, slot_bytes],
         )
         .map_err(be)?;
         tx.commit().map_err(be)
@@ -730,7 +757,38 @@ impl Store for SqliteStore {
             params![int(p.stale_uploads_before)?],
         )
         .map_err(be)?;
+        recount_mailboxes(&tx)?;
         tx.commit().map_err(be)
+    }
+
+    fn has_document(&self, space: &SpaceId, document: &DocumentId) -> StoreResult<bool> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM envelopes WHERE space_id = ?1 AND document_id = ?2)",
+            params![space.as_slice(), document.as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(be)
+    }
+
+    fn document_count(&self, space: &SpaceId) -> StoreResult<u64> {
+        let conn = self.lock()?;
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT document_id) FROM envelopes WHERE space_id = ?1",
+                params![space.as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(be)?;
+        Ok(uint(n))
+    }
+
+    fn mailbox_usage(&self) -> StoreResult<(u64, u64)> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT open, bytes FROM mailbox_totals", [], |r| {
+            Ok((uint(r.get(0)?), uint(r.get(1)?)))
+        })
+        .map_err(be)
     }
 }
 
@@ -781,4 +839,17 @@ fn latest_cursor(conn: &Connection, space: &SpaceId) -> StoreResult<u64> {
         )
         .map_err(be)?;
     Ok(max.map_or(0, uint))
+}
+
+/// Recomputes the mailbox totals from the tables, at startup and after
+/// each purge, so any drift is corrected.
+fn recount_mailboxes(conn: &Connection) -> StoreResult<()> {
+    conn.execute(
+        "UPDATE mailbox_totals SET
+            open = (SELECT COUNT(*) FROM mailboxes WHERE closed = 0),
+            bytes = (SELECT COALESCE(SUM(LENGTH(bytes)), 0) FROM mailbox_slots)",
+        [],
+    )
+    .map_err(be)?;
+    Ok(())
 }

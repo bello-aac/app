@@ -3,9 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Test helpers: devices with keys, a client-side view of a log that
-//! builds signed entries, and envelopes.
+//! builds signed entries, envelopes, and a test client that talks to an
+//! in-process server over real TLS WebSocket connections.
 
 #![allow(dead_code)]
+
+use std::sync::Arc;
 
 use bello_crypto::SpaceId as CryptoSpaceId;
 use bello_crypto::sign::{SignedPayload, SigningKey};
@@ -317,4 +320,286 @@ pub fn envelope(
 /// A `LogEntry` as a CBOR value.
 pub fn entry_value(e: &LogEntry) -> Value {
     cbor::decode(&e.encode()).unwrap()
+}
+
+pub mod net {
+    //! The in-process server and test client.
+
+    use super::*;
+    use bello_server::clock::ManualClock;
+    use bello_server::config::Config;
+    use bello_server::net::{EXPORTER_LABEL, RunningServer, self_signed, spawn, tls_config};
+    use bello_server::service::Service;
+    use bello_server::store::{MemoryStore, Store};
+    use futures_util::{SinkExt, StreamExt};
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::client::TlsStream;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+
+    /// Server start time for tests.
+    pub const T0: u64 = 1_800_000_000;
+
+    pub struct TestServer {
+        pub running: Option<RunningServer>,
+        pub port: u16,
+        pub origin: String,
+        pub cert: CertificateDer<'static>,
+        pub clock: Arc<ManualClock>,
+        pub store: Arc<dyn Store>,
+    }
+
+    impl TestServer {
+        pub async fn start() -> Self {
+            Self::start_with(|_| {}).await
+        }
+
+        pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
+            Self::start_on(Arc::new(MemoryStore::new()), configure).await
+        }
+
+        pub async fn start_on(store: Arc<dyn Store>, configure: impl FnOnce(&mut Config)) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let origin = format!("https://localhost:{port}");
+            let (cert, key) = self_signed(&["localhost"]).unwrap();
+            let tls = tls_config(vec![cert.clone()], key).unwrap();
+            let mut config = Config::new(origin.clone());
+            configure(&mut config);
+            let clock = Arc::new(ManualClock::new(T0));
+            let service = Arc::new(Service::new(store.clone(), config, clock.clone()));
+            let running = spawn(listener, tls, service).unwrap();
+            Self {
+                running: Some(running),
+                port,
+                origin,
+                cert,
+                clock,
+                store,
+            }
+        }
+
+        pub async fn space(&self) -> Client {
+            Client::connect(self, "/v1/space").await
+        }
+
+        pub async fn mailbox(&self) -> Client {
+            Client::connect(self, "/v1/mailbox").await
+        }
+
+        /// A connection with the space's admin already authenticated, after
+        /// creating the space from `log`'s genesis.
+        pub async fn create(&self, log: &mut Log, admin: &Dev) -> Client {
+            let mut c = self.space().await;
+            let genesis = log.genesis(admin);
+            let (status, _) = c.create_space(self, log, admin, &genesis).await;
+            assert_eq!(status, 0, "create space");
+            log.accepted(&genesis);
+            c
+        }
+
+        /// A new authenticated connection for `dev`.
+        pub async fn authed(&self, log: &Log, dev: &Dev) -> Client {
+            let mut c = self.space().await;
+            let (status, body) = c.auth(self, log, dev).await;
+            assert_eq!(status, 0, "auth: {body:?}");
+            c
+        }
+    }
+
+    pub struct Client {
+        ws: WebSocketStream<TlsStream<TcpStream>>,
+        pub exporter: [u8; 32],
+        pub challenge: [u8; 32],
+        next_id: u64,
+        pub notifies: Vec<Value>,
+    }
+
+    pub async fn tls_stream(server: &TestServer) -> TlsStream<TcpStream> {
+        try_tls_stream(server).await.expect("TLS connection")
+    }
+
+    /// A TLS connection, or the error if the server refused it.
+    pub async fn try_tls_stream(server: &TestServer) -> std::io::Result<TlsStream<TcpStream>> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(server.cert.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tcp = TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .unwrap();
+        TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+    }
+
+    impl Client {
+        pub async fn connect(server: &TestServer, path: &str) -> Self {
+            let tls = tls_stream(server).await;
+            let mut exporter = [0u8; 32];
+            tls.get_ref()
+                .1
+                .export_keying_material(&mut exporter, EXPORTER_LABEL, Some(&[]))
+                .unwrap();
+            let url = format!("wss://localhost:{}{path}", server.port);
+            let (ws, _) = tokio_tungstenite::client_async(url, tls).await.unwrap();
+            let mut c = Self {
+                ws,
+                exporter,
+                challenge: [0; 32],
+                next_id: 1,
+                notifies: Vec::new(),
+            };
+            let hello = c.recv().await.expect("server hello").into_array().unwrap();
+            assert_eq!(hello[0], Value::Uint(1));
+            let mut m = hello[1].clone().into_map().unwrap();
+            assert_eq!(m.required(1).unwrap(), Value::Array(vec![Value::Uint(1)]));
+            c.challenge = m.required(2).unwrap().into_array_bytes().unwrap();
+            c
+        }
+
+        /// The next frame, or `None` when the server closed.
+        pub async fn recv(&mut self) -> Option<Value> {
+            loop {
+                match self.ws.next().await? {
+                    Ok(Message::Binary(b)) => return Some(cbor::decode(&b).unwrap()),
+                    Ok(Message::Close(_)) | Err(_) => return None,
+                    Ok(_) => continue,
+                }
+            }
+        }
+
+        pub async fn send_text(&mut self, text: &str) {
+            self.ws.send(Message::text(text)).await.unwrap();
+        }
+
+        /// Writes raw bytes to the TLS stream under the WebSocket layer.
+        pub async fn write_raw_tls(&mut self, bytes: &[u8]) {
+            use tokio::io::AsyncWriteExt;
+            let tls = self.ws.get_mut();
+            tls.write_all(bytes).await.unwrap();
+            tls.flush().await.unwrap();
+        }
+
+        /// Sends a message, ignoring a reset by the server.
+        pub async fn try_send_raw(&mut self, bytes: Vec<u8>) {
+            let _ = self.ws.send(Message::binary(bytes)).await;
+        }
+
+        pub async fn send_raw(&mut self, bytes: Vec<u8>) {
+            self.ws.send(Message::binary(bytes)).await.unwrap();
+        }
+
+        /// The next response, keeping notifications aside. Returns
+        /// (req-id, status, body).
+        pub async fn response(&mut self) -> Option<(u64, u64, Value)> {
+            loop {
+                let items = self.recv().await?.into_array().unwrap();
+                match items[0] {
+                    Value::Uint(2) => {
+                        let mut it = items.into_iter().skip(1);
+                        let id = it.next().unwrap().into_uint().unwrap();
+                        let status = it.next().unwrap().into_uint().unwrap();
+                        return Some((id, status, it.next().unwrap()));
+                    }
+                    Value::Uint(3) => self.notifies.push(items[1].clone()),
+                    _ => panic!("unexpected frame"),
+                }
+            }
+        }
+
+        /// Sends a request and waits for its response: (status, body).
+        pub async fn request(&mut self, kind: u64, body: Vec<(u64, Value)>) -> (u64, Value) {
+            self.try_request(kind, body)
+                .await
+                .expect("connection closed")
+        }
+
+        /// Sends a request without waiting; returns its request id.
+        pub async fn send_request(&mut self, kind: u64, body: Vec<(u64, Value)>) -> u64 {
+            let id = self.next_id;
+            self.next_id += 1;
+            let frame = Value::Array(vec![Value::Uint(id), Value::Uint(kind), Value::Map(body)]);
+            let _ = self.ws.send(Message::binary(cbor::encode(&frame))).await;
+            id
+        }
+
+        pub async fn try_request(
+            &mut self,
+            kind: u64,
+            body: Vec<(u64, Value)>,
+        ) -> Option<(u64, Value)> {
+            let id = self.send_request(kind, body).await;
+            let (rid, status, body) = self.response().await?;
+            assert_eq!(rid, id);
+            Some((status, body))
+        }
+
+        /// Whether the server has closed the connection.
+        pub async fn is_closed(&mut self) -> bool {
+            matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.recv()).await,
+                Ok(None)
+            )
+        }
+
+        pub async fn auth(&mut self, server: &TestServer, log: &Log, dev: &Dev) -> (u64, Value) {
+            let sig = dev.conn_sig(&server.origin, &log.space, &self.challenge, &self.exporter);
+            self.request(
+                1,
+                vec![
+                    (1, Value::Uint(1)),
+                    (2, Value::Bytes(log.space.to_vec())),
+                    (3, Value::Bytes(dev.id().to_vec())),
+                    (4, Value::Bytes(sig.to_vec())),
+                ],
+            )
+            .await
+        }
+
+        pub async fn create_space(
+            &mut self,
+            server: &TestServer,
+            log: &Log,
+            admin: &Dev,
+            genesis: &LogEntry,
+        ) -> (u64, Value) {
+            let sig = admin.conn_sig(&server.origin, &log.space, &self.challenge, &self.exporter);
+            self.request(
+                2,
+                vec![
+                    (1, Value::Uint(1)),
+                    (2, Value::Bytes(log.space.to_vec())),
+                    (3, entry_value(genesis)),
+                    (4, Value::Bytes(sig.to_vec())),
+                ],
+            )
+            .await
+        }
+
+        pub async fn append(&mut self, e: &LogEntry) -> (u64, Value) {
+            self.request(3, vec![(1, entry_value(e))]).await
+        }
+
+        pub async fn upload(&mut self, env: Value) -> (u64, Value) {
+            self.request(5, vec![(1, env)]).await
+        }
+    }
+
+    /// Field `k` of a response body.
+    pub fn field(body: &Value, k: u64) -> Value {
+        body.clone().into_map().unwrap().required(k).unwrap()
+    }
+
+    /// The detail code of a refusal.
+    pub fn detail(body: &Value) -> u64 {
+        field(body, 1).into_uint().unwrap()
+    }
 }

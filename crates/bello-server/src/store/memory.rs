@@ -415,6 +415,36 @@ impl Store for MemoryStore {
         Ok(self.lock()?.nameplates.len() as u64)
     }
 
+    fn has_document(&self, space: &SpaceId, document: &DocumentId) -> StoreResult<bool> {
+        let g = self.lock()?;
+        Ok(g.spaces
+            .get(space)
+            .is_some_and(|s| s.envelopes.iter().any(|e| e.document == *document)))
+    }
+
+    fn document_count(&self, space: &SpaceId) -> StoreResult<u64> {
+        let g = self.lock()?;
+        Ok(g.spaces.get(space).map_or(0, |s| {
+            s.envelopes
+                .iter()
+                .map(|e| e.document)
+                .collect::<std::collections::HashSet<_>>()
+                .len() as u64
+        }))
+    }
+
+    fn mailbox_usage(&self) -> StoreResult<(u64, u64)> {
+        let g = self.lock()?;
+        let open = g.mailboxes.values().filter(|m| !m.info.closed).count() as u64;
+        let bytes = g
+            .mailboxes
+            .values()
+            .flat_map(|m| m.slots.values())
+            .map(|b| b.len() as u64)
+            .sum();
+        Ok((open, bytes))
+    }
+
     fn purge(&self, p: PurgePolicy) -> StoreResult<()> {
         let mut g = self.lock()?;
         g.mailboxes.retain(|_, m| m.info.expires_at > p.now);
