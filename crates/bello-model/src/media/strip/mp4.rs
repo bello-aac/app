@@ -354,6 +354,18 @@ impl Walk<'_> {
     fn stbl(&mut self, stbl: &BoxRef) -> Result<Vec<u8>, StripError> {
         let b = self.b;
         let children = boxes(b, stbl.body, stbl.end)?;
+        // The chunk count, against the running total, before any list of
+        // offsets or ranges is built.
+        for c in children
+            .iter()
+            .filter(|c| matches!(&c.kind, b"stco" | b"co64"))
+        {
+            let width = if &c.kind == b"co64" { 8 } else { 4 };
+            let (count, _) = entries(b, c, width)?;
+            if count > MAX_CHUNKS - self.ranges.len().min(MAX_CHUNKS) {
+                return Err(StripError::Unsupported);
+            }
+        }
         let mut body = Vec::new();
         for c in &children {
             match &c.kind {
@@ -534,6 +546,9 @@ fn chunk_offset_list(b: &[u8], bx: &BoxRef) -> Result<Vec<u64>, StripError> {
     let wide = &bx.kind == b"co64";
     let width = if wide { 8 } else { 4 };
     let (count, start) = entries(b, bx, width)?;
+    if count > MAX_CHUNKS {
+        return Err(StripError::Unsupported);
+    }
     (0..count)
         .map(|i| {
             let at = start + i * width;

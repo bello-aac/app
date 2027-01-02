@@ -454,6 +454,16 @@ fn mp4_many_chunks_and_mdats_stay_fast_and_are_capped() {
         strip_audio(&mp4_chunks(MAX_MP4_CHUNKS + 1, 0)),
         Err(StripError::Unsupported)
     );
+    // A table far over the cap is refused from its entry count, before
+    // anything is allocated for it: quickly, even in a debug build.
+    let huge = mp4_chunks(8 << 20, 0);
+    let started = std::time::Instant::now();
+    assert_eq!(strip_audio(&huge), Err(StripError::Unsupported));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

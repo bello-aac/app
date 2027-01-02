@@ -646,3 +646,25 @@ fn reference_properties_and_style_languages() {
         )
     );
 }
+
+#[test]
+fn elements_inside_a_style_element_go_before_ids_are_numbered() {
+    // The rect inside the style element would otherwise take id i0, then
+    // vanish with the style sheet and leave the use pointing at nothing.
+    let svg = wrap(r##"<style><rect id="b" fill="url(#a)"/></style><use xlink:href="#b"/>"##);
+    assert_eq!(cleaned(&svg), format!("<svg {NS}><use/></svg>"));
+    assert!(
+        strip(svg.as_bytes())
+            .unwrap()
+            .removed
+            .contains(&Removed::Vendor)
+    );
+    // Text around such an element is still the style sheet.
+    let svg = wrap(r#"<style>.a{fill:red}<g/>.b{fill:blue}</style><rect class="a b"/>"#);
+    assert_eq!(
+        cleaned(&svg),
+        format!(
+            "<svg {NS}><style>.c0{{fill:red}}.c1{{fill:blue}}</style><rect class=\"c0 c1\"/></svg>"
+        )
+    );
+}

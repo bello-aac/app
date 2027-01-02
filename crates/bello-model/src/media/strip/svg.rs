@@ -1108,7 +1108,11 @@ fn parse(text: &str, removed: &mut BTreeSet<Removed>) -> Result<Element, StripEr
                         return Err(StripError::Unsupported);
                     }
                 }
-                let decision = if ns == Ns::Svg {
+                // A style element holds only its style sheet's text: an
+                // element inside it goes here, before ids are numbered, so no
+                // reference can be left pointing at it.
+                let in_style = p.stack.last().is_some_and(|el| el.name == "style");
+                let decision = if ns == Ns::Svg && !in_style {
                     decide(local)
                 } else {
                     Decision::Drop(Removed::Vendor)

@@ -61,7 +61,10 @@ impl SourceKind {
     /// source: true for the family's own photos and drawings (camera, photo
     /// library, drawing) and for all audio (recordings and imported sound
     /// files alike, such as voice memos) except rendered speech, which the
-    /// app makes from the board's words. The author can change it.
+    /// app makes from the board's words. The author can change it. (If
+    /// voices built from a family member's recordings, banked or cloned,
+    /// are ever offered, speech rendered with one should default to
+    /// personal too; that needs the voice, which this doesn't see.)
     pub fn personal_by_default(self, kind: MediaKind) -> bool {
         match kind {
             MediaKind::Audio => self != SourceKind::Speech,

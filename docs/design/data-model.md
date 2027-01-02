@@ -358,7 +358,7 @@ Root containers: `meta` (`type` = 5) and `items`, a Map of Id to MediaItem.
 | 8 | `thumb` | value: Id or null | A small rendition, at most 512 pixels on its longer side, made for every image larger than that |
 | 9 | `source` | value `{kind, set, set_item, url}` | `kind`: "camera", "photo_library", "file", "drawing", "symbol_set", "bello_icons", "ai", "import", "copy", "speech" or "recording" (recorded with the device's microphone). `set` and `set_item` name a symbol set and its entry |
 | 10 | `licence` | Licence or null | Null or all-null fields mean unknown |
-| 11 | `personal` | value: bool | True for the family's photos, drawings and recordings. Set by default for camera, photo library, drawing and recording sources, and for every audio file except rendered speech (an imported voice memo or sound file is personal by default, like a recording); the author can change it |
+| 11 | `personal` | value: bool | True for the family's photos, drawings and recordings. Set by default for camera, photo library, drawing and recording sources, and for every audio file except rendered speech (an imported voice memo or sound file is personal by default, like a recording); the author can change it. If voices built from a family member's recordings (banked or cloned voices) are ever offered, speech rendered with one should default to personal too |
 | 12 | `ai` | value `{model, approved: bool}` or null | An AI image can't be published until `approved` is true. Who approved is the author of the change that set it, from history, never a stored field |
 | 13 | `alt` | LocalText (Map) | Optional description, for previews and the profile photo |
 | 14 | `derived_from` | value: Id or null | For renditions and thumbnails |
