@@ -69,14 +69,14 @@ It can't see names, roles other than the admin flag, boards, calendars, recordin
 
 | Module | Role |
 | --- | --- |
-| `wire` | Server-visible structures: log headers, access operations, wraps, envelope decoding, key ids and hashes |
-| `rules` | Genesis and append checks, as pure functions from state to state |
-| `state` | What the server tracks per space |
+| `wire` | Server-visible structures: `bello-log`'s log entries, headers, access operations, wraps, key ids and hashes, re-exported, plus envelope decoding |
+| `rules` | Genesis and append checks: `bello-log`'s pure rule functions, plus the `CreateSpace` connection signature and the mapping of each refusal to a status and detail code |
+| `state` | What the server tracks per space (`bello-log`'s types) |
 | `store` | The storage trait and its two implementations |
 | `service` | The message layer: frames, authentication, requests (synchronous, transport-independent) |
 | `net` | TLS 1.3 and WebSocket transport (tokio, rustls with ring, tokio-tungstenite), channel binding, notifications |
 
-The server decodes and hashes with the same crates clients use, because clients judge the server by what an honest server would refuse: `bello-cbor` for the CBOR profile (frames and log headers as trees within an item budget of 4096, wraps with the pull decoder), `bello-crypto::hash` for key ids, entry hashes, wraps hashes and plain SHA-256, and `bello-envelope`'s keyless `Envelope::decode` for uploaded envelopes, after which the server runs its own extra checks (wire format 11.4, type 5). The log types in `wire` (`LogHeader`, `AccessOp`, `LogEntry`, the wraps shape check) depend only on those crates and are due to move, with the rules in `rules`, into the membership log crate (encryption chunk 5).
+The server decodes and hashes with the same crates clients use, because clients judge the server by what an honest server would refuse: `bello-cbor` for the CBOR profile (frames and log headers as trees within an item budget of 4096, wraps with the pull decoder), `bello-crypto::hash` for key ids, entry hashes, wraps hashes and plain SHA-256, and `bello-envelope`'s keyless `Envelope::decode` for uploaded envelopes, after which the server runs its own extra checks (wire format 11.4, type 5). The membership log's types (`LogHeader`, `AccessOp`, `LogEntry`, the wraps shape check), the per-space state and the append rules themselves are `bello-log`'s, the crate clients use to verify the log, so a client's forgery test runs the server's own code. The rules take a `Delay` argument: the server enforces the 72-hour delay on its own clock, and clients, who can't check it, leave it out.
 
 ## Tests
 

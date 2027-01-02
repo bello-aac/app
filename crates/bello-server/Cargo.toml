@@ -24,6 +24,8 @@ path = "src/main.rs"
 bello-cbor = { path = "../bello-cbor" }
 bello-crypto = { path = "../bello-crypto" }
 bello-envelope = { path = "../bello-envelope" }
+# The membership log's wire types and append rules, shared with clients.
+bello-log = { path = "../bello-log" }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = { version = "=0.4.4", default-features = false }
 # Used by the binary's --self-signed flag for local development.
