@@ -6,6 +6,7 @@
 //!
 //! This crate implements the primitives chosen in `docs/design/encryption.md`
 //! and nothing above them: no envelopes, membership log or key hierarchy.
+//! Envelopes are in the `bello-envelope` crate.
 //!
 //! | Module | Primitive |
 //! | --- | --- |
@@ -14,6 +15,7 @@
 //! | [`stream`] | ChaCha20-Poly1305 STREAM for media, 64 KiB segments, age payload layout |
 //! | [`sign`] | Ed25519 with mandatory signature contexts, verified with `verify_strict` |
 //! | [`kdf`] | HKDF-SHA256 with the design's label registry |
+//! | [`hash`] | SHA-256 with the wire format's hash labels (key ids, entry and envelope hashes, transcripts, checksums) |
 //! | [`padding`] | Padmé padding with the design's `0x80 0x00*` format |
 //!
 //! The API is built to be hard to misuse:
@@ -30,6 +32,7 @@
 
 pub mod aead;
 mod error;
+pub mod hash;
 pub mod hpke;
 mod ids;
 pub mod kdf;
@@ -43,7 +46,7 @@ pub mod stream;
 mod test_vectors;
 
 pub use error::Error;
-pub use ids::{DocumentId, EnvelopeKind, SpaceId};
+pub use ids::{DocumentId, EntryHash, EnvelopeHash, EnvelopeKind, KeyId, SpaceId};
 pub use zeroize::Zeroizing;
 
 /// The cryptographic suite this crate implements. Its number appears in every

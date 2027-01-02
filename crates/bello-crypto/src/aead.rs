@@ -49,6 +49,12 @@ impl FreshNonce {
         Ok(Self(nonce))
     }
 
+    /// A caller-chosen nonce, only for generating known-answer vectors.
+    #[cfg(feature = "known-answer-tests")]
+    pub fn fixed_for_known_answer_tests(bytes: [u8; NONCE_LEN]) -> Self {
+        Self(bytes)
+    }
+
     /// The nonce's bytes, to be stored or sent beside the ciphertext.
     pub fn as_bytes(&self) -> &[u8; NONCE_LEN] {
         &self.0
@@ -98,6 +104,12 @@ impl AeadKey {
                 },
             )
             .map_err(|_| Error::InvalidInput)
+    }
+
+    /// The key's bytes, only for writing known-answer vectors.
+    #[cfg(feature = "known-answer-tests")]
+    pub fn bytes_for_known_answer_tests(&self) -> [u8; 32] {
+        self.0
     }
 
     pub(crate) fn from_derived(bytes: Zeroizing<[u8; 32]>) -> Self {

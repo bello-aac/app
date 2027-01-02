@@ -188,6 +188,33 @@ impl HpkePsk {
     }
 }
 
+/// Every HPKE label (wire format section 4.3), for the crate's label
+/// uniqueness test. The two `info` labels are read back from the `info`
+/// builders, so the test covers the strings actually used.
+#[cfg(test)]
+pub(crate) fn registry_labels() -> Vec<String> {
+    fn label_of(info: &[u8]) -> String {
+        let end = info.iter().position(|&b| b == 0).expect("label || 0x00");
+        String::from_utf8(info[..end].to_vec()).unwrap()
+    }
+    let wrap = WrapInfo::new(
+        &SpaceId([0; 16]),
+        0,
+        &[0; 32],
+        0,
+        &EpochKeyId([0; 32]),
+        &[0; 16],
+    );
+    let pairing = PairingInfo::new(&[0; 16]);
+    vec![
+        label_of(wrap.as_bytes()),
+        label_of(pairing.as_bytes()),
+        String::from_utf8(PAIRING_PSK_ID.to_vec()).unwrap(),
+        String::from_utf8(EXPORT_SCANNER_TO_DISPLAYER.to_vec()).unwrap(),
+        String::from_utf8(EXPORT_REPLY.to_vec()).unwrap(),
+    ]
+}
+
 /// The base-mode `info` for an epoch-key wrap (`bello/wrap/v1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrapInfo(Vec<u8>);

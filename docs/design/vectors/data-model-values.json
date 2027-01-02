@@ -1,0 +1,956 @@
+{
+ "spec": "data-model-wire-format",
+ "file_format": 1,
+ "name": "values",
+ "description": "Encodings of the data model value types and rejected encodings. Valid cases give the value as JSON and its deterministic encoding; decoding the encoding must give the value back. In JSON values, Ids are 32 lowercase hex digits, Rect and Area are [4 integers], LocalText is an object from language tag to text, enumerated values are their names, and a null field is absent; an Id case's value is value_hex. Invalid cases give an encoding and the error a strict decoder reports for that type, in the order of section 9 of the data model wire format where a case has several faults. Error codes: truncated, trailing-bytes, non-minimal, indefinite-length, forbidden-type, map-key-type, unsorted-keys, duplicate-key, too-deep, invalid-utf8, wrong-type, null, unknown-key, missing-key, wrong-length, wrong-size, empty-list, empty-structure, bad-enum, out-of-range, unsorted-collection, duplicate-collection-key, bad-text.",
+ "cases": [
+  {
+   "name": "pattern id",
+   "type": "Id",
+   "valid": true,
+   "inputs": {
+    "value_hex": "101112131415161718191a1b1c1d1e1f"
+   },
+   "outputs": {
+    "encoding_hex": "50101112131415161718191a1b1c1d1e1f",
+    "base32": "caireeyuculbogazdinryhi6d4"
+   }
+  },
+  {
+   "name": "all zero id",
+   "type": "Id",
+   "valid": true,
+   "inputs": {
+    "value_hex": "00000000000000000000000000000000"
+   },
+   "outputs": {
+    "encoding_hex": "5000000000000000000000000000000000",
+    "base32": "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "name": "one language",
+   "type": "LocalText",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "en-GB": "more"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "818265656e2d4742646d6f7265"
+   }
+  },
+  {
+   "name": "three languages, sorted by tag bytes",
+   "type": "LocalText",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "sr-Latn": "više",
+     "es": "más",
+     "en-GB": "more"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "838265656e2d4742646d6f726582626573646dc3a173826773722d4c61746e657669c5a165"
+   }
+  },
+  {
+   "name": "empty string is a value",
+   "type": "LocalText",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "en": ""
+    }
+   },
+   "outputs": {
+    "encoding_hex": "818262656e60"
+   }
+  },
+  {
+   "name": "tags with extlang, variants, extensions and private use",
+   "type": "LocalText",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "x-a": "private",
+     "en-x-a": "private use subtag",
+     "zh-yue-HK": "extlang and region",
+     "de-CH-1901": "region and variant",
+     "hy-Latn-IT-arevela": "script, region and variant",
+     "en-US-u-islamcal": "extension",
+     "es-419": "numeric region"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "87826a64652d43482d3139303172726567696f6e20616e642076617269616e748270656e2d55532d752d69736c616d63616c69657874656e73696f6e8266656e2d782d6172707269766174652075736520737562746167826665732d3431396e6e756d6572696320726567696f6e827268792d4c61746e2d49542d61726576656c61781a7363726970742c20726567696f6e20616e642076617269616e748263782d61677072697661746582697a682d7975652d484b726578746c616e6720616e6420726567696f6e"
+   }
+  },
+  {
+   "name": "top-left single cell",
+   "type": "Rect",
+   "valid": true,
+   "inputs": {
+    "value": [
+     0,
+     0,
+     1,
+     1
+    ]
+   },
+   "outputs": {
+    "encoding_hex": "8400000101"
+   }
+  },
+  {
+   "name": "span two columns",
+   "type": "Rect",
+   "valid": true,
+   "inputs": {
+    "value": [
+     3,
+     5,
+     1,
+     2
+    ]
+   },
+   "outputs": {
+    "encoding_hex": "8403050102"
+   }
+  },
+  {
+   "name": "every integer width",
+   "type": "Rect",
+   "valid": true,
+   "inputs": {
+    "value": [
+     23,
+     24,
+     256,
+     65536
+    ]
+   },
+   "outputs": {
+    "encoding_hex": "841718181901001a00010000"
+   }
+  },
+  {
+   "name": "largest values",
+   "type": "Rect",
+   "valid": true,
+   "inputs": {
+    "value": [
+     4294967295,
+     4294967295,
+     4294967295,
+     4294967295
+    ]
+   },
+   "outputs": {
+    "encoding_hex": "841affffffff1affffffff1affffffff1affffffff"
+   }
+  },
+  {
+   "name": "whole image",
+   "type": "Area",
+   "valid": true,
+   "inputs": {
+    "value": [
+     0,
+     0,
+     10000,
+     10000
+    ]
+   },
+   "outputs": {
+    "encoding_hex": "840000192710192710"
+   }
+  },
+  {
+   "name": "hotspot",
+   "type": "Area",
+   "valid": true,
+   "inputs": {
+    "value": [
+     2500,
+     1000,
+     5000,
+     7500
+    ]
+   },
+   "outputs": {
+    "encoding_hex": "841909c41903e8191388191d4c"
+   }
+  },
+  {
+   "name": "defaults",
+   "type": "ImageRef",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "media_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+     "fit": "contain",
+     "pad": 0,
+     "animate": false
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f4"
+   }
+  },
+  {
+   "name": "every field",
+   "type": "ImageRef",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "media_hex": "101112131415161718191a1b1c1d1e1f",
+     "crop": [
+      2500,
+      1000,
+      5000,
+      7500
+     ],
+     "fit": "cover",
+     "bg": 4291559679,
+     "pad": 200,
+     "animate": true
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a60150101112131415161718191a1b1c1d1e1f02841909c41903e8191388191d4c0302041affcc00ff0518c806f5"
+   }
+  },
+  {
+   "name": "spdx only",
+   "type": "Licence",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "spdx": "CC-BY-4.0"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a1016943432d42592d342e30"
+   }
+  },
+  {
+   "name": "every field",
+   "type": "Licence",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "spdx": "CC-BY-SA-4.0",
+     "text": "Attribution required.",
+     "url": "https://example.org/licence",
+     "author": "Example Symbols Project",
+     "author_url": "https://example.org"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a5016c43432d42592d53412d342e3002754174747269627574696f6e2072657175697265642e03781b68747470733a2f2f6578616d706c652e6f72672f6c6963656e636504774578616d706c652053796d626f6c732050726f6a656374057368747470733a2f2f6578616d706c652e6f7267"
+   }
+  },
+  {
+   "name": "minimal",
+   "type": "Provenance",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "kind": "starter",
+     "label": "Starter core 24"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a20103026f5374617274657220636f7265203234"
+   }
+  },
+  {
+   "name": "all-null licence is omitted (decodes with no licence)",
+   "type": "Provenance",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "kind": "import",
+     "label": "Imported board",
+     "licence": {}
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a20102026e496d706f7274656420626f617264"
+   }
+  },
+  {
+   "name": "every field",
+   "type": "Provenance",
+   "valid": true,
+   "inputs": {
+    "value": {
+     "kind": "copy",
+     "label": "Snack time",
+     "source_id": "aaaaaaaaaaaaaaaaaaaaaaaaae",
+     "licence": {
+      "spdx": "CC0-1.0"
+     },
+     "obf_id": "board-7"
+    }
+   },
+   "outputs": {
+    "encoding_hex": "a50101026a536e61636b2074696d6503781a616161616161616161616161616161616161616161616161616504a101674343302d312e300567626f6172642d37"
+   }
+  },
+  {
+   "name": "leap day",
+   "type": "CivilDate",
+   "valid": true,
+   "inputs": {
+    "value": "2028-02-29"
+   },
+   "outputs": {
+    "encoding_hex": "6a323032382d30322d3239"
+   }
+  },
+  {
+   "name": "year zero padded",
+   "type": "CivilDate",
+   "valid": true,
+   "inputs": {
+    "value": "0999-12-31"
+   },
+   "outputs": {
+    "encoding_hex": "6a303939392d31322d3331"
+   }
+  },
+  {
+   "name": "morning",
+   "type": "CivilTime",
+   "valid": true,
+   "inputs": {
+    "value": "09:05"
+   },
+   "outputs": {
+    "encoding_hex": "6530393a3035"
+   }
+  },
+  {
+   "name": "last minute",
+   "type": "CivilTime",
+   "valid": true,
+   "inputs": {
+    "value": "23:59"
+   },
+   "outputs": {
+    "encoding_hex": "6532333a3539"
+   }
+  },
+  {
+   "name": "opaque yellow",
+   "type": "Colour",
+   "valid": true,
+   "inputs": {
+    "value": 4291559679
+   },
+   "outputs": {
+    "encoding_hex": "1affcc00ff"
+   }
+  },
+  {
+   "name": "transparent black",
+   "type": "Colour",
+   "valid": true,
+   "inputs": {
+    "value": 0
+   },
+   "outputs": {
+    "encoding_hex": "00"
+   }
+  },
+  {
+   "name": "non-minimal integer",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "841800000101"
+   },
+   "error": "non-minimal"
+  },
+  {
+   "name": "non-minimal length",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "980400000101"
+   },
+   "error": "non-minimal"
+  },
+  {
+   "name": "indefinite-length array",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "9f00000101ff"
+   },
+   "error": "indefinite-length"
+  },
+  {
+   "name": "float component",
+   "type": "Area",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "840000f93c0001"
+   },
+   "error": "forbidden-type"
+  },
+  {
+   "name": "negative component",
+   "type": "Area",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8420000101"
+   },
+   "error": "forbidden-type"
+  },
+  {
+   "name": "tagged item",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "c18400000101"
+   },
+   "error": "forbidden-type"
+  },
+  {
+   "name": "truncated",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "84000001"
+   },
+   "error": "truncated"
+  },
+  {
+   "name": "trailing byte",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "840000010100"
+   },
+   "error": "trailing-bytes"
+  },
+  {
+   "name": "unsorted map keys",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a403010150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf050006f4"
+   },
+   "error": "unsorted-keys"
+  },
+  {
+   "name": "duplicate map key",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f406f5"
+   },
+   "error": "duplicate-key"
+  },
+  {
+   "name": "indefinite-length map",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "bf0150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f4ff"
+   },
+   "error": "indefinite-length"
+  },
+  {
+   "name": "text map key",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f4617801"
+   },
+   "error": "map-key-type"
+  },
+  {
+   "name": "invalid UTF-8",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818262656e62c328"
+   },
+   "error": "invalid-utf8"
+  },
+  {
+   "name": "null crop present",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf02f60301050006f4"
+   },
+   "error": "null"
+  },
+  {
+   "name": "null background present",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf030104f6050006f4"
+   },
+   "error": "null"
+  },
+  {
+   "name": "null element",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "84f6000101"
+   },
+   "error": "null"
+  },
+  {
+   "name": "null text",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818262656ef6"
+   },
+   "error": "null"
+  },
+  {
+   "name": "null field present",
+   "type": "Licence",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a201674343302d312e3002f6"
+   },
+   "error": "null"
+  },
+  {
+   "name": "key 0 added",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a500f50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f4"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "extra key 7",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a50150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050006f407f5"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "missing animate",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a30150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf03010500"
+   },
+   "error": "missing-key"
+  },
+  {
+   "name": "missing label",
+   "type": "Provenance",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a10101"
+   },
+   "error": "missing-key"
+  },
+  {
+   "name": "key 6",
+   "type": "Licence",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a201674343302d312e30066178"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "empty collection",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "80"
+   },
+   "error": "empty-list"
+  },
+  {
+   "name": "empty map (unknown licence is omitted)",
+   "type": "Licence",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a0"
+   },
+   "error": "empty-structure"
+  },
+  {
+   "name": "empty licence map",
+   "type": "Provenance",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a30101026b436f70696564207061676504a0"
+   },
+   "error": "empty-structure"
+  },
+  {
+   "name": "unsorted languages",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8282626573646dc3a1738265656e2d4742646d6f7265"
+   },
+   "error": "unsorted-collection"
+  },
+  {
+   "name": "duplicate language",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "828262656e61618262656e6162"
+   },
+   "error": "duplicate-collection-key"
+  },
+  {
+   "name": "pair of three",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818362656e61616162"
+   },
+   "error": "wrong-length"
+  },
+  {
+   "name": "CBOR map instead of pairs",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a101646d6f7265"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "non-canonical tag case",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818265656e2d6762646d6f7265"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "malformed tag",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818265656e5f4742646d6f7265"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "three elements",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "83000001"
+   },
+   "error": "wrong-length"
+  },
+  {
+   "name": "zero span",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8400000001"
+   },
+   "error": "out-of-range"
+  },
+  {
+   "name": "value above u32",
+   "type": "Rect",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "841b0000000100000000000101"
+   },
+   "error": "out-of-range"
+  },
+  {
+   "name": "component above 10000",
+   "type": "Area",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "84000019271101"
+   },
+   "error": "out-of-range"
+  },
+  {
+   "name": "pad 201",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf03010518c906f4"
+   },
+   "error": "out-of-range"
+  },
+  {
+   "name": "fit 0",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0300050006f4"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "fit 3",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0303050006f4"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "boolean as integer",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf030105000601"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "media of 15 bytes",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a4014f000102030405060708090a0b0c0d0e0301050006f4"
+   },
+   "error": "wrong-size"
+  },
+  {
+   "name": "media as base32 text",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a401781a75637132666935657577746b706b666a766b76327a6c6e6f76340301050006f4"
+   },
+   "error": "wrong-type"
+  },
+  {
+   "name": "kind 5",
+   "type": "Provenance",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a20105026178"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "17 bytes",
+   "type": "Id",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "51000102030405060708090a0b0c0d0e0f10"
+   },
+   "error": "wrong-size"
+  },
+  {
+   "name": "above 32 bits",
+   "type": "Colour",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "1b0000000100000000"
+   },
+   "error": "out-of-range"
+  },
+  {
+   "name": "not a leap year",
+   "type": "CivilDate",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "6a323032372d30322d3239"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "unpadded month",
+   "type": "CivilDate",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "69323032372d322d3031"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "hour 24",
+   "type": "CivilTime",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "6532343a3030"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-a-b-cc",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818269656e2d612d622d636364776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-GB-GB",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818268656e2d47422d474264776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-12",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818265656e2d313264776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-Latn-Latn",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826c656e2d4c61746e2d4c61746e64776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-a-bb-a-cc",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826c656e2d612d62622d612d636364776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag de-1996-1996",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826c64652d313939362d3139393664776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag i-klingon",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818269692d6b6c696e676f6e64776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag sgn-BE-FR",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "81826973676e2d42452d465264776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-x",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818264656e2d7864776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag X-a",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818263582d6164776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag zh-yue-abc-def-ghi",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "8182727a682d7975652d6162632d6465662d67686964776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "language tag en-abcd",
+   "type": "LocalText",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "818267656e2d6162636464776f7264"
+   },
+   "error": "bad-text"
+  },
+  {
+   "name": "precedence: zero-based positional keys report unknown-key",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40050a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0201040005f4"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "precedence: unknown key before a missing key",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0301050007f5"
+   },
+   "error": "unknown-key"
+  },
+  {
+   "name": "precedence: missing key 3 before bad key 5",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a30150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf0518c906f4"
+   },
+   "error": "missing-key"
+  },
+  {
+   "name": "precedence: lower key first (bad fit before bad pad)",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a40150a0a1a2a3a4a5a6a7a8a9aaabacadaeaf03090518c906f4"
+   },
+   "error": "bad-enum"
+  },
+  {
+   "name": "precedence: profile before structure",
+   "type": "ImageRef",
+   "valid": false,
+   "inputs": {
+    "encoding_hex": "a1001800"
+   },
+   "error": "non-minimal"
+  }
+ ]
+}
