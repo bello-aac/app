@@ -74,6 +74,13 @@ pub enum SignedPayload {
         /// SHA-256 of the exact `DeviceRecord` bytes inside M2 (M2 field 1).
         device_record_hash: [u8; 32],
     },
+    /// `bello/up-to-date/v1`: `SHA-256(body_bytes)` of a "check this device
+    /// is up to date" QR code (32 bytes), signed by the displaying device's
+    /// content signing key (wire format section 8.1).
+    UpToDate {
+        /// SHA-256 of the exact `UpToDateBody` bytes in the QR code.
+        body_hash: [u8; 32],
+    },
 }
 
 impl SignedPayload {
@@ -85,6 +92,7 @@ impl SignedPayload {
             SignedPayload::Connection { .. } => "bello/conn/v1",
             SignedPayload::Pairing { .. } => "bello/pairing/v1",
             SignedPayload::Invitation { .. } => "bello/invite/v1",
+            SignedPayload::UpToDate { .. } => "bello/up-to-date/v1",
         }
     }
 
@@ -127,6 +135,7 @@ impl SignedPayload {
                 m.extend_from_slice(m1_hash);
                 m.extend_from_slice(device_record_hash);
             }
+            SignedPayload::UpToDate { body_hash } => m.extend_from_slice(body_hash),
         }
         m
     }
@@ -352,6 +361,12 @@ mod tests {
                     device_record_hash: hex_array(&s["invitation"]["device_record_hash"]),
                 },
                 &s["invitation"],
+            ),
+            (
+                SignedPayload::UpToDate {
+                    body_hash: hex_array(&s["up_to_date"]["body_hash"]),
+                },
+                &s["up_to_date"],
             ),
         ];
         for (payload, expected) in cases {

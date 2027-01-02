@@ -48,10 +48,12 @@ Suite 1 is the only suite. Its number appears in every envelope, log entry and k
 | Signatures | Ed25519 (`ed25519-dalek` 3.x), verified with `verify_strict` only | `verify_strict` rejects small-order keys and non-canonical encodings. Post-quantum signatures are deferred; see [decisions](#decisions-on-earlier-open-questions). |
 | Key derivation | HKDF-SHA256 (RFC 5869) | Every derived key is listed in the [label registry](#hkdf-label-registry). |
 | Hashing | SHA-256 | One hash function across the design. Every hash that is signed, committed to or used as an identifier carries a domain label or sits inside a labelled context. |
-| Password-authenticated key exchange | CPace or SPAKE2 (RFC 9382) | Only for pairing by typed code. Choice recorded in [remaining open questions](#remaining-open-questions). |
+| Password-authenticated key exchange | CPace (draft-irtf-cfrg-cpace-21), cipher suite `CPACE-RISTR255-SHA512`, on `curve25519-dalek`'s ristretto255 | Only for pairing by typed code. See the PAKE note below and [decisions](#decisions-on-earlier-open-questions). |
 | Secret handling | `zeroize`; secrets stay inside Rust objects | Keys never cross the UniFFI boundary as bytes, because the JVM and Swift heaps can't be reliably wiped. The apps hold handles, not keys. The one exception is the plaintext of a `KeyWrapper` call, which the platform must see to wrap or unwrap it, and only for the length of that call. |
 
 **X-Wing pinning.** X-Wing is still an Internet-Draft in the Independent Submission stream, not an RFC. Suite 1 pins [draft-connolly-cfrg-xwing-kem-11](https://datatracker.ietf.org/doc/html/draft-connolly-cfrg-xwing-kem-11) (September 2026) and HPKE KEM identifier `0x647a`. The IANA HPKE registry entry for `0x647a` cites draft -06. The first implementation chunk must confirm that the chosen crate implements draft -11 exactly by running the draft's test vectors, and record the result in the crate's tests. If a later draft or RFC changes the algorithm, it becomes a new suite. X-Wing private keys are 32-byte seeds, public keys are 1216 bytes and encapsulations are 1120 bytes.
+
+**PAKE pinning.** CPace is still an Internet-Draft of the CFRG. Suite 1 pins [draft-irtf-cfrg-cpace-21](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-cpace-21) (April 2026) with group ristretto255 (RFC 9496) and SHA-512, in the initiator-responder setting. The implementation in `bello-crypto` passes the draft's ristretto255 test vectors. If a later draft changes the protocol, it becomes a new suite. The session key (ISK) is 64 bytes, above the 32-byte minimum the design sets for any PAKE session key.
 
 **Padding.** Before encryption, every envelope and log body plaintext is padded to hide its exact size: append one `0x80` byte, then `0x00` bytes up to the padded length: 256 bytes if `len + 1` is at most 256, otherwise `padme(len + 1)`. Padmé (Nikitin et al., PETS 2019) rounds a length L up by clearing its low bits: with `E = floor(log2(L))`, `S = floor(log2(E)) + 1` and `mask = 2^(E - S) - 1`, the padded length is `(L + mask) & !mask`. Overhead is at most about 12%. Unpadding strips trailing zeros, then requires and removes one `0x80`; anything else is rejected. Media files are padded the same way before segmentation.
 
@@ -90,6 +92,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`, where the payload 
 | `bello/conn/v1` | `SHA-256(server origin) \|\| space id \|\| challenge (32) \|\| TLS exporter value (32)` | Content signing key or recovery key |
 | `bello/pairing/v1` | Pairing transcript hash (32) `\|\|` space id (16), 48 bytes | Each new per-space signing key (proof of possession) |
 | `bello/invite/v1` | `SHA-256(M1) \|\| SHA-256(DeviceRecord)` (64): the hash of M1 and of the invitee's new keys | Each invitee per-space signing key (proof of possession) |
+| `bello/up-to-date/v1` | `SHA-256` of the body of a "check this device is up to date" QR code (32) | The displaying device's content signing key |
 
 KEM keys can't sign. They are bound by the authenticated pairing channel, or for invitations by being among the signed keys.
 
@@ -122,7 +125,7 @@ HPKE `info`, `psk_id` and exporter labels are in the same namespace:
 | `bello/pairing/s2d/v1` | HPKE exporter context, 32 bytes | Label only, no separator. Channel key, scanning device to displaying device |
 | `bello/pairing/reply/v1` | HPKE exporter context, 32 bytes | Label only, no separator. Channel key, displaying device to scanning device |
 
-Other labels: `bello/invite/msg/v1` (associated data for invitation messages), `bello/sas-commit/v1` (commitment to the admin's safety code nonce), `bello/invite/transcript/v1`, `bello/pairing/transcript/v1`, `bello/pairing/space/v1` (per-space hash of a pairing transcript, stored in the log), `bello/envelope-hash/v1` (envelope hash for publish ordering), `bello/kit/v1` (kit checksum), and `bello/kit-words/v1` and `bello/kit-space/v1` (checksums of the kit's printed words and space lines). The wire format defines each exactly.
+Other labels: `bello/invite/msg/v1` (associated data for invitation messages), `bello/sas-commit/v1` (commitment to the admin's safety code nonce), `bello/invite/transcript/v1`, `bello/pairing/transcript/v1`, `bello/pairing/space/v1` (per-space hash of a pairing transcript, stored in the log), `bello/pairing/code/v1` (the PAKE transcript hash of a pairing by code), `bello/pairing/cpace/v1` (the PAKE's channel identifier), `bello/envelope-hash/v1` (envelope hash for publish ordering), `bello/kit/v1` (kit checksum), and `bello/kit-words/v1` and `bello/kit-space/v1` (checksums of the kit's printed words and space lines). The wire format defines each exactly.
 
 ## Identities and keys
 
@@ -586,7 +589,7 @@ sequenceDiagram
 6. The trusted device appends an "add device" entry (or, for a device-only member, an "add device-only member" entry) per space, with a per-space hash of the transcript (so the logs of different spaces don't share a value) and a wrap of the current epoch key, and tells the new device the resulting heads.
 7. The new device joins as described in [verifying the log and joining](#verifying-the-log-and-joining), starting from the anchor.
 
-**Pairing by code**, when neither device can scan (for example a laptop and a wall panel): the displaying device shows a mailbox number and a six-digit code. The server allocates mailbox numbers, frees them after use, and lengthens them beyond three digits under load, like magic-wormhole nameplates. Both devices run a PAKE over the mailbox with the code as the password. A PAKE limits an attacker to one online guess per run (a one-in-a-million chance), and a failed run ends that mailbox, so both users see the failure. The PAKE session key, passed through HKDF (`bello/pairing/pake/v1`), becomes the HPKE PSK, and the protocol continues from step 2. A server that substitutes the public key can't complete the HPKE key schedule without the PSK.
+**Pairing by code**, when neither device can scan (for example a laptop and a wall panel): the displaying device shows a mailbox number and a six-digit code. The server allocates mailbox numbers, frees them after use, and lengthens them beyond three digits under load, like magic-wormhole nameplates. Both devices run CPace over the mailbox with the code as the password, the nameplate number in its channel identifier and the mailbox id as its session id. A PAKE limits an attacker to one online guess per run (a one-in-a-million chance), and a failed run ends that mailbox, so both users see the failure. The PAKE session key, passed through HKDF (`bello/pairing/pake/v1`) with a hash of both PAKE messages and the displaying device's ephemeral public key, becomes the HPKE PSK, and the protocol continues from step 2. A server that substitutes the public key can't complete the HPKE key schedule without the PSK. The HPKE first message doubles as key confirmation, so the run needs no extra round.
 
 ### Inviting an author
 
@@ -782,10 +785,11 @@ Chunks 1 to 3 can start once this design is accepted. Chunks 4 onwards also depe
 3. **Hiding the access list.** The visible device count and admin flags are accepted for the first release, as documented in [what the server sees](#what-the-server-sees). Self-hosting covers families who object.
 4. **Post-quantum signatures.** Ed25519 only at first. Every key field in author, device and recovery records is typed, so ML-DSA can be added through the suite version.
 5. **MLS later.** Revisit MLS when OpenMLS reaches 1.0 with a stable API and a standardised history-sharing or decentralised-MLS extension exists, or when spaces regularly exceed about 100 devices.
+6. **PAKE (chunk 8).** CPace, as `CPACE-RISTR255-SHA512` from draft-irtf-cfrg-cpace-21, implemented in `bello-crypto` on `curve25519-dalek` 5.1.1 (BSD-3-Clause, already pinned through `ed25519-dalek`) and `sha2`, and checked against the draft's ristretto255 vectors. Neither PAKE had a maintained crate that implements its current specification (January 2027): RustCrypto's `spake2` (0.4, and a 0.5 pre-release) implements the pre-RFC variant of draft-ladd-spake2-01 for compatibility with python-spake2, not RFC 9382, and has never been audited; the `cpace` crate (0.1.0, 2020) implements an early CPace draft and is unmaintained. Between writing either from its specification, CPace is the better choice: it was the CFRG's recommended balanced PAKE in its 2020 selection; it needs no fixed group elements (SPAKE2's M and N) whose discrete logarithms must be unknown; the draft has test vectors for ristretto255, while RFC 9382 has none for edwards25519; ristretto255 is a prime-order group, so there is no cofactor handling to get wrong; and its 64-byte session key is above the 32-byte minimum, where SPAKE2 with SHA-256 gives only 16 bytes. The implementation is about 200 lines over audited group arithmetic and is in the external audit's scope.
 
 ## Remaining open questions
 
-1. **PAKE and crate.** CPace (draft-irtf-cfrg-cpace) or SPAKE2 (RFC 9382) for pairing by code. Pick in chunk 8 whichever has a maintained crate under a compatible licence that passes the specification's test vectors.
+1. **PAKE and crate.** Resolved in chunk 8: CPace, see [decision 6](#decisions-on-earlier-open-questions). The number is kept so references to the items below stay valid.
 2. **Communicator-written data.** Whether the communicator's own devices need a writable kind (for example usage history or favourites). Version 1 makes device-only members read-only; a new kind can be added with its own permission.
 3. **Kit word list.** Confirm the licence of the 2048-word list used for the seed words in chunk 10.
 4. **Push relay.** When to build a push relay that removes push-token linking between spaces.
@@ -798,7 +802,8 @@ Chunks 1 to 3 can start once this design is accepted. Chunks 4 onwards also depe
 - RFC 8949 (CBOR, section 4.2.1 deterministic encoding) and RFC 8610 (CDDL).
 - RFC 8032 (Ed25519) and RFC 5869 (HKDF).
 - RFC 9266, channel bindings for TLS 1.3 (`tls-exporter`).
-- RFC 9382 (SPAKE2) and draft-irtf-cfrg-cpace (CPace).
+- [draft-irtf-cfrg-cpace-21](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-cpace-21), CPace (the PAKE), and RFC 9382 (SPAKE2, considered).
+- RFC 9496, the ristretto255 and decaf448 groups.
 - RFC 9576 to 9578, Privacy Pass.
 - Hoang, Reyhanitabar, Rogaway and Vizár, "Online Authenticated-Encryption and its Nonce-Reuse Misuse-Resistance", CRYPTO 2015 (STREAM).
 - Nikitin et al., "Reducing Metadata Leakage from Encrypted Files and Communication with PURBs", PETS 2019 (Padmé).

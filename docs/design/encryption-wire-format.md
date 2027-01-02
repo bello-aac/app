@@ -9,7 +9,7 @@ summary: Normative byte-level specification of every structure, label and protoc
 
 This document is **normative**. It is the byte-level companion to [Encryption and key management](encryption.md) (chunk 2 of that design). `encryption.md` governs intent, security properties and behaviour; this document governs bytes. Where the two disagree on bytes, this document wins once accepted; where it disagrees on intent, the disagreement is a bug to be fixed here. Points where the design itself is inconsistent or silent are listed in [discrepancies with encryption.md](#14-discrepancies-with-encryptionmd) and [details this specification fixes](#15-details-this-specification-fixes), for review.
 
-An implementer in any language should be able to produce interoperable bytes from this document, RFC 8949, RFC 9180, RFC 8032, RFC 5869, RFC 8439, draft-irtf-cfrg-xchacha and draft-connolly-cfrg-xwing-kem-11 alone.
+An implementer in any language should be able to produce interoperable bytes from this document, RFC 8949, RFC 9180, RFC 8032, RFC 5869, RFC 8439, draft-irtf-cfrg-xchacha, draft-connolly-cfrg-xwing-kem-11, draft-irtf-cfrg-cpace-21 and RFC 9496 alone.
 
 ## Contents
 
@@ -178,6 +178,7 @@ The mailbox origin of an invitation link (section 9.1) is formed from the link's
 | ChaCha20-Poly1305 | RFC 8439, 32-byte key, 12-byte nonce, 16-byte tag appended. Used by HPKE, pairing channel messages and media STREAM. |
 | HKDF | HKDF-SHA256, RFC 5869. |
 | Hash | SHA-256. |
+| PAKE | CPace, draft-irtf-cfrg-cpace-21, cipher suite `CPACE-RISTR255-SHA512`: group ristretto255 (RFC 9496), hash SHA-512, initiator-responder setting. Only for pairing by code (section 8.7). The session key (ISK) is 64 bytes. |
 
 ### 3.1 Padding
 
@@ -210,6 +211,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/conn/v1` | `H(origin) \|\| space id \|\| challenge \|\| exporter` (32 + 16 + 32 + 32 = 112) | Content signing key or recovery key | 11.3 |
 | `bello/pairing/v1` | Pairing transcript hash \|\| space id (32 + 16 = 48) | Each new per-space signing key | 8.6 |
 | `bello/invite/v1` | `H(M1) \|\| H(M2 field 1)` (64) | Each new per-space signing key of the invitee | 9.5; see [D3](#14-discrepancies-with-encryptionmd) |
+| `bello/up-to-date/v1` | `H(body_bytes)` of an `UpToDateQr` (32) | The displaying device's content signing key | 8.1; new |
 
 ### 4.2 HKDF labels
 
@@ -251,6 +253,7 @@ Every Ed25519 signature is over `context || 0x00 || payload`. Payloads are fixed
 | `bello/invite/transcript/v1` | `H(label \|\| 0x00 \|\| H(M1) \|\| H(M2) \|\| nonce (32))` | 9.5 |
 | `bello/pairing/transcript/v1` | `H(label \|\| 0x00 \|\| rendezvous id \|\| H(pairing public key) \|\| enc (1120) \|\| H(P1 ciphertext))` | 8.6 |
 | `bello/pairing/space/v1` | `H(label \|\| 0x00 \|\| pairing transcript hash \|\| space id)`, stored in the log per space | 8.6; new |
+| `bello/pairing/code/v1` | `H(label \|\| 0x00 \|\| mailbox id (16) \|\| u64(nameplate number) \|\| H(slot 0 content) \|\| H(slot 1 content))`, the PAKE transcript hash of a pairing by code | 8.7; new |
 | `bello/kit/v1` | `H(label \|\| 0x00 \|\| kit_bytes)[0..4]` | 10.1 |
 | `bello/envelope-hash/v1` | `H(label \|\| 0x00 \|\| envelope_bytes)` | 6.3; new, see [D6](#14-discrepancies-with-encryptionmd) |
 | `bello/kit-words/v1` | `H(label \|\| 0x00 \|\| seed)[0]` | 10.2; new |
@@ -288,6 +291,12 @@ These never leave the device and never reach the server. They are listed so no o
 `u8(version = 1) || space id (16) || u8(flags) || blob(content signing) || blob(KEM) || [blob(log signing)]`
 
 `blob(x)` is `u32(len(x)) || x`, big-endian, with `1 <= len(x) <= 4096`. Flag bit `0x01` means the log signing blob is present; other bits must be zero, and no bytes may follow the last blob. Each blob is what the platform `KeyWrapper` returned for a `bello/keyblob/v1` plaintext, and starts with the wrapping key id. Version 1 implies the wrapping key names `bello.device.v1` (content signing and KEM blobs) and `bello.admin.v1` (log signing blob); using a new key name needs a new record version. The record is not authenticated as a whole: the space id in it is confirmed only when a blob unwraps, because each blob binds its space id.
+
+### 4.7 PAKE inputs
+
+| Label | Use | Exact bytes |
+| --- | --- | --- |
+| `bello/pairing/cpace/v1` | CPace channel identifier `CI` for pairing by code (section 8.7) | `label \|\| 0x00 \|\| u64(nameplate number)` (31 bytes) |
 
 ## 5. Membership log
 
@@ -652,7 +661,7 @@ QrPayload = PairingQr / KitQr / InviteConfirmQr / UpToDateQr
 PairingQr       = [1, PairingQrBody]
 KitQr           = [2, kit_bytes: bstr, checksum: bstr .size 4]      ; section 10.1
 InviteConfirmQr = [3, InviteConfirmBody]                            ; section 9.6
-UpToDateQr      = [4, UpToDateBody]                                 ; "check this device is up to date"
+UpToDateQr      = [4, body_bytes: bstr, signature: bstr .size 64]   ; "check this device is up to date"
 
 UpToDateBody = {
   1: space-id,
@@ -664,7 +673,9 @@ UpToDateBody = {
 }
 ```
 
-The scanning device compares heads and digests (encryption.md, receiving epoch keys, rule 7). It uses a body to confirm its own join only if field 6 is 1 and fields 3 and 4 equal its own verified head. The fields are not authenticated beyond the in-person scan, which is the channel. Chunk 8 (pairing) builds and reads this QR.
+`body_bytes` is `enc(UpToDateBody)`, and `signature` is `Ed25519-Sign(content signing key of the device in field 2, "bello/up-to-date/v1" || 0x00 || H(body_bytes))`. The scanning device decodes the body strictly, checks that field 1 is the space it is checking, that field 2 names a member device in its own verified log at its head (an author device or a device-only member; not the recovery key, not a removed device), and that the signature verifies (`verify_strict`) with that device's content signing key from the log. It refuses the scan otherwise. It then compares heads and digests (encryption.md, receiving epoch keys, rule 7). It uses a body to confirm its own join only if field 6 is 1 and fields 3 and 4 equal its own verified head.
+
+The in-person scan is the channel; the signature adds that the body really comes from the member device it names. Without it, a member who misled the joining device (a malicious adder) could show a scan naming another member's device, so the app could not tell the user that the confirming device belongs to the adder (encryption.md, rule 7). The signature is checked against the key in the scanner's own log, so it proves nothing to a device that has no verified log, and a device can't be confirmed by a device its log doesn't know. A replayed QR from the same device at the same head says the same thing again, so the body needs no nonce. Chunk 8 (pairing) builds and reads this QR.
 
 ```cddl
 PairingQrBody = {
@@ -776,7 +787,7 @@ space_transcript   = H("bello/pairing/space/v1" || 0x00 || pairing_transcript ||
 
 ### 8.7 Pairing by code
 
-The PAKE (CPace or SPAKE2) is chosen in chunk 8. This section fixes where its messages go; the PAKE's own encodings and its transcript are added to this document in chunk 8.
+The PAKE is CPace (draft-irtf-cfrg-cpace-21), cipher suite `CPACE-RISTR255-SHA512`, in the initiator-responder setting. The displaying device (the one showing the code) is the initiator A; the device the code is typed into is the responder B.
 
 1. The displaying device sends `NameplateAllocate` (section 11.6) and receives a nameplate number and a mailbox id. It shows the number and a six-digit code drawn uniformly from `000000` to `999999`.
 2. The other device sends `NameplateClaim` with the typed number and receives the same mailbox id. The server frees the number.
@@ -785,21 +796,36 @@ The PAKE (CPace or SPAKE2) is chosen in chunk 8. This section fixes where its me
 | Slot | Writer | Content |
 | --- | --- | --- |
 | 0 | Displaying device | `enc(CodeOffer)` |
-| 1 | Other device | PAKE message B (bstr as defined by the chosen PAKE) |
+| 1 | Other device | `Yb`, the 32 raw bytes of CPace's message from B (no CBOR) |
 | 2 | Other device | `enc(PairingFirst)`, as in 8.3 |
 | 3, 4, 5 | As `Offer`, `Keys`, `Result` in 8.2 | Channel messages |
+| next free | Either | Channel message: `Abort` |
 
 ```cddl
 CodeOffer = {
   1: 1,                      ; suite
   2: 1 / 2,                  ; role of the displaying device
-  3: bstr,                   ; PAKE message A
-  4: TypedKey,               ; ephemeral X-Wing public key
+  3: bstr .size 32,          ; Ya, CPace's message from A
+  4: TypedKey,               ; ephemeral X-Wing public key (alg 2)
 }
 ```
 
-4. The PAKE password is the six ASCII digits. The PAKE transcript hash MUST cover both PAKE messages, the mailbox id, the nameplate number and the X-Wing public key in slot 0; its exact formula is defined with the PAKE in chunk 8. The device that typed the code plays the scanning device's role throughout: it writes `PairingFirst`, and its channel messages use `k_s2d`.
-5. `psk = HKDF(PAKE session key, empty, "bello/pairing/pake/v1" || 0x00 || PAKE transcript hash, 32)`. The protocol continues as in 8.3 with this PSK, with `H(public key)` taken over the key in slot 0. A failed decryption of slot 2 ends the run and the displaying device closes the mailbox. If the chosen PAKE needs explicit key confirmation messages, chunk 8 inserts slots after slot 1 and renumbers.
+4. CPace's inputs:
+
+| Input | Value |
+| --- | --- |
+| PRS (password) | The six ASCII digits of the code (6 bytes, `0x30` to `0x39`) |
+| CI (channel identifier) | `"bello/pairing/cpace/v1" \|\| 0x00 \|\| u64(nameplate number)` (section 4.7) |
+| sid (session id) | The mailbox id (16 bytes) |
+| ADa, ADb | Empty |
+
+   With these inputs the draft's definitions give: `g = element_derivation(SHA-512(generator_string("CPaceRistretto255", PRS, CI, sid, 128)))`; `Ya = encode(ya * g)` and `Yb = encode(yb * g)` for scalars sampled as the draft recommends (32 random bytes with the bits above bit 251 cleared, read little-endian); `K = scalar_mult_vfy(y, Y)`, where a received element that fails to decode, or gives the neutral element, aborts the run; and `ISK = SHA-512(lv_cat("CPaceRistretto255_ISK", sid, K) || lv_cat(Ya, ADa) || lv_cat(Yb, ADb))`, 64 bytes. `K` is never used for anything else.
+
+5. The PAKE transcript hash is `pake_transcript = H("bello/pairing/code/v1" || 0x00 || mailbox id || u64(nameplate number) || H(slot 0) || H(slot 1))` over the slot contents as posted, so it covers both PAKE messages, the displaying device's role and the X-Wing public key in slot 0. The PSK is `psk = HKDF(ISK, empty, "bello/pairing/pake/v1" || 0x00 || pake_transcript, 32)`. A PAKE session key must be at least 32 bytes; CPace's ISK is 64.
+6. The typing device plays the scanning device's role throughout: it checks that `CodeOffer` field 4 is an X-Wing key, writes `PairingFirst` in slot 2 with `pkR` = that key and this PSK, and its channel messages use `k_s2d`. The protocol continues as in 8.3 to 8.6, with `H(public key)` taken over the key in slot 0. Its `Hello` field 1 MUST differ from `CodeOffer` field 2.
+7. There is no separate key confirmation round. The HPKE first message in slot 2 confirms B's key to A, because it opens only under the same PSK, and the first channel message from A confirms A's key to B. If slot 2 doesn't open, the displaying device ends the run and closes the mailbox, and the typing device sees the mailbox closed; both show that pairing failed. Neither device retries within a run: a new attempt uses a new nameplate, mailbox and code.
+
+CPace limits an attacker to one guess of the code per run: a device that plays either side with a wrong guess derives a different ISK, and so a different PSK, and learns nothing that lets it test another guess offline. So a guess succeeds with probability one in a million, and a failed guess ends the run visibly.
 
 Nameplate numbers are short, so someone who claims numbers at random (within the per-IP rate limit) can take a nameplate before the intended device does. That disrupts one pairing attempt, which the users see and retry; it doesn't break pairing, because the claimer doesn't know the six-digit code and gets one PAKE guess per run.
 
@@ -1193,6 +1219,8 @@ The design is silent on these. They are choices made here, for review; none chan
 - **Key caps:** at most 199 admin, member and device keys plus one recovery key per space, so a new epoch always fits in one entry.
 - **Body field numbering, record structures and entry type numbers** (sections 5.6 to 5.8), including the key history link carrying the previous valid epoch number with the key.
 - **Pairing message layout:** the `Hello`, `Offer`, `Keys`, `Result` and `Abort` messages, slot numbers, channel nonces (`0x00000000 || u64 counter`) and associated data (rendezvous id). "SHA-256 of the first message" in the pairing transcript is taken over the HPKE ciphertext of slot 1. Signatures cover the transcript and the space id, and the log stores a per-space hash of the two (`bello/pairing/space/v1`), so one pairing run does not link spaces in their logs. A new device that shows the QR uses its default mailbox origin.
+- **Pairing by code, fixed in chunk 8** (section 8.7): CPace's cipher suite (`CPACE-RISTR255-SHA512`) and setting (initiator-responder, the displaying device as initiator); its inputs (the code's six ASCII digits as PRS, a labelled nameplate number as CI, the mailbox id as sid, empty ADa and ADb); `Yb` carried raw in slot 1; the PAKE transcript hash over both slots as posted, the mailbox id and the nameplate number (`bello/pairing/code/v1`); and no key confirmation slots, because the HPKE first message and the first channel message confirm the keys. A PAKE session key must be at least 32 bytes; CPace's is 64.
+- **Signed up-to-date scan** (section 8.1, following review item F3 of chunk 6): the "check this device is up to date" QR code carries its body as bytes and a `bello/up-to-date/v1` signature by the displaying device's content signing key, checked against the key in the scanning device's own log, so the app can tell whether the confirming device belongs to the author whose device added the joining one.
 - **Invitation encodings:** `H(M1)` and `H(M2)` are over plaintext encodings; messages use mailbox slots 1 to 3; the invitation mailbox is served at the origin formed from the link's scheme, host and port, so the invite host is a sync server (or a front end for its mailbox endpoint). The in-person confirmation QR (section 9.6) carries the full transcript hash.
 - **Kit text fallback checksums** with the new labels `bello/kit-words/v1` and `bello/kit-space/v1`, and the 55-character base32 space line.
 - **Time** as unsigned seconds since the Unix epoch, used for end dates, expiry and kit creation.

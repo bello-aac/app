@@ -11,10 +11,14 @@ Cryptographic primitives for Bello AAC, suite 1, as chosen in [the encryption de
 | `kdf` | HKDF-SHA256 with one typed function per row of the design's label registry. |
 | `hash` | SHA-256 with one typed function per row of the wire format's hash label registry (section 4.4): key ids, entry, wraps and envelope hashes, transcripts, kit checksums, CRDT peer ids, render keys, link ids and state hashes. Plain `sha256` only for the formulas that specify an unlabelled hash (D1). |
 | `padding` | Padmé padding in the design's format (`0x80` then zeros, 256-byte minimum). |
+| `pake` | CPace (draft-irtf-cfrg-cpace-21, `CPACE-RISTR255-SHA512`, initiator-responder) for pairing by code: `CpaceInitiator` for the device showing the code, `cpace_respond` for the device it is typed into, with Bello's inputs fixed (wire format section 8.7). The 64-byte session key feeds only `kdf::pairing_psk`. |
+| `channel` | The pairing channel (wire format section 8.4): `PairingChannel` seals and opens ChaCha20-Poly1305 messages under the exported channel keys, owning both direction counters (nonce `0x00000000 || u64(counter)`, associated data the rendezvous id), so callers can't choose, reuse or reorder nonces. |
 
 ## Misuse resistance
 
 - Callers never pass label or context strings. HKDF labels and hash labels are private enums behind one function per registry row; HPKE `info` comes from `WrapInfo` or `PairingInfo`; the PSK id and exporter contexts are fixed inside the pairing functions; signature contexts are a `SignedPayload` enum.
+- The pairing channel owns its counters: there is no way to seal under a chosen nonce, a message that fails to open doesn't advance the receiving counter, and a replayed, reordered or reflected message fails.
+- CPace's secret scalar is consumed by `CpaceInitiator::finish`, so it can't be used twice, and zeroizes on drop; the shared point `K` never leaves the module. `PairingCode` zeroizes and has a redacting `Debug`.
 - The HPKE mode follows from the use: a wrap can't be made in PSK mode or pairing run without the PSK, associated data is always empty, and each call seals or opens exactly one message.
 - Inputs are typed: `SpaceId` and `DocumentId` are distinct types, envelope kinds are an enum, and fixed-length fields are arrays.
 - XChaCha20-Poly1305 nonces come from `FreshNonce::generate`, which the caller can read (to put it in a header) but `seal` consumes.
@@ -47,6 +51,17 @@ X-Wing public keys are checked when parsed: `KemPublicKey::from_bytes` runs the 
 
 X-Wing private keys are the draft's 32-byte seeds. `KemPrivateKey::public_key` uses `GenerateKeyPairDerand`; this crate never uses HPKE's `DeriveKeyPair`, so the difference between draft -11 section 5.6 and draft-ietf-hpke-pq there doesn't affect Bello.
 
+## Choice of PAKE
+
+**CPace, implemented here on `curve25519-dalek`.** The design left the choice between CPace (draft-irtf-cfrg-cpace) and SPAKE2 (RFC 9382) to chunk 8, preferring a maintained crate that passes the specification's vectors. Neither has one (crates.io, January 2027):
+
+| Crate | Status |
+| --- | --- |
+| `spake2` 0.4.0 (RustCrypto PAKEs; 0.5.0-pre.0) | Implements SPAKE2 as in draft-ladd-spake2-01 for compatibility with python-spake2 and magic-wormhole, not RFC 9382. Its README says it has never been audited. |
+| `cpace` 0.1.0 | Implements an early CPace draft; last released 2020. |
+
+Writing one from its specification, CPace wins: no fixed group elements (SPAKE2's M and N), prime-order ristretto255 so no cofactor handling, upstream test vectors for ristretto255 (RFC 9382 has none for edwards25519), and a 64-byte session key. `src/pake.rs` is about 200 lines over `curve25519-dalek`'s ristretto255, including its RFC 9496 element derivation, and passes the draft's appendix B.3 vectors (`pake::tests::draft_ristretto255_vectors`), including the invalid-point cases that must abort.
+
 ## Dependencies and licences
 
 Versions are pinned exactly (`=x.y.z`) so that any change to the cryptography is a deliberate upgrade that re-runs the known-answer tests.
@@ -59,9 +74,10 @@ Versions are pinned exactly (`=x.y.z`) so that any change to the cryptography is
 | `libcrux-*` (via `hpke-rs-libcrux`) | 0.0.4 to 0.0.13, pinned exactly upstream | Apache-2.0 | X-Wing, ML-KEM-768, X25519, SHA-3, HKDF, ChaCha20-Poly1305 inside HPKE |
 | `chacha20poly1305` | 0.11.0 | MIT or Apache-2.0 | XChaCha20-Poly1305 and STREAM segments |
 | `ed25519-dalek` | 3.0.0 | BSD-3-Clause | Ed25519 |
+| `curve25519-dalek` | 5.1.1 | BSD-3-Clause | ristretto255 for CPace (the version `ed25519-dalek` 3.0.0 uses) |
 | `hkdf` | 0.13.0 | MIT or Apache-2.0 | HKDF-SHA256 |
 | `hmac` | 0.13.0 | MIT or Apache-2.0 | Direct dependency only to enable its `zeroize` feature |
-| `sha2` | 0.11.3 | MIT or Apache-2.0 | SHA-256 for HKDF, with `zeroize` |
+| `sha2` | 0.11.3 | MIT or Apache-2.0 | SHA-256 for HKDF, SHA-512 for CPace, with `zeroize` |
 | `libcrux-ml-kem` | 0.0.13 | Apache-2.0 | ML-KEM-768 public key check (the version `hpke-rs-libcrux` pins) |
 | `getrandom` | 0.4.4 | MIT or Apache-2.0 | Operating system randomness |
 | `subtle` | 2.6.1 | BSD-3-Clause | Constant-time comparison |
@@ -85,6 +101,7 @@ Vector files are in [`tests/vectors`](tests/vectors). Each JSON file has a `sour
 | `rfc8032-ed25519.json` | RFC 8032 section 7.1 (TEST 1, 2, 3, 1024, SHA(abc)) | `sign::tests::rfc8032_known_answer` |
 | `ed25519-speccheck.json` | The 12 cases of Chalkias, Garillot and Nikolaenko, "Taming the many EdDSAs", from [novifinancial/ed25519-speccheck@5e4bfc4](https://github.com/novifinancial/ed25519-speccheck/blob/5e4bfc4542293286e9ad3cb2b805badee00503de/cases.json) (Apache-2.0) | `sign::tests::speccheck_cases_are_all_rejected`: `verify_strict` alone matches the project's published `ed25519-dalek` strict results, and Bello rejects all 12, at the stage the key's order predicts |
 | `rfc5869-hkdf-sha256.json` | RFC 5869 appendix A.1 to A.3 | `kdf::tests::rfc5869_known_answer` |
+| `cpace-draft-21-ristretto255.json` | draft-irtf-cfrg-cpace-21 appendix B.3 (ristretto255, SHA-512): generator string and generator, both messages, `K`, the initiator-responder ISK, and the valid and invalid `scalar_mult_vfy` cases of B.3.10 and B.3.11, transcribed from the draft's text by script | `pake::tests::draft_ristretto255_vectors` |
 | `bello-labels.json` | Generated by [`generate_bello_vectors.py`](tests/vectors/generate_bello_vectors.py), an independent Python (standard library only) implementation of the design's HKDF registry, HPKE labels, signature contexts, hash labels, safety code and padding, with invented inputs | `kdf`, `hash`, `hpke`, `sign` and `padding` unit tests |
 
 `sign::tests::ed25519_key_vectors` also writes the cross-language file [`docs/design/vectors/ed25519-keys.json`](../../docs/design/vectors/ed25519-keys.json) (accepted and rejected public key encodings, with the rule each breaks), which `docs/design/vectors/check_vectors.py` checks independently.
@@ -104,8 +121,8 @@ Labels, payloads and formats follow [the wire format](../../docs/design/encrypti
 - The safety code reads the 8-byte HKDF output as a big-endian u64, mod 10^6, shown with leading zeros.
 - Ed25519 public keys must be the canonical encoding of a point in the prime-order subgroup (sections 2.1 and 3). `verify_strict` alone rejects wholly small-order keys but accepts non-canonical `y` and mixed-order keys; because key ids hash the raw key bytes, accepting those would let one point have two key ids.
 
-One choice here goes beyond the wire format and should be recorded there in chunk 8: a PAKE session key must be at least 32 bytes.
+- A PAKE session key must be at least 32 bytes (`kdf::PAKE_SESSION_KEY_MIN_LEN`, section 8.7); CPace's is 64.
 
 ## Features
 
-`known-answer-tests` exposes `FreshNonce::fixed_for_known_answer_tests` and `AeadKey::bytes_for_known_answer_tests`, so other crates' tests can generate reproducible vectors. It defeats nonce misuse resistance, so only dev-dependencies enable it, and CI fails if `bello-ffi`'s normal build ends up with it.
+`known-answer-tests` exposes `FreshNonce::fixed_for_known_answer_tests`, `AeadKey::bytes_for_known_answer_tests`, `hpke::pairing_seal_with_seed_for_known_answer_tests` (a fixed X-Wing encapsulation seed), `ChannelKey::bytes_for_known_answer_tests`, and fixed CPace scalars (`CpaceInitiator::start_with_scalar_for_known_answer_tests`, `pake::cpace_respond_with_scalar_for_known_answer_tests`), so other crates' tests can generate reproducible vectors. It defeats nonce misuse resistance, so only dev-dependencies enable it, and CI fails if `bello-ffi`'s normal build ends up with it.
