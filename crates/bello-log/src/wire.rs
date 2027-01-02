@@ -169,7 +169,7 @@ pub fn write_signing_key(w: &mut Writer, key: &[u8; 32]) {
 }
 
 /// `[seq, entry_hash]` of the entry holding a proposal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProposalRef {
     /// Log position of the proposing entry.
     pub seq: u64,
@@ -178,6 +178,11 @@ pub struct ProposalRef {
 }
 
 impl ProposalRef {
+    /// Decodes `[seq, entry_hash]`.
+    pub fn from_value(v: Value) -> Result<Self, WireError> {
+        Self::decode(v)
+    }
+
     fn decode(v: Value) -> Result<Self, WireError> {
         let mut items = v.into_array_n(2)?.into_iter();
         let seq = next(&mut items)?.into_uint()?;

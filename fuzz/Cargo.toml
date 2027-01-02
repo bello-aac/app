@@ -51,6 +51,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "log_body_decode"
+path = "fuzz_targets/log_body_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_append"
+path = "fuzz_targets/log_append.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "media_strip"
 path = "fuzz_targets/media_strip.rs"
 test = false
