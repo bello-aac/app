@@ -410,7 +410,8 @@ pub struct Page {
     pub zones: BTreeMap<Id, ZonePlacement>,
     /// Cells.
     pub cells: BTreeMap<Id, Cell>,
-    /// The library link the page was adopted from (set by chunk D11).
+    /// The library link the page was adopted from (set by chunk D11). Draft
+    /// only.
     pub link: Option<Id>,
     /// Everything a person edits.
     pub content: PageContent,
@@ -482,7 +483,7 @@ pub struct Board {
     pub colour_scheme: ColourScheme,
     /// Where the board goes after a selection.
     pub auto_return: AutoReturn,
-    /// The authors' page list; not shown to the communicator.
+    /// The authors' page list. Draft only.
     pub page_order: Vec<Id>,
     /// Custom colour schemes.
     pub schemes: BTreeMap<Id, CustomScheme>,
@@ -545,7 +546,7 @@ pub struct Vocabulary {
     pub pages: BTreeMap<Id, Page>,
     /// Zones.
     pub zones: BTreeMap<Id, Zone>,
-    /// Ids of the library links (chunk D11 builds their content).
+    /// Ids of the library links (chunk D11 builds their content). Draft only.
     pub links: BTreeSet<Id>,
 }
 
