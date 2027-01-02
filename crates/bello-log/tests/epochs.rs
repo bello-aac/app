@@ -287,13 +287,81 @@ fn a_joining_device_passes_over_an_epoch_a_no_op_started() {
             .count(),
         1
     );
-    // Its user compares the verdict digest with the admin's device: they
-    // match, and the device acts as a member.
-    let digest = net.node("admin").log.verdict_digest().unwrap();
+    // A second device joins the same way. Two devices that both need
+    // confirmation can't confirm each other.
+    let other = Dev::author();
+    net.act("admin", add_author(random(), Role::Viewer, &other));
+    net.join_unconfirmed("other", other);
+    let other_scan = net.scan("other");
+    assert!(!other_scan.joined);
     let n = net.node_mut("newcomer");
-    n.keyring.confirm_join(&n.log, &digest).unwrap();
+    assert_eq!(
+        n.keyring.confirm_join(&n.log, &other_scan),
+        Err(ConfirmError::ConfirmerNotJoined)
+    );
+    // A scan from another head asks for a sync and a new scan.
+    let stale = net.scan("admin");
+    net.act("admin", LogBody::new(EntryType::Rotate));
+    let n = net.node_mut("newcomer");
+    assert_eq!(
+        n.keyring.confirm_join(&n.log, &stale),
+        Err(ConfirmError::DifferentHead)
+    );
+    // Its user compares with the admin's device at the same head: the
+    // digests match, and the device acts as a member. The admin's author
+    // added it, which the app warns about.
+    let scan = net.scan("admin");
+    let n = net.node_mut("newcomer");
+    let confirmed = n.keyring.confirm_join(&n.log, &scan).unwrap();
+    assert!(confirmed.by_adder);
+    assert_eq!(n.keyring.confirmation(), Some(confirmed.record));
     assert_eq!(n.keyring.join_state(&n.log), JoinState::Joined);
     assert!(n.keyring.sealing_key(&n.log).is_some());
+    // Now joined, it can vouch for the other device.
+    let scan = net.scan("newcomer");
+    assert!(scan.joined);
+    let o = net.node_mut("other");
+    assert!(!o.keyring.confirm_join(&o.log, &scan).unwrap().by_adder);
+
+    // After a restart the device rebuilds its keyring, verifies the log
+    // again and re-confirms against its stored record, without a scan.
+    let stored = confirmed.record;
+    let newcomer_dev = &net.node("newcomer").dev;
+    let served: Vec<LogEntry> = net.world.served.iter().map(|(e, _)| e.clone()).collect();
+    let mut keyring = Keyring::new(net.world.space, newcomer_dev.kem_id());
+    keyring.join(&served, &newcomer_dev.kem_private).unwrap();
+    let mut log = MembershipLog::new(net.world.space);
+    for (e, t) in &net.world.served {
+        let arrival = Arrival {
+            received_at: *t,
+            local_time: None,
+        };
+        keyring
+            .append(&mut log, e.clone(), arrival, &newcomer_dev.kem_private)
+            .unwrap();
+    }
+    assert!(matches!(
+        keyring.join_state(&log),
+        JoinState::NeedsConfirmation { .. }
+    ));
+    let forged = bello_log::epochs::JoinRecord {
+        digest: [7; 32],
+        ..stored
+    };
+    assert_eq!(
+        keyring.confirm_with_record(&log, &forged),
+        Err(ConfirmError::Mismatch)
+    );
+    let too_early = bello_log::epochs::JoinRecord {
+        head_seq: seq - 1,
+        digest: log.verdict_digest_at(seq - 1).unwrap(),
+    };
+    assert_eq!(
+        keyring.confirm_with_record(&log, &too_early),
+        Err(ConfirmError::NotCovered)
+    );
+    keyring.confirm_with_record(&log, &stored).unwrap();
+    assert_eq!(keyring.join_state(&log), JoinState::Joined);
     let n = net.node("newcomer");
     assert_eq!(
         n.log.entries()[seq as usize].status,
@@ -962,10 +1030,11 @@ fn a_chain_that_skips_a_valid_epoch_misleads_a_joiner_until_it_confirms() {
     );
     // Comparing with an honest member's device exposes it: the digests
     // differ, and the device stays unconfirmed.
-    let digest = honest.verdict_digest().unwrap();
-    assert_ne!(log.verdict_digest().unwrap(), digest);
+    let scan = net.scan("admin");
+    assert_eq!(log.head(), Some((scan.head_seq, scan.head_hash)));
+    assert_ne!(log.verdict_digest().unwrap(), scan.digest);
     assert_eq!(
-        keyring.confirm_join(&log, &digest),
+        keyring.confirm_join(&log, &scan),
         Err(ConfirmError::Mismatch)
     );
     assert!(keyring.sealing_key(&log).is_none());
@@ -1242,7 +1311,7 @@ fn run_epochs(steps: Vec<(u8, u8)>) {
         }
 
         // Every member verified the whole log, agrees with the reference
-        // client, and holds a key for every valid epoch up to the current
+        // client (membership and verdict digest), and holds a key for every valid epoch up to the current
         // one; sealing works whenever an epoch with a trusted key is in
         // effect.
         let reference = net.world.client.membership().clone();
@@ -1258,6 +1327,11 @@ fn run_epochs(steps: Vec<(u8, u8)>) {
             let node = net.node(n);
             assert_eq!(node.log.len(), net.world.served.len() as u64, "{n}");
             assert_eq!(node.log.membership(), &reference, "{n}");
+            assert_eq!(
+                node.log.verdict_digest(),
+                net.world.client.verdict_digest(),
+                "{n}"
+            );
             let usable = node.keyring.envelope_keys(&node.log);
             for e in &valid_epochs {
                 assert!(usable.epoch_key(*e).is_some(), "{n} epoch {e}");
@@ -1310,4 +1384,125 @@ proptest! {
     ) {
         run_epochs(steps);
     }
+}
+
+/// A fresh device joining with only its keyring and the served log.
+fn join_alone(
+    net: &Net,
+    recipient: KeyId,
+    kem: &bello_crypto::hpke::KemPrivateKey,
+) -> (Keyring, MembershipLog) {
+    let served: Vec<LogEntry> = net.world.served.iter().map(|(e, _)| e.clone()).collect();
+    let mut keyring = Keyring::new(net.world.space, recipient);
+    keyring.join(&served, kem).unwrap();
+    let mut log = MembershipLog::new(net.world.space);
+    for (e, t) in &net.world.served {
+        let arrival = Arrival {
+            received_at: *t,
+            local_time: None,
+        };
+        keyring.append(&mut log, e.clone(), arrival, kem).unwrap();
+    }
+    (keyring, log)
+}
+
+/// A kit replaced after an invalid entry started an epoch: the recovery
+/// key's chain passes over that epoch. The recovering device, with no other
+/// member to scan, confirms against the kit's record, appends its recovery
+/// entry, and the recovered device confirms the same way and activates.
+#[test]
+fn a_kit_recovery_after_a_passed_over_epoch_confirms_from_the_kit() {
+    let mut net = family();
+    net.act("admin", add_recovery(&Kit::new()));
+    // An editor's rotate while the epoch is trusted: a no-op epoch.
+    let key = EpochKey::generate().unwrap();
+    let recipients = every_device(&net);
+    let editor = &net.node("editor").dev;
+    let e = signed_with_wraps(&net, editor, rotate_body(&net), &key, &recipients, |_| {});
+    let no_op_seq = e.header.seq;
+    serve(&mut net, e, &key);
+    let rotate = {
+        let n = net.node("admin");
+        rotate_if_needed(&n.log, &n.keyring, n.id(), n.dev.signer())
+            .unwrap()
+            .unwrap()
+    };
+    net.submit("admin", rotate).unwrap();
+    net.sync_all();
+
+    // The admin's device prints a new kit: its record is the verdict digest
+    // at the head it has verified. Then it proposes the replacement.
+    let new_kit = Kit::new();
+    let admin_log = &net.node("admin").log;
+    let kit_record = bello_log::epochs::JoinRecord {
+        head_seq: admin_log.head().unwrap().0,
+        digest: admin_log.verdict_digest().unwrap(),
+    };
+    assert!(kit_record.head_seq > no_op_seq);
+    let mut replace = LogBody::new(EntryType::ReplaceRecovery);
+    replace.recovery = Some(new_kit.record());
+    net.act("admin", propose(replace.clone()));
+    let r = net.world.head_ref();
+    net.world.wait_proposal_delay();
+    assert_eq!(net.act("admin", execute(r, replace)), EntryStatus::Valid);
+
+    // Every member device is lost. The kit holder recovers on a new device.
+    let kit_dev = new_kit.as_dev();
+    let (mut ring, log) = join_alone(&net, kit_dev.kem_id(), &new_kit.kem_private);
+    assert_eq!(
+        ring.join_state(&log),
+        JoinState::NeedsConfirmation {
+            passed_over: vec![1]
+        }
+    );
+    assert_eq!(
+        build_entry(
+            &log,
+            &ring,
+            new_kit.id(),
+            &new_kit.sign,
+            recovery_add_device(random(), &Dev::author())
+        )
+        .err(),
+        Some(BuildFailure::NotReady)
+    );
+    ring.confirm_with_record(&log, &kit_record).unwrap();
+    assert_eq!(ring.join_state(&log), JoinState::Joined);
+    let (found, author) = (Dev::author(), random());
+    let entry = build_entry(
+        &log,
+        &ring,
+        new_kit.id(),
+        &new_kit.sign,
+        recovery_add_device(author, &found),
+    )
+    .unwrap();
+    assert_eq!(net.world.submit(entry).unwrap(), EntryStatus::Valid);
+    let proposal = net.world.head_ref();
+
+    // The recovered device inherits the confirmation from the same record.
+    let (mut found_ring, found_log) = join_alone(&net, found.kem_id(), &found.kem_private);
+    assert!(matches!(
+        found_ring.join_state(&found_log),
+        JoinState::NeedsConfirmation { .. }
+    ));
+    found_ring
+        .confirm_with_record(&found_log, &kit_record)
+        .unwrap();
+    assert!(found_ring.envelope_keys(&found_log).epoch_key(3).is_some());
+    // After 72 hours it activates itself as an admin.
+    net.world.wait_proposal_delay();
+    let mut activation = change_role(author, Role::Admin, &[found.id()]);
+    activation.can_publish = Some(true);
+    let entry = build_entry(
+        &found_log,
+        &found_ring,
+        found.id(),
+        found.signer(),
+        execute(proposal, activation),
+    )
+    .unwrap();
+    assert_eq!(net.world.submit(entry).unwrap(), EntryStatus::Valid);
+    let m = net.world.client.membership();
+    assert_eq!(m.authors[&author].role, Role::Admin);
 }

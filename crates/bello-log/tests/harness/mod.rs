@@ -26,7 +26,7 @@ use bello_envelope::EpochKeys;
 use bello_envelope::memory::MemoryEpochKeys;
 use bello_envelope::{Envelope, Kind, LogPosition, SealParams, seal};
 use bello_log::accept::{EnvelopeSet, Evaluation, evaluate};
-use bello_log::epochs::{BuildFailure, JoinState, open_wrap};
+use bello_log::epochs::{BuildFailure, HeadScan, JoinState, open_wrap};
 use bello_log::rules::RuleError;
 use bello_log::wire::{DeviceId, Flag, LogEntry};
 use bello_log::{Alert, Arrival, EntryStatus, Keyring, MembershipLog, Rejection, build_entry};
@@ -84,12 +84,18 @@ impl Net {
             JoinState::NeedsConfirmation { .. }
         ) {
             self.sync("admin");
-            let digest = self.node("admin").log.verdict_digest().unwrap();
+            let scan = self.scan("admin");
             let node = self.node_mut(name);
             node.keyring
-                .confirm_join(&node.log, &digest)
+                .confirm_join(&node.log, &scan)
                 .expect("the admin's device classifies the log alike");
         }
+    }
+
+    /// What `name` shows in a "check this device is up to date" scan.
+    pub fn scan(&self, name: &str) -> HeadScan {
+        let node = self.node(name);
+        node.keyring.scan(&node.log, node.id()).unwrap()
     }
 
     /// As [`Net::join`], leaving a join whose chain passed over epochs

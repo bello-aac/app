@@ -873,10 +873,17 @@ impl MembershipLog {
     /// and the same verdicts have the same digest; the reasons don't count.
     /// `None` before genesis.
     pub fn verdict_digest(&self) -> Option<Hash32> {
-        let (seq, hash) = self.head()?;
+        self.verdict_digest_at(self.head()?.0)
+    }
+
+    /// The verdict digest of the prefix ending at `seq`, as a device whose
+    /// head was `seq` computed it. `None` if `seq` isn't verified.
+    pub fn verdict_digest_at(&self, seq: u64) -> Option<Hash32> {
+        let hash = self.entry_hash(seq)?;
         let verdicts: Vec<u8> = self
             .entries
             .iter()
+            .take(usize::try_from(seq).ok()? + 1)
             .map(|e| match e.status {
                 EntryStatus::Valid => 1,
                 EntryStatus::NonMemberSigner => 2,

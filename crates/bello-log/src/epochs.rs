@@ -14,9 +14,10 @@
 //!   sequence, everything the key depends on (rule 5, provisional keys).
 //! - A joining device trusts the chain it walks. If the chain passed over
 //!   any epoch, the device can't check the entries that started them, so it
-//!   alerts and acts on nothing until [`Keyring::confirm_join`] matches
-//!   another member's verdict digest (rule 7; a stated limitation in the
-//!   threat model).
+//!   alerts and acts on nothing until its view is confirmed (rule 7; a
+//!   stated limitation in the threat model): by a joined member's scan
+//!   ([`Keyring::confirm_join`]), by the recovery kit's record, or by its
+//!   own stored record after a restart ([`Keyring::confirm_with_record`]).
 //! - [`build_entry`] builds the next entry for a body: a fresh epoch key
 //!   when the entry starts an epoch (never stored; the signer reads it back
 //!   from its own wrap once the entry is accepted), the key history link,
@@ -174,7 +175,8 @@ pub enum JoinState {
     Failed,
     /// The device is a member by its own log, but its key history chain
     /// passed over these epochs, whose entries it can't check. It acts on
-    /// nothing until [`Keyring::confirm_join`] succeeds.
+    /// nothing until [`Keyring::confirm_join`] or
+    /// [`Keyring::confirm_with_record`] succeeds.
     NeedsConfirmation {
         /// The epochs the chain passed over.
         passed_over: Vec<u64>,
@@ -183,14 +185,64 @@ pub enum JoinState {
     Joined,
 }
 
-/// Why [`Keyring::confirm_join`] didn't confirm.
+/// A verdict digest at a head (`[head seq, verdict digest]`, wire format
+/// `JoinRecord`). It confirms a join when this device's own digest at that
+/// seq is equal and the seq covers every entry that started a passed-over
+/// epoch. It comes from a recovery kit, or from an earlier confirmation,
+/// which the app stores with the device's keys (chunk 11) and gives back
+/// after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinRecord {
+    /// The head seq.
+    pub head_seq: u64,
+    /// `MembershipLog::verdict_digest_at(head_seq)` on the recording device.
+    pub digest: Hash32,
+}
+
+/// What a "check this device is up to date" scan shows of the other device
+/// (wire format section 8.1, `UpToDateBody`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadScan {
+    /// The displaying device.
+    pub device: DeviceId,
+    /// Its verified head seq.
+    pub head_seq: u64,
+    /// Its verified head entry hash.
+    pub head_hash: Hash32,
+    /// Its verdict digest at that head.
+    pub digest: Hash32,
+    /// Whether it is joined: it passed over no epoch, or its own join was
+    /// confirmed.
+    pub joined: bool,
+}
+
+/// A confirmed join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Confirmed {
+    /// The record to store, to re-confirm after a restart.
+    pub record: JoinRecord,
+    /// The confirming device belongs to the author whose device added this
+    /// one. Such a confirmation protects nothing against a malicious adder:
+    /// the app says so, and suggests another member where one exists.
+    pub by_adder: bool,
+}
+
+/// Why a join wasn't confirmed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmError {
     /// The entry holding the first wrap isn't verified and valid yet.
     NotJoined,
-    /// The other member's verdict digest differs: the two devices classify
-    /// the log differently (or stand at different heads). The device stays
-    /// unconfirmed; the app tells the user to ask an admin.
+    /// The confirming device isn't joined itself (it needs confirmation
+    /// too), so it can't vouch: two misled devices can't confirm each other.
+    ConfirmerNotJoined,
+    /// The scanned device is at another head: sync both and scan again.
+    DifferentHead,
+    /// The record's seq doesn't cover every entry that started a
+    /// passed-over epoch, or this device hasn't verified that far.
+    NotCovered,
+    /// The verdict digests differ: the two views classify the log
+    /// differently. The device stays unconfirmed; the app tells the user to
+    /// ask an admin.
     Mismatch,
 }
 
@@ -225,7 +277,7 @@ pub struct Keyring {
     faults: BTreeMap<Hash32, WrapFault>,
     skipped: BTreeSet<u64>,
     first_wrap: Option<(u64, Hash32)>,
-    confirmed: bool,
+    confirmation: Option<JoinRecord>,
 }
 
 impl core::fmt::Debug for Keyring {
@@ -239,7 +291,7 @@ impl core::fmt::Debug for Keyring {
             .field("faults", &self.faults.len())
             .field("skipped", &self.skipped)
             .field("first_wrap", &self.first_wrap.map(|(s, _)| s))
-            .field("confirmed", &self.confirmed)
+            .field("confirmation", &self.confirmation.map(|r| r.head_seq))
             .finish_non_exhaustive()
     }
 }
@@ -255,7 +307,7 @@ impl Keyring {
             faults: BTreeMap::new(),
             skipped: BTreeSet::new(),
             first_wrap: None,
-            confirmed: false,
+            confirmation: None,
         }
     }
 
@@ -461,7 +513,10 @@ impl Keyring {
         match log.entries().get(seq as usize) {
             None => JoinState::Pending,
             Some(e) if e.hash != hash || e.status != EntryStatus::Valid => JoinState::Failed,
-            Some(_) if !self.skipped.is_empty() && !self.confirmed => {
+            Some(_)
+                if !self.skipped.is_empty()
+                    && !self.confirmation.is_some_and(|r| self.covers(log, &r)) =>
+            {
                 JoinState::NeedsConfirmation {
                     passed_over: self.skipped.iter().copied().collect(),
                 }
@@ -470,24 +525,109 @@ impl Keyring {
         }
     }
 
-    /// Confirms a join whose chain passed over epochs, with the verdict
-    /// digest of a second member's device at the same head
-    /// ([`MembershipLog::verdict_digest`], carried by the "check this device
-    /// is up to date" scan). Equal digests mean both devices classified
-    /// every entry alike, so this device's membership is the other's.
+    /// Whether `record` confirms this device's view in `log`: it covers
+    /// every entry that started a passed-over epoch, and the log's verdict
+    /// digest at its seq is equal.
+    fn covers(&self, log: &MembershipLog, record: &JoinRecord) -> bool {
+        self.covering(log, record) == Ok(())
+    }
+
+    fn covering(&self, log: &MembershipLog, record: &JoinRecord) -> Result<(), ConfirmError> {
+        if record.head_seq >= log.len() {
+            return Err(ConfirmError::NotCovered);
+        }
+        let starts_below = self.skipped.iter().all(|epoch| {
+            log.entries()
+                .iter()
+                .any(|e| starts(&e.entry, *epoch) && e.entry.header.seq <= record.head_seq)
+        });
+        if !starts_below {
+            return Err(ConfirmError::NotCovered);
+        }
+        if log.verdict_digest_at(record.head_seq) != Some(record.digest) {
+            return Err(ConfirmError::Mismatch);
+        }
+        Ok(())
+    }
+
+    /// What this device shows in a "check this device is up to date" scan,
+    /// once it has verified an entry. `device` is its own device id.
+    pub fn scan(&self, log: &MembershipLog, device: DeviceId) -> Option<HeadScan> {
+        let (head_seq, head_hash) = log.head()?;
+        Some(HeadScan {
+            device,
+            head_seq,
+            head_hash,
+            digest: log.verdict_digest()?,
+            joined: self.join_state(log) == JoinState::Joined,
+        })
+    }
+
+    /// Confirms a join whose chain passed over epochs with a second member's
+    /// scan (encryption.md, receiving epoch keys, rule 7). The other device
+    /// must be joined itself and at this device's head, and its verdict
+    /// digest must equal this device's. A confirmation is only as good as
+    /// the confirming device; see [`Confirmed::by_adder`].
     pub fn confirm_join(
         &mut self,
         log: &MembershipLog,
-        other_digest: &Hash32,
+        scan: &HeadScan,
+    ) -> Result<Confirmed, ConfirmError> {
+        if matches!(self.join_state(log), JoinState::Pending | JoinState::Failed) {
+            return Err(ConfirmError::NotJoined);
+        }
+        if !scan.joined {
+            return Err(ConfirmError::ConfirmerNotJoined);
+        }
+        if log.head() != Some((scan.head_seq, scan.head_hash)) {
+            return Err(ConfirmError::DifferentHead);
+        }
+        let record = JoinRecord {
+            head_seq: scan.head_seq,
+            digest: scan.digest,
+        };
+        self.confirm_with_record(log, &record)?;
+        Ok(Confirmed {
+            record,
+            by_adder: self.adder_author(log).is_some_and(|a| {
+                log.membership()
+                    .author_of(&scan.device)
+                    .is_some_and(|(b, _)| a == b)
+            }),
+        })
+    }
+
+    /// Confirms a join against a [`JoinRecord`]: the recovery kit's record
+    /// for the space (trusting the kit's author, as using the kit does), or
+    /// this device's own stored record after a restart. The device added
+    /// through a kit recovery confirms against the same kit record.
+    pub fn confirm_with_record(
+        &mut self,
+        log: &MembershipLog,
+        record: &JoinRecord,
     ) -> Result<(), ConfirmError> {
         if matches!(self.join_state(log), JoinState::Pending | JoinState::Failed) {
             return Err(ConfirmError::NotJoined);
         }
-        if log.verdict_digest().as_ref() != Some(other_digest) {
-            return Err(ConfirmError::Mismatch);
-        }
-        self.confirmed = true;
+        self.covering(log, record)?;
+        self.confirmation = Some(*record);
         Ok(())
+    }
+
+    /// The record of this device's confirmation, for the app to store with
+    /// its keys and give back to [`Keyring::confirm_with_record`] after a
+    /// restart.
+    pub fn confirmation(&self) -> Option<JoinRecord> {
+        self.confirmation
+    }
+
+    /// The author of the device that signed the entry holding the first
+    /// wrap, if it is still a member.
+    fn adder_author(&self, log: &MembershipLog) -> Option<crate::body::AuthorId> {
+        let (seq, _) = self.first_wrap?;
+        let signer = log.entries().get(seq as usize)?.entry.header.signer;
+        let (device, _) = log.membership().log_signer(&signer)?;
+        log.membership().author_of(&device).map(|(a, _)| a)
     }
 
     /// Whether the device may act at all (rule 5): the anchored head is
